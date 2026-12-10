@@ -2,10 +2,13 @@
 #define NOMINMAX
 #include <windows.h>
 #include "stellaris_sigs.h"
+#include "stellaris_body_contracts.h"
 #include "sig_engine.h"
+#include "body_contract.h"
 #include "x64_len_dec.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -19,11 +22,46 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
-constexpr uint32_t kCacheVersion = 1u;
+constexpr uint32_t kCacheVersion = 2u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v100_0rva_schema_full_20261209l";
+    static constexpr char kTag[] = "stellaris_perf_accel_v101_0rva_body_contracts_20261210";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
+}
+
+void ApplyBodyContracts(const sig_engine::PeView& pe,
+                        ResolvedSigs& out,
+                        uint8_t mode_raw) noexcept {
+    out.body_contracts_checked = 0u;
+    out.body_contracts_slept   = 0u;
+    out.body_contract_slept_names[0] = '\0';
+    if (mode_raw == 0u) return;
+    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
+                                       : sig_engine::BodyContractMode::kStructDispSafe;
+    size_t name_pos = 0u;
+    auto check_slot = [&](const char* name, uint32_t rva, uint8_t& near_len,
+                          uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
+        if (!rva || near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
+        ++out.body_contracts_checked;
+        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        if (!sig_engine::VerifyBodyContract(pe, rva, spec, mode)) {
+            near_len = 0u; // Fail-closed auto-sleep: keep rva intact for helpers, skip detour!
+            ++out.body_contracts_slept;
+            if (name && name_pos + 2u < sizeof(out.body_contract_slept_names)) {
+                if (name_pos > 0u) out.body_contract_slept_names[name_pos++] = ',';
+                const size_t nlen = std::strlen(name);
+                const size_t avail = sizeof(out.body_contract_slept_names) - 1u - name_pos;
+                const size_t cp = (nlen < avail) ? nlen : avail;
+                std::memcpy(out.body_contract_slept_names + name_pos, name, cp);
+                name_pos += cp;
+                out.body_contract_slept_names[name_pos] = '\0';
+            }
+        }
+    };
+#define STELLARIS_CHECK_CONTRACT(nm, rf, nf, dh1, dh2, bh1, bh2) \
+    check_slot(nm, out.rf, out.nf, dh1, dh2, bh1, bh2);
+    STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_CHECK_CONTRACT)
+#undef STELLARIS_CHECK_CONTRACT
 }
 
 using sig_engine::ComputeSafeHookLen;
@@ -9030,7 +9068,8 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
 bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
                               bool use_disk_cache,
                               const wchar_t* cache_dir_w,
-                              ResolvedSigs& out_sigs) {
+                              ResolvedSigs& out_sigs,
+                              uint8_t body_contract_mode) {
     LARGE_INTEGER freq{}, t0{}, t1{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
@@ -9062,6 +9101,7 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
             out_sigs.pe_size_of_image = pe.size_of_image;
             out_sigs.pe_checksum      = pe.checksum;
             if (UnpackFromCache(rvas, offs, extra.data(), extra.size(), out_sigs)) {
+                ApplyBodyContracts(pe, out_sigs, body_contract_mode);
                 QueryPerformanceCounter(&t1);
                 out_sigs.from_disk_cache = true;
                 out_sigs.solve_ms = (freq.QuadPart > 0)
@@ -9100,6 +9140,14 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
                                        extra.data(),
                                        static_cast<uint32_t>(extra.size()));
     }
+    if (ok) {
+        ApplyBodyContracts(pe, out_sigs, body_contract_mode);
+    }
+    QueryPerformanceCounter(&t1);
+    out_sigs.from_disk_cache = false;
+    out_sigs.solve_ms = (freq.QuadPart > 0)
+        ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart))
+        : 0.0;
     return ok;
 }
 
@@ -9108,13 +9156,14 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
 bool ResolveStellarisSigs(uintptr_t host_base,
                           bool use_disk_cache,
                           const wchar_t* cache_dir_w,
-                          ResolvedSigs& out_sigs) {
+                          ResolvedSigs& out_sigs,
+                          uint8_t body_contract_mode) {
     out_sigs = ResolvedSigs{};
     sig_engine::PeView pe{};
     if (!pe.InitFromMappedImage(host_base, true)) {
         return false;
     }
-    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs);
+    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode);
 }
 
 bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
@@ -9122,14 +9171,63 @@ bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
                                     bool is_mapped_image,
                                     ResolvedSigs& out_sigs,
                                     bool use_disk_cache,
-                                    const wchar_t* cache_dir_w) {
+                                    const wchar_t* cache_dir_w,
+                                    uint8_t body_contract_mode) {
     out_sigs = ResolvedSigs{};
     if (!image_buf || image_size < 0x400u) return false;
     sig_engine::PeView pe{};
     if (!pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(image_buf), is_mapped_image)) {
         return false;
     }
-    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs);
+    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode);
+}
+
+bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
+                                      size_t image_size,
+                                      bool is_mapped_image,
+                                      const ResolvedSigs& s,
+                                      const char* out_header_path) {
+    if (!image_buf || image_size < 0x400u || !out_header_path || !out_header_path[0]) return false;
+    sig_engine::PeView pe{};
+    if (!pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(image_buf), is_mapped_image)) {
+        return false;
+    }
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
+
+    fprintf(fp, "#pragma once\n");
+    fprintf(fp, "#include <cstdint>\n\n");
+    fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for Stellaris.\n");
+    fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
+    fprintf(fp, "// Refresh after any Stellaris game update via:\n");
+    fprintf(fp, "//   test_stellaris_offline.exe --dump-contracts <path/to/stellaris.exe> <out_header.h>\n");
+    fprintf(fp, "// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    fprintf(fp, "#define STELLARIS_BODY_CONTRACT_SLOTS(X) \\\n");
+
+    struct Row { const char* name; const char* rf; const char* nf; uint32_t rva; uint64_t dh2; uint64_t bh2; };
+    std::vector<Row> rows;
+#define STELLARIS_COLLECT_SLOT(nm, rf, nf, dh1, dh2, bh1, bh2) \
+    rows.push_back(Row{nm, #rf, #nf, s.rf, dh1, bh1});
+    STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_COLLECT_SLOT)
+#undef STELLARIS_COLLECT_SLOT
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
+                             : sig_engine::BodyContractDigest{};
+        const uint64_t sec_dh = (r.dh2 != 0ULL && r.dh2 != d.disp_hash) ? r.dh2 : 0ULL;
+        const uint64_t sec_bh = (r.bh2 != 0ULL && r.bh2 != d.body_hash) ? r.bh2 : 0ULL;
+        const char* cont = (i + 1u < rows.size()) ? " \\" : "";
+        fprintf(fp, "    X(\"%s\", %s, %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                r.name, r.rf, r.nf,
+                static_cast<unsigned long long>(d.disp_hash),
+                static_cast<unsigned long long>(sec_dh),
+                static_cast<unsigned long long>(d.body_hash),
+                static_cast<unsigned long long>(sec_bh),
+                cont);
+    }
+    fclose(fp);
+    return true;
 }
 
 } // namespace stellaris_sigs

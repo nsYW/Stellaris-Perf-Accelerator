@@ -1279,16 +1279,21 @@ struct ResolvedSigs {
     uint8_t near_any_system_trig_fn       = 0;
     uint8_t near_filter_sys_cands_fn      = 0;
     uint8_t near_find_sys_fleet_act_fn    = 0;
+
+    uint32_t body_contracts_checked       = 0;
+    uint32_t body_contracts_slept         = 0;
+    char     body_contract_slept_names[256]{};
 };
 
 extern ResolvedSigs g_sigs;
 
 // Resolves Stellaris RVAs, offsets, and safe prologue lengths via 0-RVA semantic analysis
-// with optional PE-identity-validated disk cache.
+// with optional PE-identity-validated disk cache and Normalized Body Contract auto-sleep.
 bool ResolveStellarisSigs(uintptr_t host_base,
                           bool use_disk_cache,
                           const wchar_t* cache_dir_w,
-                          ResolvedSigs& out_sigs);
+                          ResolvedSigs& out_sigs,
+                          uint8_t body_contract_mode = 1u);
 
 // Offline variant operating on a disk-mapped PeView (for test_stellaris_offline.exe).
 bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
@@ -1296,6 +1301,13 @@ bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
                                     bool is_mapped_image,
                                     ResolvedSigs& out_sigs,
                                     bool use_disk_cache = false,
-                                    const wchar_t* cache_dir_w = nullptr);
+                                    const wchar_t* cache_dir_w = nullptr,
+                                    uint8_t body_contract_mode = 1u);
+
+bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
+                                      size_t image_size,
+                                      bool is_mapped_image,
+                                      const ResolvedSigs& s,
+                                      const char* out_header_path);
 
 } // namespace stellaris_sigs

@@ -118,7 +118,10 @@ void InitPlugin(HMODULE hMod) {
 
     // Resolve all Stellaris RVAs & offsets via 100% 0-RVA semantic anchors (+ optional disk cache)
     const bool use_sig_disk_cache = GetPrivateProfileIntA("general", "sig_disk_cache", 1, ini) != 0;
-    if (!stellaris_sigs::ResolveStellarisSigs(host_base, use_sig_disk_cache, wdir, stellaris_sigs::g_sigs)) {
+    const uint8_t body_contract_mode = static_cast<uint8_t>(
+        GetPrivateProfileIntA("general", "body_contract_mode", 1, ini));
+    if (!stellaris_sigs::ResolveStellarisSigs(host_base, use_sig_disk_cache, wdir,
+                                              stellaris_sigs::g_sigs, body_contract_mode)) {
         LogLine("[ERR ] 0-RVA semantic resolution failed for stellaris.exe; plugin staying inactive.");
         eng::log::FlushAll();
         return;
@@ -137,6 +140,23 @@ void InitPlugin(HMODULE hMod) {
                 s.rva_or_trigger_eval, s.rva_nor_trigger_eval,
                 s.rva_zlib_deflate, s.rva_zlib_inflate);
     LogLine(msg);
+    if (s.body_contracts_checked > 0u) {
+        if (s.body_contracts_slept > 0u) {
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "[CONTRACT] Auto-sleep guard (mode=%u): %u/%u verified, %u safely sleeping [%s]",
+                        static_cast<unsigned>(body_contract_mode),
+                        s.body_contracts_checked - s.body_contracts_slept,
+                        s.body_contracts_checked,
+                        s.body_contracts_slept,
+                        s.body_contract_slept_names);
+        } else {
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "[CONTRACT] Auto-sleep guard (mode=%u): %u/%u verified (0 slept)",
+                        static_cast<unsigned>(body_contract_mode),
+                        s.body_contracts_checked, s.body_contracts_checked);
+        }
+        LogLine(msg);
+    }
 
     // Pin main simulation thread to P-Cores early + disable Win11 EcoQoS timer throttling
     const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;

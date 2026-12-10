@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "stellaris_sigs.h"
+#include "body_contract.h"
 #include "stellaris_sim_accel.h"
 #include "stellaris_lategame_accel.h"
 #include "stellaris_deep_accel.h"
@@ -1391,8 +1392,12 @@ void TestLiveBinarySigs(const char* exe_path) {
     CHECK(stellaris_sigs::ResolveStellarisSigsFromBuffer(img.data(), img.size(), false, s),
           "ResolveStellarisSigsFromBuffer failed");
 
-    std::printf("[INFO] Cold 0-RVA solve on %s: %.2f ms (ts=0x%08X, img=0x%X)\n",
-                exe_path, s.solve_ms, s.pe_timestamp, s.pe_size_of_image);
+    std::printf("[INFO] Cold 0-RVA solve on %s: %.2f ms (ts=0x%08X, img=0x%X, contracts=%u/%u slept=%u)\n",
+                exe_path, s.solve_ms, s.pe_timestamp, s.pe_size_of_image,
+                s.body_contracts_checked - s.body_contracts_slept,
+                s.body_contracts_checked, s.body_contracts_slept);
+    CHECK(s.body_contracts_slept == 0u,
+          "Unexpected Stellaris body contract sleep: [%s]", s.body_contract_slept_names);
 
     CHECK(s.iat_heap_alloc != 0u && s.iat_heap_free != 0u && s.iat_heap_realloc != 0u && s.iat_heap_size != 0u,
           "Heap* IAT slots missing");
@@ -4335,6 +4340,48 @@ int main(int argc, char** argv) {
     TestUltraKernelsParity();
     TestStage3SdkAndCommonParity();
     TestSixEnginesV2MathParity();
+    {
+        static constexpr uint8_t kFnBase[] = {
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0xC3
+        };
+        static constexpr uint8_t kFnReloc[] = {
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0xE8, 0x99, 0x88, 0x00, 0x00,
+            0xC3
+        };
+        static constexpr uint8_t kFnShift[] = {
+            0x49, 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0xC3
+        };
+        const auto d0 = sig_engine::ComputeNormalizedBodyContract(kFnBase, sizeof(kFnBase));
+        const auto d1 = sig_engine::ComputeNormalizedBodyContract(kFnReloc, sizeof(kFnReloc));
+        const auto d2 = sig_engine::ComputeNormalizedBodyContract(kFnShift, sizeof(kFnShift));
+        CHECK(d0.disp_hash != 0ULL && d0.disp_hash == d1.disp_hash && d0.body_hash == d1.body_hash &&
+              d0.disp_hash != d2.disp_hash, "BodyContract auto-sleep unit parity fail");
+        std::printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests\n");
+    }
+    if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
+        std::vector<uint8_t> dimg;
+        if (!LoadMappedPeFromDisk(argv[2], dimg)) {
+            std::printf("[FAIL] Failed to map PE from disk: %s\n", argv[2]);
+            return 2;
+        }
+        stellaris_sigs::ResolvedSigs ds{};
+        if (!stellaris_sigs::ResolveStellarisSigsFromBuffer(dimg.data(), dimg.size(), false, ds, false, nullptr, 0u)) {
+            std::printf("[FAIL] ResolveStellarisSigsFromBuffer failed during --dump-contracts\n");
+            return 3;
+        }
+        if (!stellaris_sigs::DumpStellarisBodyContractsHeader(dimg.data(), dimg.size(), false, ds, argv[3])) {
+            std::printf("[FAIL] Failed to write contracts header: %s\n", argv[3]);
+            return 4;
+        }
+        std::printf("[PASS] Dumped Stellaris body contracts header to %s (ts=0x%08X img=0x%X)\n",
+                    argv[3], ds.pe_timestamp, ds.pe_size_of_image);
+        return 0;
+    }
     if (argc >= 2 && argv[1] && argv[1][0]) {
         TestLiveBinarySigs(argv[1]);
     } else {
