@@ -37,7 +37,7 @@ else()
     set(CLAUSEWITZ_KIT_DIR "${CMAKE_SOURCE_DIR}/../HOI4-Perf-Accelerator/sdk/clausewitz_kit" CACHE PATH "" FORCE)
 endif()
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/src/third_party/mimalloc/CMakeLists.txt")
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/third_party/mimalloc/src/static.c")
     set(THIRD_PARTY_DIR "${CMAKE_SOURCE_DIR}/src/third_party" CACHE PATH "" FORCE)
 else()
     set(THIRD_PARTY_DIR "${CMAKE_SOURCE_DIR}/../HOI4-Perf-Accelerator/src/third_party" CACHE PATH "" FORCE)
