@@ -1,0 +1,149 @@
+# Stellaris 性能加速插件 `v1.0.0`（`4.6.x+ x64`）
+
+[English](README.md) | **简体中文**
+
+[![Stellaris 版本](https://img.shields.io/badge/Stellaris-Steam%204.6.1%2F4.6.2%2B%20(0--RVA)-blue)](#安装与使用)
+[![计算语义](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
+[![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+
+面向 **《群星》（Stellaris）`4.6.1 / 4.6.2+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
+
+本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 及 [`HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator) 共用同一套四大 C++20 核心运行时引擎（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)），以严格的**数学建模与算法降维**取代传统暴力魔改，彻底化解超大银河中后期模拟、重型 Mod 生态（如 **Gigastructures 4.6、ACOT、Ancient Empire 2.3、Real Space 4.0、Planetary Diversity、ESC NEXT、UI Overhaul Dynamic** 等 52-Mod 整合包）中的核心算力、并行争用、卡顿尖峰、启动加载与存档 I/O 瓶颈，并严守以下约束：
+- 不修改任何游戏本体或 Mod 的 `.txt` 脚本、贴图与存档格式；
+- 不跳过模拟日、不削减 AI 评估逻辑、不改动联机校验码与铁人规则；
+- 保持 **100% 确定性比特精确计算**，严守原版 `1e5` 定点数算术、触发器短路顺序与存档元信息逐字节守恒（`[meta] BYTE_EXACT = True`），实机 52-Mod 超重整合包 10.22 年长跑 **0 崩溃**。
+
+---
+
+## 实测性能对比（`v1.0.0` · 52-Mod `14.8 GB` 超重整合包）
+
+以下数据均在 **Stellaris `v4.6.2`** 同一硬件（24 线程混合 P+E 架构）与同一中后期大银河存档上，开启含 **Gigastructures 4.6、ACOT、Ancient Empire 2.3、Real Space 4.0、Planetary Diversity、ESC NEXT、More Events、Expanded Events、UI Overhaul Dynamic、Ethics & Civics Classic** 等共 **52 个 Mod（总计 `14.8 GB`）**，五速无干预连续推进 **10.22 年（`3,679` 天 / `122` 个月）** 的纯原版（OFF）vs 加速版（ON）对照实测（零游戏/Mod 文件修改，**0 崩溃**）：
+
+| 核心实测指标 | 纯原版（OFF） | `v1.0.0` 加速（ON） | 实测提升 |
+|---|---:|---:|---:|
+| **10.22 年总墙钟（`3,679` 天）** | `1,120.7 s` | **`365.1 s`** | **`3.07×`**（省 `755.6 s` / `-67.4%`） |
+| **主线程游戏期 CPU（Phase 1）** | `722.7 s` | **`261.1 s`** | **`2.77×`**（`-63.9%`） |
+| **主线程总 CPU（含启动 + 游戏）** | `797.9 s` | **`318.7 s`** | **`2.50×`**（`-60.1%`） |
+| **真实有效算力核（RealEffCores）** | `1.93 核` | **`3.86 核`** | **`2.00×`**（主线程纯串行 `39.9% → 1.9%`） |
+| **8 核理论加速上限（Amdahl Cap）** | `2.11×` | **`7.07×`** | **`3.35×`** 释放多核并行度 |
+| **自旋锁空转采样（PauseSpinlocks）** | `29,037` | **`9,806`** | **`-66.2%`** 显著压低核间总线争用 |
+| **`>=120ms` 卡顿总时长 / 次数** | `233.3 s`（`279` 次） | **`16.0 s`**（`84` 次） | **`-93.1%`**（**`14.5×`** 削减） |
+| **`>=1s` 严重假死 / 单次最长卡死** | `12` 次 / `82.98 s` | **`0` 次 / `0.74 s`** | **100% 归零 / `111.5×` 削峰** |
+| **10.22 年单日 / 月初 1 日稳态（ON）** | — | 单日 `p50=21.18 ms`<br>月初 `p50=21.60 ms` | **122 个月初无雪崩**（`max=132.2 ms`） |
+| **714 槽 0-RVA 签名冷扫 / 热载** | `9,027 ms` | **`346 ms` / `0.08 ms`** | **`26.1×`** 冷扫 / 磁盘缓存秒开 |
+| **52-Mod 启动主线程 CPU（0–90s）** | `75.12 s` | **`57.59 s`** | **`1.30×`**（`-23.3%`） |
+
+### 10.22 年总体提速与多核并行突破
+
+![52-Mod 10.22年性能总览与多核并行突破](docs/charts/zh/01_modpack_10yr_overview.png)
+
+### 严重卡顿根治与 10.22 年逐日/过月稳态曲线
+
+![严重卡顿根治与10.22年逐日过月稳态曲线](docs/charts/zh/02_stutter_and_10yr_daily_curve.png)
+
+### 加载启动、0-RVA 签名引擎、存档 I/O 与核心子系统吞吐
+
+![加载启动、0-RVA签名引擎与存档I/O实测](docs/charts/zh/03_startup_sig_io_save_accel.png)
+
+---
+
+## 核心机制：图论与状态空间数学优化（`v1.0.0`）
+
+本项目围绕大战略模拟最本质的两大数学难题——**大规模动态图论计算**与**高维离散状态空间爆炸**——展开系统性重构，在严格保证 **100% 比特精确语义** 的前提下实现复杂度降维。
+
+### 一、图论优化体系（Graph Theory & Topological Acceleration）
+1. **大后期依赖有向无环图（DAG）拓扑加速与关系图剪枝**
+   - **原版瓶颈**：中后期银河的星球、人口、建筑、修正与外交触发器构成高扇出依赖图，原版在每日/每月初反复进行无记忆遍历与冗余回溯，造成主线程算力持续线性膨胀。
+   - **图论机制**：对核心依赖图（DAG）实施拓扑规约与增量短路，消除重复子图遍历与无效边探测；10.22 年实机统计仅 `Ultra DAG` 单项即累计命中 **`1.11 亿`次**，彻底压平 122 个月初（Month-1）耗时至 **`p50 = 21.60 ms`**。
+2. **层次化最短路与拓扑寻路内核（CCH / ALT 地标 $A^*$ / Radix Heap + 航道缓存）**
+   - **原版瓶颈**：超大银河星系图与超空间航道/星门网络上的舰队与可达性寻路频繁触发全图标量搜索，在战时与后期产生明显延迟尖峰。
+   - **图论机制**：共享底座 `algo_core` 完整沉淀了 **CCH（Customizable Contraction Hierarchies）**、满足三角不等式的 **ALT 地标 $A^*$**、4 叉索引堆与单调 **Radix Heap**；Stellaris 薄层结合 BFS 剪枝与高频路径缓存（`path_hf`），大幅削减重复图遍历。
+3. **触发器语法树同态规约（S-FOLD v1/v2 树收缩）+ W^X 原生 x86-64 微 JIT**
+   - **原版瓶颈**：52-Mod 整合包中存在数以万计深层嵌套的 `CAndTrigger` / `COrTrigger` / `CNorTrigger` 与 `CMeanTimeToHappen` 条件语法树，节点深度造成密集虚函数分发与分支预测失误。
+   - **图论机制**：将布尔条件树视为可收缩有向树，利用布尔结合律与恒等律执行 **S-FOLD v1** 同类子图拍平（`AND-in-AND` / `OR-in-OR`）与 **S-FOLD v2** 空节点消除 + 常量折叠，再直接编译至双映射 `PAGE_EXECUTE_READ`（W^X）原生机器码（含 4,096 项虚表常量掩码缓存）；实测拍平 **`59,916`** 棵树、编译 **`93,916`** 个触发器、累计命中 **`7,993 万`次**。
+4. **压缩稀疏行调用图（`CallGraphCSR`）+ 最小熵 2-Byte 锚点 0-RVA 求解（冷扫提速 26.1×）**
+   - **原版瓶颈**：对 58.4 MB 无 RTTI 主程序执行传统线性特征扫描冷启动耗时长达 **`9,027 ms`**，且硬编码偏移随版本失效。
+   - **图论机制**：`sig_engine` 单趟构建 `BuildUnifiedCodeIndex` 与调用邻接压缩稀疏行图（`CallGraphCSR`），依据字节联合频次**最小熵准则**选取最稀缺 2-Byte 锚点执行批量并行过滤（`ParallelRawAobCache`）与图邻域校验，将全部 **714 槽 0-RVA 节点 + 6 项结构体偏移** 冷解析压缩至 **`346 ms`（26.1×）**，热缓存仅 **`0.08 ms`**。
+
+### 二、状态空间降维与紧致代数编码（State-Space Reduction & Algebraic Coding）
+5. **交换幺半群存在性影子代数（J-ZMC Monoid）**
+   - **原版瓶颈**：`CModifier::GetValue`、双套 `1e5` 经济修正计算与 `RegisterModifierDefinition` 在高维稀疏修正状态空间上退化为 $O(N)$–$O(N^2)$ 扫描与指针追逐。
+   - **状态空间机制**：将修正集合的存在性与累加抽象为**交换幺半群（J-ZMC）8,192-bit 紧凑影子位图**（全量写路径精确失效），以 $O(1)$ 单指令位测试直接拒绝绝大多数空状态查询，并辅以增量 $O(1)$ 词元哈希索引与展开 FNV-1a 探针。
+6. **多维倒排位图状态剪枝（K-SWI / Bitset256）与紧致索引底座（Binary Fuse / PGM-Index）**
+   - **原版瓶颈**：全图 `has_*_flag` 判定（`CHasFlagBaseTrigger::Evaluate`）与静态状态表查询在数十万实体上反复遍历离散容器。
+   - **状态空间机制**：部署零假阴性的 **K-SWI 256-bit 布隆预过滤（`Bitset256`）+ 8 路非对齐 SSE2 旗标扫描**；共享引擎 `algo_core` 同步提供逼近信息论空间下界（$\approx 1.13\log_2(1/\varepsilon)$ bits/key）的 **Binary Fuse Filter**、$\varepsilon$-有界分段线性 **PGM-Index** 与列存 **Vertical Bitset**，将高频状态查询稳固在 L1/L2 缓存内。
+7. **状态纪元不变性缓存（`SeqlockRing` Epoch 缓存 + 静态数据流死存储消除）**
+   - **原版瓶颈**：大后期规则、人口、舰队与科技状态在同一模拟纪元（Epoch）内被数千万次重复求值；同时 28 处主循环 `QueryPerformanceCounter` 写回零读者的死栈槽。
+   - **状态空间机制**：利用状态纪元不变性构建无锁 **`SeqlockRing` 世代戳顺序锁环**与稀疏迭代微内核（`arm_pop + rules` 累计命中 **`1,087 万`次**，`mic + cln` 命中 **`7,830 万`次**），并对 28 处严格静态数据流可证零读者 `QPC` 实施死状态旁路，避免无效状态扰动。
+8. **精确 `1e5` 定点状态算术（Granlund-Montgomery 魔数除法与纯整数收敛开方）**
+   - **状态空间机制**：在 `algo_core` 中用无除法倒数魔数乘法与纯整数单调平方根覆盖 `1e5` 经济/修正算术及 25 处热点 `sqrt` 路径，经 `MagicDivS64`（`48,840` 例）等全量离线差分校验，保证整个状态空间演化 100% 逐比特确定性（存档 `[meta] BYTE_EXACT = True`）。
+
+### 三、排队论并发调度、闭环帧控与零阻塞 I/O
+9. **无锁 MESI-Shared 队列快弹（P-WCH）+ `WAITPKG` + 混合 P/E 核约束**
+   - 以 MESI-Shared 无锁快弹、自适应线程封顶（`21→7` / `21→4`）、`WAITPKG` 有界等待与 P/E 核拓扑绑定消除缓存行乒乓，将有效算力核从 `1.93` 翻倍至 **`3.86` 核**、主线程纯串行从 `39.9%` 压至 **`1.9%`**、自旋锁空转降 **`66.2%`**（累计 **`8,852 万`次**快路径命中）。
+10. **闭环 IMC-PI + $C^2$ Minimum-Jerk + 40B $P^2$ `p95` 帧控与零卡顿启动/存档 I/O**
+    - `FrameGovernorCore` 以 40 字节 $P^2$ 在线分位数配合 IMC-PI 与 $C^2$ 最小加加速度轨迹平滑 13 处渲染解耦点，使 `>=120ms` 卡顿总时长直降 **`-93.1%`**、**`>=1s` 严重假死 `12 → 0` 归零**；结合 5,061 目录只读 VFS 负缓存、延迟至 `main()` 后的 512 MB OS 异步预读（启动主线程 CPU `-23.3%`）、$O(N)$ 日志反向换行扩展（去重 `89.4 万`条报错）、10 处 `zlib-ng` SIMD 存档压缩与两阶段异步落盘，全线 W^X + Win7 + SSE2 零违规运行。
+
+---
+
+## 安装与使用
+
+### 环境要求
+- **Stellaris Steam `4.6.1 / 4.6.2+`（Windows x64 / Steam Proton）** — 通过 **100% 纯 0-RVA 语义解析**自动兼容后续 x64 小版本更新（若遇未知构建导致核心校验未通过，插件自动安全静默退出，不修改任何内存）。
+
+### 部署步骤
+1. 从最新 [GitHub Releases](https://github.com/nsYW/Stellaris-Perf-Accelerator/releases) 下载 `Stellaris-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
+2. 将压缩包解压至 `<Stellaris 游戏根目录>`（即 `stellaris.exe` 所在目录）：
+   - **目录内无 `version.dll`**：直接解压全部文件，使目录结构为：
+     ```text
+     <Stellaris 游戏根目录>/
+     ├── stellaris.exe
+     ├── version.dll                 （本包内置 Stellaris 专属极简透明代理引导器）
+     └── plugins/
+         ├── stellaris_perf_accel.dll
+         └── stellaris_perf_accel.ini
+     ```
+   - **已有第三方 `version.dll` 插件引导器**：保留原有 `version.dll` 不要覆盖，仅复制 `plugins\stellaris_perf_accel.dll` 与 `plugins\stellaris_perf_accel.ini` 进入 `<Stellaris 游戏根目录>\plugins\`。
+3. 正常启动游戏即可生效；诊断与性能统计输出在 `plugins\stellaris_perf_accel.log` 与 `plugins\stellaris_perf_accel_summary.txt`（编辑 `stellaris_perf_accel.ini` 时请保持 **UTF-8 无 BOM** 编码，任意子模块均可设为 `0` 单独开关）。
+
+### Linux / Steam Deck（Steam Proton）
+1. 在 Steam 中打开 Stellaris **属性 → 兼容性**，强制使用 **Proton** 运行 Windows x64 版 `stellaris.exe`，并按上方结构解压文件。
+2. 在 **属性 → 通用 → 启动选项** 中添加：
+   ```bash
+   WINEDLLOVERRIDES="version=n,b" %command%
+   ```
+
+---
+
+## 从源码编译
+
+需要 Windows x64、**Visual Studio 2019 / 2022 / 2026 C++ 工具链（MSVC x64）** 与 **CMake**（`src\build.bat` 优先使用 `Ninja`）：
+
+```bat
+git clone --recursive https://github.com/nsYW/Stellaris-Perf-Accelerator.git
+cd Stellaris-Perf-Accelerator\src
+build.bat
+```
+
+运行离线全量验证套件：
+```bat
+src\build\test_stellaris_offline.exe "C:\Path\To\Stellaris\stellaris.exe"
+```
+
+---
+
+## 正确性与安全性验证
+
+- **52-Mod（14.8 GB）超重整合包 10.22 年实机 A/B 认证（0 崩溃）**：在完整覆盖 Gigastructures 4.6、ACOT、Ancient Empire 2.3、Real Space 4.0、Planetary Diversity、ESC NEXT、UI Overhaul Dynamic 与中文汉化生态的 52-Mod 环境下连续无干预推进 `3,679` 天（`122` 个月），全程 **0 崩溃**，总墙钟提速 **`3.07×`**，`>=1s` 严重假死 **100% 归零**，存档 `[meta]` 校验 **`BYTE_EXACT = True`**。
+- **3 道自动化离线与二进制出厂门禁（100% 绿灯）**：
+  - `test_stellaris_offline.exe`：在实机 `stellaris.exe` 上校验全部 **`714/714`** 0-RVA 符号与 `6/6` 核心结构体偏移、冷解析（`~346 ms`）与磁盘热缓存往返（`< 0.2 ms`，100% 逐比特一致）、`MagicDivS64`（`48,840` 例）/`ParseInt`/`Float`/`FromStr` 等价 fuzz、只读 VFS 路径安全过滤、`SessionLifecycleBus` 跨档重置及全部 W^X JIT / S-FOLD / J-ZMC / K-SWI 单测；
+  - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`stellaris_perf_accel.dll` 实测 `2 DLLs, 154 imports, 0 Win8+ static imports`）；
+  - `tools/audit_simd_alignment.py`：静态扫描全部 **`2,510`** 个 `.pdata` 函数的 x64 指令编码，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**；
+  - `tools/package_release.py`：强制校验 `version.dll` 仅白名单放行 `stellaris.exe`、`INI` 无 UTF-8 BOM，以及 `build/`、`release/` 与发布 ZIP 三端 **SHA-256 100% 一致**。
+
+---
+
+## 说明与协议
+
+- 本项目面向单人游戏性能优化；联机场景请事先征得房主及其他玩家同意。
+- 本仓库 Stellaris 薄层源码基于 [MIT License](LICENSE) 开源；底层链接的四个核心引擎 SDK 仓（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)）采用 GPL-3.0（与其静态链接分发的编译产物遵循 GPL-3.0），内嵌第三方开源库（`zlib-ng v2.2.4`、`Microsoft mimalloc v2.1.9`）遵循各自原许可协议。

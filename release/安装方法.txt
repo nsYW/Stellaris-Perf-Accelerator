@@ -1,0 +1,30 @@
+============================================================
+  Stellaris-Perf-Accelerator v1.0.0 安装与使用说明
+============================================================
+
+【一、安装步骤】
+1. 找到您的 Stellaris（群星）游戏根目录（即包含 stellaris.exe 的文件夹）。
+   例如：E:\SteamLibrary\steamapps\common\Stellaris\
+2. 将压缩包内的全部文件直接解压到游戏根目录，解压后应满足以下路径：
+   - <游戏根目录>\version.dll
+   - <游戏根目录>\plugins\stellaris_perf_accel.dll
+   - <游戏根目录>\plugins\stellaris_perf_accel.ini
+3. 正常启动游戏即可自动加载加速补丁。
+
+【二、如何确认生效】
+启动游戏并进入主菜单或读档后，打开：
+   <游戏根目录>\plugins\stellaris_perf_accel.log
+若看到各模块 [OK] 日志以及游戏运行后的 [BENCH] 每日/每月耗时统计，即表示已成功生效。
+
+【三、配置调整】
+可使用记事本（保存为 UTF-8 无 BOM 编码）编辑：
+   <游戏根目录>\plugins\stellaris_perf_accel.ini
+任意模块均可设为 0 单独关闭。
+注：physfs_freeze_config 保持为 0，以确保读写 .sav 存档时挂载正常。
+
+【四、卸载方法】
+关闭游戏后，删除以下文件即可完全还原：
+   - <游戏根目录>\version.dll
+   - <游戏根目录>\plugins\stellaris_perf_accel.dll
+   - <游戏根目录>\plugins\stellaris_perf_accel.ini
+   - <游戏根目录>\plugins\stellaris_perf_accel.log

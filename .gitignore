@@ -1,0 +1,10 @@
+build/
+src/build/
+*.log
+*.bak
+*.tmp
+*.cache
+__pycache__/
+*.pyc
+.vs/
+out/
