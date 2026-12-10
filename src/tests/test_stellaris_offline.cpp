@@ -4356,12 +4356,25 @@ int main(int argc, char** argv) {
             0xE8, 0x34, 0x12, 0x00, 0x00,
             0xC3
         };
+        static constexpr uint8_t kFnAssert0[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x10, 0x01, 0x00, 0x00,
+            0xC3
+        };
+        static constexpr uint8_t kFnAssert1[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x18, 0x01, 0x00, 0x00,
+            0xC3
+        };
         const auto d0 = sig_engine::ComputeNormalizedBodyContract(kFnBase, sizeof(kFnBase));
         const auto d1 = sig_engine::ComputeNormalizedBodyContract(kFnReloc, sizeof(kFnReloc));
         const auto d2 = sig_engine::ComputeNormalizedBodyContract(kFnShift, sizeof(kFnShift));
+        const auto da0 = sig_engine::ComputeNormalizedBodyContract(kFnAssert0, sizeof(kFnAssert0));
+        const auto da1 = sig_engine::ComputeNormalizedBodyContract(kFnAssert1, sizeof(kFnAssert1));
         CHECK(d0.disp_hash != 0ULL && d0.disp_hash == d1.disp_hash && d0.body_hash == d1.body_hash &&
-              d0.disp_hash != d2.disp_hash, "BodyContract auto-sleep unit parity fail");
-        std::printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests\n");
+              d0.disp_hash != d2.disp_hash && da0.disp_hash != da1.disp_hash,
+              "BodyContract auto-sleep unit parity fail");
+        std::printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests (incl. 0xCC assert regression)\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

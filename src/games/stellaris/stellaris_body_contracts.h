@@ -23,8 +23,8 @@
     X("cmod_add_scaled", rva_cmod_add_scaled, near_cmod_add_scaled, 0x2CB5956F6C0E84A0ULL, 0x0000000000000000ULL, 0x3381745295735E06ULL, 0x0000000000000000ULL) \
     X("deferred_ref_remove", rva_deferred_ref_remove, near_deferred_ref_remove, 0xF5043CCF7D2A425AULL, 0x0000000000000000ULL, 0xDE46468B7CCE1F6CULL, 0x0000000000000000ULL) \
     X("deferred_ref_insert", rva_deferred_ref_insert, near_deferred_ref_insert, 0xD292375125D3D703ULL, 0x0000000000000000ULL, 0xADCACB3297800426ULL, 0x0000000000000000ULL) \
-    X("mtth_eval_list", rva_mtth_eval_list, near_mtth_eval_list, 0x7511C975F107BCFEULL, 0x0000000000000000ULL, 0x1F85A19AB661079FULL, 0x0000000000000000ULL) \
-    X("find_mod_id_by_tok", rva_find_mod_id_by_tok, near_find_mod_id_by_tok, 0x5C9930AAB3D9CAEDULL, 0x0000000000000000ULL, 0x13290FE698AF4392ULL, 0x0000000000000000ULL) \
+    X("mtth_eval_list", rva_mtth_eval_list, near_mtth_eval_list, 0x8F06C2D532EC474DULL, 0x7511C975F107BCFEULL, 0xC5E43BE5D9F3D0A5ULL, 0x1F85A19AB661079FULL) \
+    X("find_mod_id_by_tok", rva_find_mod_id_by_tok, near_find_mod_id_by_tok, 0xEBF86EA62A2401E7ULL, 0x5C9930AAB3D9CAEDULL, 0x7D4DABD18A6C5E6EULL, 0x13290FE698AF4392ULL) \
     X("mod_contains_name", rva_mod_contains_name, near_mod_contains_name, 0x32360B5FC233E0BBULL, 0x0000000000000000ULL, 0x218E7BC9244E5BB5ULL, 0x0000000000000000ULL) \
     X("static_mod_find_ref_a", rva_static_mod_find_ref_a, near_static_mod_find_ref_a, 0x41DCDC265DA06BA9ULL, 0x0000000000000000ULL, 0xF659EB5392DA39FAULL, 0x0000000000000000ULL) \
     X("static_mod_find_ref_b", rva_static_mod_find_ref_b, near_static_mod_find_ref_b, 0x7B3A558102A6DAEBULL, 0x0000000000000000ULL, 0x3DFC5DAD4212C541ULL, 0x0000000000000000ULL) \
@@ -47,13 +47,13 @@
     X("cmod_copy_scaled_fn", rva_cmod_copy_scaled_fn, near_cmod_copy_scaled_fn, 0xBB9CE9CDCC446830ULL, 0x0000000000000000ULL, 0xB0246B9C16CEB71EULL, 0x0000000000000000ULL) \
     X("get_opinion_of_fn", rva_get_opinion_of_fn, near_get_opinion_of_fn, 0x0C800E072666E05AULL, 0x0000000000000000ULL, 0x95B856126889C025ULL, 0x0000000000000000ULL) \
     X("mmh3_oneshot_fn", rva_mmh3_oneshot_fn, near_mmh3_oneshot_fn, 0xDBD3C24ECED039F8ULL, 0x0000000000000000ULL, 0xC57CF0B0BBAC4CBDULL, 0x0000000000000000ULL) \
-    X("sin_taylor_fn", rva_sin_taylor_fn, near_sin_taylor_fn, 0xAD499429B8542B70ULL, 0x0000000000000000ULL, 0x250CA1A35F15229CULL, 0x0000000000000000ULL) \
+    X("sin_taylor_fn", rva_sin_taylor_fn, near_sin_taylor_fn, 0xDA0C1CDE0C612325ULL, 0xAD499429B8542B70ULL, 0xFB7761BA4E6780BEULL, 0x250CA1A35F15229CULL) \
     X("fc_update_fn", rva_fc_update_fn, near_fc_update_fn, 0xD709F71A4246C833ULL, 0x0000000000000000ULL, 0x1BD4D3BEB2D9FF2BULL, 0x0000000000000000ULL) \
     X("fc_center_fn", rva_fc_center_fn, near_fc_center_fn, 0xEF35DE85DC221E92ULL, 0x0000000000000000ULL, 0xEDD49D2FC09AEB12ULL, 0x0000000000000000ULL) \
     X("orbit_is_valid_fn", rva_orbit_is_valid_fn, near_orbit_is_valid_fn, 0x27518FBD9F8F5778ULL, 0x0000000000000000ULL, 0x06D2BB8174D23554ULL, 0x0000000000000000ULL) \
     X("fleet_mov_entry_fn", rva_fleet_mov_entry_fn, near_fleet_mov_entry_fn, 0xEE530B085E4F76D1ULL, 0x0000000000000000ULL, 0x100BD1B2E08CD0B1ULL, 0x0000000000000000ULL) \
     X("arr2d_copy_fn", rva_arr2d_copy_fn, near_arr2d_copy_fn, 0x78D7030DE83777C5ULL, 0x0000000000000000ULL, 0x883DEE097ECBB6B8ULL, 0x0000000000000000ULL) \
-    X("worker_wake", rva_worker_wake, near_worker_wake, 0x0A15977A305A84EEULL, 0x0000000000000000ULL, 0xB21338364EC9735EULL, 0x0000000000000000ULL) \
+    X("worker_wake", rva_worker_wake, near_worker_wake, 0x0A15977A305A84EEULL, 0x0000000000000000ULL, 0x6E4DD2A175B2FB29ULL, 0xB21338364EC9735EULL) \
     X("check_mod_val_trig_fn", rva_check_mod_val_trig_fn, near_check_mod_val_trig_fn, 0x781490F81D588F1EULL, 0x0000000000000000ULL, 0xCE988446405418DCULL, 0x0000000000000000ULL) \
     X("cmod_children_clear_fn", rva_cmod_children_clear_fn, near_cmod_children_clear_fn, 0x2A0B761A602544E2ULL, 0x0000000000000000ULL, 0x1EA9B8AD700D0578ULL, 0x0000000000000000ULL) \
     X("cmod_children_copy_fn", rva_cmod_children_copy_fn, near_cmod_children_copy_fn, 0x804D2B3DD7861F35ULL, 0x0000000000000000ULL, 0x60275FFB724445F2ULL, 0x0000000000000000ULL) \
@@ -64,7 +64,7 @@
     X("event_scope_isvalid_fn", rva_event_scope_isvalid_fn, near_event_scope_isvalid_fn, 0x5453BF3392FD8527ULL, 0x0000000000000000ULL, 0x7C926745C23AEE78ULL, 0x0000000000000000ULL) \
     X("event_scope_copyctor_fn", rva_event_scope_copyctor_fn, near_event_scope_copyctor_fn, 0x4F14A6FA03725FC7ULL, 0x0000000000000000ULL, 0x5382D7903CCFCC3EULL, 0x0000000000000000ULL) \
     X("has_full_sensor_fn", rva_has_full_sensor_fn, near_has_full_sensor_fn, 0x58B01B32D3006ECEULL, 0x0000000000000000ULL, 0x355ACE6437417D41ULL, 0x0000000000000000ULL) \
-    X("parfor_mt_pump_fn", rva_parfor_mt_pump_fn, near_parfor_mt_pump_fn, 0x4C6D53A7704E6695ULL, 0x0000000000000000ULL, 0xDA14CDE2AC8AED00ULL, 0x0000000000000000ULL) \
+    X("parfor_mt_pump_fn", rva_parfor_mt_pump_fn, near_parfor_mt_pump_fn, 0x4C6D53A7704E6695ULL, 0x0000000000000000ULL, 0x105053779E8FB75BULL, 0xDA14CDE2AC8AED00ULL) \
     X("add_econ_scaled_fn", rva_add_econ_scaled_fn, near_add_econ_scaled_fn, 0xE7BB7F6A2191C9B5ULL, 0x0000000000000000ULL, 0x9BBB5B93DF7B4C92ULL, 0x0000000000000000ULL) \
     X("lexer_next_token_fn", rva_lexer_next_token_fn, near_lexer_next_token_fn, 0xC2E68F1CBACE7D78ULL, 0x0000000000000000ULL, 0xC2FD0BCE01BD8E48ULL, 0x0000000000000000ULL) \
     X("toktable_lookup_fn", rva_toktable_lookup_fn, near_toktable_lookup_fn, 0xAAF78F5B6B8602ECULL, 0x0000000000000000ULL, 0xE865C334D7B13D90ULL, 0x0000000000000000ULL) \
@@ -81,7 +81,7 @@
     X("writer_string_fn", rva_writer_string_fn, near_writer_string_fn, 0xFB41867C898BFE0EULL, 0x0000000000000000ULL, 0x249326A532A37D2CULL, 0x0000000000000000ULL) \
     X("tok_get_fixed_fn", rva_tok_get_fixed_fn, near_tok_get_fixed_fn, 0xA3FF9A9754DE2DCEULL, 0x0000000000000000ULL, 0xC6978B276E2F4987ULL, 0x0000000000000000ULL) \
     X("tok_get_bool_fn", rva_tok_get_bool_fn, near_tok_get_bool_fn, 0xA16115C6AA9C49CBULL, 0x0000000000000000ULL, 0x45F738747E69BCCDULL, 0x0000000000000000ULL) \
-    X("reader_get_tok_fn", rva_reader_get_tok_fn, near_reader_get_tok_fn, 0xA34173D9631583AEULL, 0x0000000000000000ULL, 0x440F4C1516A60069ULL, 0x0000000000000000ULL) \
+    X("reader_get_tok_fn", rva_reader_get_tok_fn, near_reader_get_tok_fn, 0xACC03C8C6CB53F79ULL, 0xA34173D9631583AEULL, 0x6F7B4379E3B2C850ULL, 0x440F4C1516A60069ULL) \
     X("modnode_inval_dep_fn", rva_modnode_inval_dep_fn, near_modnode_inval_dep_fn, 0x2157B95003F87E72ULL, 0x0000000000000000ULL, 0xD90FC3196F70C3F2ULL, 0x0000000000000000ULL) \
     X("modsys_mark_dirty_fn", rva_modsys_mark_dirty_fn, near_modsys_mark_dirty_fn, 0x0AC00F3B3D683742ULL, 0x0000000000000000ULL, 0xDDD5DFE614B22D1DULL, 0x0000000000000000ULL) \
     X("varval_get_int_fn", rva_varval_get_int_fn, near_varval_get_int_fn, 0x2D76671CA004CB54ULL, 0x0000000000000000ULL, 0x009CD941423D4BBDULL, 0x0000000000000000ULL) \
@@ -102,11 +102,11 @@
     X("hyperlane_edge_cost_fn", rva_hyperlane_edge_cost_fn, near_hyperlane_edge_cost_fn, 0x846BE89202D2097FULL, 0x0000000000000000ULL, 0x0994F789B70E1CA8ULL, 0x0000000000000000ULL) \
     X("pop_count_to_scale_fn", rva_pop_count_to_scale_fn, near_pop_count_to_scale_fn, 0xF52A15E9A9B5E89BULL, 0x0000000000000000ULL, 0xB7919F5769451B86ULL, 0x0000000000000000ULL) \
     X("workforce_to_scale_fn", rva_workforce_to_scale_fn, near_workforce_to_scale_fn, 0xF52A15E9A9B5E89BULL, 0x0000000000000000ULL, 0x4683F5DA6FEE4540ULL, 0x0000000000000000ULL) \
-    X("calc_combat_wep_mods_fn", rva_calc_combat_wep_mods_fn, near_calc_combat_wep_mods_fn, 0x3B64B0ED32AF1B54ULL, 0x0000000000000000ULL, 0x44CCFAB63AF69D6EULL, 0x0000000000000000ULL) \
+    X("calc_combat_wep_mods_fn", rva_calc_combat_wep_mods_fn, near_calc_combat_wep_mods_fn, 0x62A03BB3B2581B38ULL, 0x3B64B0ED32AF1B54ULL, 0xF2AA4AD154EC257CULL, 0x44CCFAB63AF69D6EULL) \
     X("get_dmg_red_mods_fn", rva_get_dmg_red_mods_fn, near_get_dmg_red_mods_fn, 0x10C21AFDF32F5461ULL, 0x0000000000000000ULL, 0x58C5C2DB7D08CC1EULL, 0x0000000000000000ULL) \
     X("event_scope_getowner_fn", rva_event_scope_getowner_fn, near_event_scope_getowner_fn, 0x6080EC647FAF4BC8ULL, 0x0000000000000000ULL, 0xD2EEAB4DF11E0346ULL, 0x0000000000000000ULL) \
     X("arr2e_clear_fn", rva_arr2e_clear_fn, near_arr2e_clear_fn, 0xBF9F57ABF3730FE6ULL, 0x0000000000000000ULL, 0xAAF15E88FADD98FAULL, 0x0000000000000000ULL) \
-    X("loc_db_find_fn", rva_loc_db_find_fn, near_loc_db_find_fn, 0x3505D92FF1DF9B71ULL, 0x0000000000000000ULL, 0xBA15CD9581871C7DULL, 0x0000000000000000ULL) \
+    X("loc_db_find_fn", rva_loc_db_find_fn, near_loc_db_find_fn, 0x7F7CE5E0DEF54274ULL, 0x3505D92FF1DF9B71ULL, 0xC02918376F05A27DULL, 0xBA15CD9581871C7DULL) \
     X("gui_find_child_fn", rva_gui_find_child_fn, near_gui_find_child_fn, 0x027E338CDB1070F3ULL, 0x0000000000000000ULL, 0x8EC43A605B77E3EEULL, 0x0000000000000000ULL) \
     X("writer_key_eq_fn", rva_writer_key_eq_fn, near_writer_key_eq_fn, 0x7BB2725FA898321BULL, 0x0000000000000000ULL, 0xF388BC3A464320D2ULL, 0x0000000000000000ULL) \
     X("writer_str_tok_fn", rva_writer_str_tok_fn, near_writer_str_tok_fn, 0x97060B66F52BDBD1ULL, 0x0000000000000000ULL, 0xD1D86AF35199688BULL, 0x0000000000000000ULL) \
@@ -115,7 +115,7 @@
     X("reader_get_uint_fn", rva_reader_get_uint_fn, near_reader_get_uint_fn, 0x5D919C99D1DB7AF8ULL, 0x0000000000000000ULL, 0x47E44B672CD4BE4EULL, 0x0000000000000000ULL) \
     X("reader_next_stmt_fn", rva_reader_next_stmt_fn, near_reader_next_stmt_fn, 0xF137D60CF7CA1BC1ULL, 0x0000000000000000ULL, 0x33225B477449B358ULL, 0x0000000000000000ULL) \
     X("reader_get_string_fn", rva_reader_get_string_fn, near_reader_get_string_fn, 0x7F2090125E622FD8ULL, 0x0000000000000000ULL, 0x0F38F75D3209A39DULL, 0x0000000000000000ULL) \
-    X("writer_open_blk_fn", rva_writer_open_blk_fn, near_writer_open_blk_fn, 0x9B56301386B5CE42ULL, 0x0000000000000000ULL, 0x0E1F80D431BD6E65ULL, 0x0000000000000000ULL) \
+    X("writer_open_blk_fn", rva_writer_open_blk_fn, near_writer_open_blk_fn, 0x0A6E83FCCA4D9444ULL, 0x9B56301386B5CE42ULL, 0x1803759B6CE3C2B9ULL, 0x0E1F80D431BD6E65ULL) \
     X("writer_close_blk_fn", rva_writer_close_blk_fn, near_writer_close_blk_fn, 0x96B59FDD18CB75F2ULL, 0x0000000000000000ULL, 0xBA911B3817081B26ULL, 0x0000000000000000ULL) \
     X("writer_fixed_fn", rva_writer_fixed_fn, near_writer_fixed_fn, 0x555BB25F8E2158B0ULL, 0x0000000000000000ULL, 0xFE8DF7A5E60BE599ULL, 0x0000000000000000ULL) \
     X("writer_float_fn", rva_writer_float_fn, near_writer_float_fn, 0x46C9DE32D3ACCB15ULL, 0x0000000000000000ULL, 0x541B0E63B9B24147ULL, 0x0000000000000000ULL) \
@@ -128,16 +128,16 @@
     X("writer_token_fn", rva_writer_token_fn, near_writer_token_fn, 0x98DA6F3F04F288A1ULL, 0x0000000000000000ULL, 0x417D407F8234365DULL, 0x0000000000000000ULL) \
     X("is_time_to_render_fn", rva_is_time_to_render_fn, near_is_time_to_render_fn, 0x9508B64D9C2BDECBULL, 0x0000000000000000ULL, 0xD741F3B2D9B00603ULL, 0x0000000000000000ULL) \
     X("app_do_render_fn", rva_app_do_render_fn, near_app_do_render_fn, 0x7D325DBDFB395465ULL, 0x0000000000000000ULL, 0x12FC39DC2E9B47B3ULL, 0x0000000000000000ULL) \
-    X("gui_handle_input_fn", rva_gui_handle_input_fn, near_gui_handle_input_fn, 0xA184B8022D77878DULL, 0x0000000000000000ULL, 0x06C0ABEF81ED2DECULL, 0x0000000000000000ULL) \
-    X("ingame_mapicons_fn", rva_ingame_mapicons_fn, near_ingame_mapicons_fn, 0x0D9CFA49E8FC8C28ULL, 0x0000000000000000ULL, 0x0E63225C0C747B44ULL, 0x0000000000000000ULL) \
+    X("gui_handle_input_fn", rva_gui_handle_input_fn, near_gui_handle_input_fn, 0xA184B8022D77878DULL, 0x0000000000000000ULL, 0x754C27D5BA767F1EULL, 0x06C0ABEF81ED2DECULL) \
+    X("ingame_mapicons_fn", rva_ingame_mapicons_fn, near_ingame_mapicons_fn, 0xBAC4FEF9B0DE871BULL, 0x0D9CFA49E8FC8C28ULL, 0xA3ECF83C0BD65EA0ULL, 0x0E63225C0C747B44ULL) \
     X("ingame_uigrid_fn", rva_ingame_uigrid_fn, near_ingame_uigrid_fn, 0xDBB46F507B5FD3BAULL, 0x0000000000000000ULL, 0xD7749BA3F5DFB957ULL, 0x0000000000000000ULL) \
-    X("timer_ctor_fn", rva_timer_ctor_fn, near_timer_ctor_fn, 0x9BE8E23B11881FB3ULL, 0x0000000000000000ULL, 0x44F22866CB96882CULL, 0x0000000000000000ULL) \
+    X("timer_ctor_fn", rva_timer_ctor_fn, near_timer_ctor_fn, 0x9BE8E23B11881FB3ULL, 0x0000000000000000ULL, 0x071A700B7B9A6C8CULL, 0x44F22866CB96882CULL) \
     X("timer_dtor_fn", rva_timer_dtor_fn, near_timer_dtor_fn, 0xC029561C3A85F50EULL, 0x0000000000000000ULL, 0xB6B2A0A91BC3EC50ULL, 0x0000000000000000ULL) \
     X("btneff_potential_fn", rva_btneff_potential_fn, near_btneff_potential_fn, 0x9B3C2E60D317CE7FULL, 0x0000000000000000ULL, 0x65C3036509FEB825ULL, 0x0000000000000000ULL) \
     X("gui_is_parent_vis_fn", rva_gui_is_parent_vis_fn, near_gui_is_parent_vis_fn, 0xE538FDD8B106744FULL, 0x0000000000000000ULL, 0x9A681651859A60F0ULL, 0x0000000000000000ULL) \
     X("aura_scratch_clear_fn", rva_aura_scratch_clear_fn, near_aura_scratch_clear_fn, 0xD31D5E32CF32B603ULL, 0x0000000000000000ULL, 0xA803E1A9FCE4B990ULL, 0x0000000000000000ULL) \
     X("aura_scratch_resize_fn", rva_aura_scratch_resize_fn, near_aura_scratch_resize_fn, 0x0C7B7DD86D81C8CCULL, 0x0000000000000000ULL, 0xE4EC96868B62505BULL, 0x0000000000000000ULL) \
-    X("aura_parfor_fn", rva_aura_parfor_fn, near_aura_parfor_fn, 0x920C4BC2E778C650ULL, 0x0000000000000000ULL, 0xD4FB059B5E2663B8ULL, 0x0000000000000000ULL) \
+    X("aura_parfor_fn", rva_aura_parfor_fn, near_aura_parfor_fn, 0x9F6739325E7DAD34ULL, 0x920C4BC2E778C650ULL, 0x410FF41B0074A1DEULL, 0xD4FB059B5E2663B8ULL) \
     X("collect_aura_sources_fn", rva_collect_aura_sources_fn, near_collect_aura_sources_fn, 0x9A0D933F57545AC8ULL, 0x0000000000000000ULL, 0x1AFA2A125A5F6F63ULL, 0x0000000000000000ULL) \
     X("get_graph_pos_fn", rva_get_graph_pos_fn, near_get_graph_pos_fn, 0xC6321C9581DDBAAEULL, 0x0000000000000000ULL, 0x223648BEC49F1E52ULL, 0x0000000000000000ULL) \
     X("graph_pos_loop_fn", rva_graph_pos_loop_fn, near_graph_pos_loop_fn, 0xFC7A3565CB031250ULL, 0x0000000000000000ULL, 0x3D6769A6C6FFDA51ULL, 0x0000000000000000ULL) \
@@ -159,12 +159,12 @@
     X("upd_sys_intel_fn", rva_upd_sys_intel_fn, near_upd_sys_intel_fn, 0x55ED88B592DF1ED3ULL, 0x0000000000000000ULL, 0x51925595454B44A6ULL, 0x0000000000000000ULL) \
     X("has_known_obj_fn", rva_has_known_obj_fn, near_has_known_obj_fn, 0x4F7081810903BD44ULL, 0x0000000000000000ULL, 0x63C55DB2BDC07E6FULL, 0x0000000000000000ULL) \
     X("collect_known_rel_ids_fn", rva_collect_known_rel_ids_fn, near_collect_known_rel_ids_fn, 0x5043F8B2CA42AAF0ULL, 0x0000000000000000ULL, 0xFD861A6D8E96205BULL, 0x0000000000000000ULL) \
-    X("ship_upd_regen_fn", rva_ship_upd_regen_fn, near_ship_upd_regen_fn, 0x60B23A018D638C47ULL, 0x0000000000000000ULL, 0xADFDC72217F928F7ULL, 0x0000000000000000ULL) \
-    X("get_spy_network_fn", rva_get_spy_network_fn, near_get_spy_network_fn, 0x768022108BE225BFULL, 0x0000000000000000ULL, 0x65E7F7073266DEEEULL, 0x0000000000000000ULL) \
+    X("ship_upd_regen_fn", rva_ship_upd_regen_fn, near_ship_upd_regen_fn, 0x45B599259066C310ULL, 0x60B23A018D638C47ULL, 0xDA5EEB300D81A6CEULL, 0xADFDC72217F928F7ULL) \
+    X("get_spy_network_fn", rva_get_spy_network_fn, near_get_spy_network_fn, 0xD891E0C74CA5E8BBULL, 0x768022108BE225BFULL, 0xBA5A0A3DA7B7D1E8ULL, 0x65E7F7073266DEEEULL) \
     X("has_valid_starbase_fn", rva_has_valid_starbase_fn, near_has_valid_starbase_fn, 0xC991AA5F5AD90393ULL, 0x0000000000000000ULL, 0xDB94B0CDD8E6405DULL, 0x0000000000000000ULL) \
     X("modnode_add_dep_fn", rva_modnode_add_dep_fn, near_modnode_add_dep_fn, 0x475FD6D9CC762980ULL, 0x0000000000000000ULL, 0xA548ABE3ABD79FF1ULL, 0x0000000000000000ULL) \
     X("cloak_det_lookup_fn", rva_cloak_det_lookup_fn, near_cloak_det_lookup_fn, 0x1D4CBFDBD88F853FULL, 0x0000000000000000ULL, 0x2B296B2C4F2E7CC1ULL, 0x0000000000000000ULL) \
-    X("log_error_fn", rva_log_error_fn, near_log_error_fn, 0x6EA6D4C4BA330FBEULL, 0x0000000000000000ULL, 0x92697D4835B2F74EULL, 0x0000000000000000ULL) \
+    X("log_error_fn", rva_log_error_fn, near_log_error_fn, 0x6EA6D4C4BA330FBEULL, 0x0000000000000000ULL, 0x39202F003524A079ULL, 0x92697D4835B2F74EULL) \
     X("dec_is_allowed_fn", rva_dec_is_allowed_fn, near_dec_is_allowed_fn, 0x9B328AE86824770CULL, 0x0000000000000000ULL, 0x7E7632E7548FF9AEULL, 0x0000000000000000ULL) \
     X("ship_autofill_design_fn", rva_ship_autofill_design_fn, near_ship_autofill_design_fn, 0x5F98FB5FB6A5891FULL, 0x0000000000000000ULL, 0x67DC82B9411ECA22ULL, 0x0000000000000000ULL) \
     X("tok_get_or_create_fn", rva_tok_get_or_create_fn, near_tok_get_or_create_fn, 0xB828F58640412F88ULL, 0x0000000000000000ULL, 0x4C2A181C015D4B95ULL, 0x0000000000000000ULL) \
@@ -172,18 +172,18 @@
     X("focus_finish_card_fn", rva_focus_finish_card_fn, near_focus_finish_card_fn, 0x0A4F08E17F71EA72ULL, 0x0000000000000000ULL, 0x67438F2AA97F6396ULL, 0x0000000000000000ULL) \
     X("focus_refresh_cards_fn", rva_focus_refresh_cards_fn, near_focus_refresh_cards_fn, 0xD789D4EBEDE8C8CFULL, 0x0000000000000000ULL, 0x6B6841E225C15D42ULL, 0x0000000000000000ULL) \
     X("ai_strat_war_fn", rva_ai_strat_war_fn, near_ai_strat_war_fn, 0xB4083DF1F24BE88AULL, 0x0000000000000000ULL, 0xD83EF56DE2C5AF3FULL, 0x0000000000000000ULL) \
-    X("count_pop_group_fn", rva_count_pop_group_fn, near_count_pop_group_fn, 0xB0FAA98E6F8C4F64ULL, 0x0000000000000000ULL, 0x766437F421BEA391ULL, 0x0000000000000000ULL) \
+    X("count_pop_group_fn", rva_count_pop_group_fn, near_count_pop_group_fn, 0xB0FAA98E6F8C4F64ULL, 0x0000000000000000ULL, 0x334D8B29AB988D00ULL, 0x766437F421BEA391ULL) \
     X("collect_pop_groups_fn", rva_collect_pop_groups_fn, near_collect_pop_groups_fn, 0x155B7302782B4358ULL, 0x0000000000000000ULL, 0x2464F5A6316EA0D2ULL, 0x0000000000000000ULL) \
     X("fastfwd_render_fn", rva_fastfwd_render_fn, near_fastfwd_render_fn, 0x3253241B3221CB6BULL, 0x0000000000000000ULL, 0xC4F9829F076A3EADULL, 0x0000000000000000ULL) \
     X("num_researchable_techs_fn", rva_num_researchable_techs_fn, near_num_researchable_techs_fn, 0x4A794B6C5FE585D7ULL, 0x0000000000000000ULL, 0x705C247038CA6003ULL, 0x0000000000000000ULL) \
-    X("any_galaxy_planet_fn", rva_any_galaxy_planet_fn, near_any_galaxy_planet_fn, 0x6BCA2CF70A710D08ULL, 0x0000000000000000ULL, 0xAB0EF011D6D40234ULL, 0x0000000000000000ULL) \
+    X("any_galaxy_planet_fn", rva_any_galaxy_planet_fn, near_any_galaxy_planet_fn, 0x6BCA2CF70A710D08ULL, 0x0000000000000000ULL, 0x26F6844712A67B52ULL, 0xAB0EF011D6D40234ULL) \
     X("has_modifier_trig_fn", rva_has_modifier_trig_fn, near_has_modifier_trig_fn, 0xDF420C2B7F93F7B3ULL, 0x0000000000000000ULL, 0xD5F08DC1269B47D2ULL, 0x0000000000000000ULL) \
-    X("resolve_scobj_fn", rva_resolve_scobj_fn, near_resolve_scobj_fn, 0xB2AC19AAC940E50BULL, 0x0000000000000000ULL, 0x56A585D536949D6BULL, 0x0000000000000000ULL) \
+    X("resolve_scobj_fn", rva_resolve_scobj_fn, near_resolve_scobj_fn, 0xB2AC19AAC940E50BULL, 0x0000000000000000ULL, 0x437369562CB6BA5EULL, 0x56A585D536949D6BULL) \
     X("rules_has_borders_fn", rva_rules_has_borders_fn, near_rules_has_borders_fn, 0x9C26A98F56739A05ULL, 0x0000000000000000ULL, 0x388E9924EE70F9CDULL, 0x0000000000000000ULL) \
     X("rules_uncapped_hab_fn", rva_rules_uncapped_hab_fn, near_rules_uncapped_hab_fn, 0x9EC4039D03C7B744ULL, 0x0000000000000000ULL, 0x89A2652B0B4CEB54ULL, 0x0000000000000000ULL) \
     X("rules_follow_ideo_fn", rva_rules_follow_ideo_fn, near_rules_follow_ideo_fn, 0xF1CC728086AB6307ULL, 0x0000000000000000ULL, 0xC02929C53AC46440ULL, 0x0000000000000000ULL) \
     X("upd_sys_vis_fn", rva_upd_sys_vis_fn, near_upd_sys_vis_fn, 0x6C6FDEAB8F966025ULL, 0x0000000000000000ULL, 0x1EDC2D3018166443ULL, 0x0000000000000000ULL) \
-    X("fleet_combat_check_fn", rva_fleet_combat_check_fn, near_fleet_combat_check_fn, 0xB099055F1A7CB953ULL, 0x0000000000000000ULL, 0x3ED89693A0DCDDE6ULL, 0x0000000000000000ULL) \
+    X("fleet_combat_check_fn", rva_fleet_combat_check_fn, near_fleet_combat_check_fn, 0xD5276D7BBAA37187ULL, 0xB099055F1A7CB953ULL, 0x62876A21E5CFAA27ULL, 0x3ED89693A0DCDDE6ULL) \
     X("tech_has_prereqs_fn", rva_tech_has_prereqs_fn, near_tech_has_prereqs_fn, 0x3B232B9B653E3AC6ULL, 0x0000000000000000ULL, 0x55BDF957BBD0EF2AULL, 0x0000000000000000ULL) \
     X("has_valid_civic_trig_fn", rva_has_valid_civic_trig_fn, near_has_valid_civic_trig_fn, 0x2E4C5EE4E8CC8B76ULL, 0x0000000000000000ULL, 0x4E26760D7611BEDCULL, 0x0000000000000000ULL) \
     X("has_trait_a_trig_fn", rva_has_trait_a_trig_fn, near_has_trait_a_trig_fn, 0x897AFEC842890A31ULL, 0x0000000000000000ULL, 0x65FAE77769DE92F1ULL, 0x0000000000000000ULL) \
@@ -202,19 +202,19 @@
     X("ai_par_update_fn", rva_ai_par_update_fn, near_ai_par_update_fn, 0x140F20AEAA0580A6ULL, 0x0000000000000000ULL, 0x786E543635FFC620ULL, 0x0000000000000000ULL) \
     X("arr_clear_zero_fn", rva_arr_clear_zero_fn, near_arr_clear_zero_fn, 0x2ACCBC81AC62C299ULL, 0x0000000000000000ULL, 0x89C0740F89332C78ULL, 0x0000000000000000ULL) \
     X("fleet_order_prog_fn", rva_fleet_order_prog_fn, near_fleet_order_prog_fn, 0xB5ADEC6CEA2D490FULL, 0x0000000000000000ULL, 0x7CB9ECA79951CCD1ULL, 0x0000000000000000ULL) \
-    X("mod_recalc_worker_fn", rva_mod_recalc_worker_fn, near_mod_recalc_worker_fn, 0x4BB2B93E527842EFULL, 0x0000000000000000ULL, 0x75A4BE1425B19488ULL, 0x0000000000000000ULL) \
+    X("mod_recalc_worker_fn", rva_mod_recalc_worker_fn, near_mod_recalc_worker_fn, 0x24DCE3B2E9C7463DULL, 0x4BB2B93E527842EFULL, 0xA698DA963710C7C7ULL, 0x75A4BE1425B19488ULL) \
     X("pooled_mod_clone_fn", rva_pooled_mod_clone_fn, near_pooled_mod_clone_fn, 0x98230A8CBDDDC77DULL, 0x0000000000000000ULL, 0xCAB65AAAFFB76682ULL, 0x0000000000000000ULL) \
     X("calc_diplo_acc_fn", rva_calc_diplo_acc_fn, near_calc_diplo_acc_fn, 0x5F0B1B473356A695ULL, 0x0000000000000000ULL, 0x1B4AC3F68B34A386ULL, 0x0000000000000000ULL) \
     X("diplo_res_agr_acc_fn", rva_diplo_res_agr_acc_fn, near_diplo_res_agr_acc_fn, 0x8018AF0B2DEBE1FDULL, 0x0000000000000000ULL, 0x022BC6815379CFEFULL, 0x0000000000000000ULL) \
     X("diplo_def_pact_acc_fn", rva_diplo_def_pact_acc_fn, near_diplo_def_pact_acc_fn, 0x3DF536187EDDF2CBULL, 0x0000000000000000ULL, 0x9CA58EF2BD91E2E9ULL, 0x0000000000000000ULL) \
     X("diplo_other_acc_fn", rva_diplo_other_acc_fn, near_diplo_other_acc_fn, 0xDED320B90E7CB0A5ULL, 0x0000000000000000ULL, 0x5B74EE111D2EB788ULL, 0x0000000000000000ULL) \
-    X("mod_dag_dispatch_fn", rva_mod_dag_dispatch_fn, near_mod_dag_dispatch_fn, 0x9AF9D071CC561594ULL, 0x0000000000000000ULL, 0xD7C3961160CA88C8ULL, 0x0000000000000000ULL) \
+    X("mod_dag_dispatch_fn", rva_mod_dag_dispatch_fn, near_mod_dag_dispatch_fn, 0x9AF9D071CC561594ULL, 0x0000000000000000ULL, 0xAEC780A48CCFD792ULL, 0xD7C3961160CA88C8ULL) \
     X("fleet_mov_calc_fn", rva_fleet_mov_calc_fn, near_fleet_mov_calc_fn, 0x81F98A08781A5B08ULL, 0x0000000000000000ULL, 0x752B4958814CD043ULL, 0x0000000000000000ULL) \
     X("fleet_apply_mov_fn", rva_fleet_apply_mov_fn, near_fleet_apply_mov_fn, 0xE8D8A341AEC1BDB9ULL, 0x0000000000000000ULL, 0xF6099F7A073085B1ULL, 0x0000000000000000ULL) \
-    X("cb_mgr_update_fn", rva_cb_mgr_update_fn, near_cb_mgr_update_fn, 0x9C3D5547D6C56FC4ULL, 0x0000000000000000ULL, 0xFB0BF7F999EA7382ULL, 0x0000000000000000ULL) \
+    X("cb_mgr_update_fn", rva_cb_mgr_update_fn, near_cb_mgr_update_fn, 0x9C3D5547D6C56FC4ULL, 0x0000000000000000ULL, 0x439552CFF6DCEB10ULL, 0xFB0BF7F999EA7382ULL) \
     X("stargraph_findpath_fn", rva_stargraph_findpath_fn, near_stargraph_findpath_fn, 0x098E8D3B613CE532ULL, 0x0000000000000000ULL, 0xA964348E5CC8D9FCULL, 0x0000000000000000ULL) \
     X("ethic_country_attr_fn", rva_ethic_country_attr_fn, near_ethic_country_attr_fn, 0x5E7B542EA9EAFA37ULL, 0x0000000000000000ULL, 0x892E69B833ED3915ULL, 0x0000000000000000ULL) \
-    X("ship_upd_stats_fn", rva_ship_upd_stats_fn, near_ship_upd_stats_fn, 0x4A6EAD6D5A4AF92CULL, 0x0000000000000000ULL, 0x5FDC240242CAA1EEULL, 0x0000000000000000ULL) \
+    X("ship_upd_stats_fn", rva_ship_upd_stats_fn, near_ship_upd_stats_fn, 0xDCBA46BD78AA0A4BULL, 0x4A6EAD6D5A4AF92CULL, 0xDEBFAD4AF20A0031ULL, 0x5FDC240242CAA1EEULL) \
     X("ship_daily_repair_fn", rva_ship_daily_repair_fn, near_ship_daily_repair_fn, 0x75B94949C0A4C9F4ULL, 0x0000000000000000ULL, 0x1EE957091C166053ULL, 0x0000000000000000ULL) \
     X("ship_wep_ratios_fn", rva_ship_wep_ratios_fn, near_ship_wep_ratios_fn, 0xCEF1792CC1EAA62EULL, 0x0000000000000000ULL, 0x3844DBA68846E632ULL, 0x0000000000000000ULL) \
     X("calc_hab_full_fn", rva_calc_hab_full_fn, near_calc_hab_full_fn, 0x34CAC9257148B1C5ULL, 0x0000000000000000ULL, 0x71ABA0852908CBA7ULL, 0x0000000000000000ULL) \
@@ -225,11 +225,11 @@
     X("bldg_trig_col_mod_fn", rva_bldg_trig_col_mod_fn, near_bldg_trig_col_mod_fn, 0x8BF28E6119027D87ULL, 0x0000000000000000ULL, 0xCE216990DAE3BEA3ULL, 0x0000000000000000ULL) \
     X("zone_trig_col_mod_fn", rva_zone_trig_col_mod_fn, near_zone_trig_col_mod_fn, 0x3EFC89E45B0231B9ULL, 0x0000000000000000ULL, 0x2CBF26BAC61A9259ULL, 0x0000000000000000ULL) \
     X("dist_trig_col_mod_fn", rva_dist_trig_col_mod_fn, near_dist_trig_col_mod_fn, 0x334A6C642E39EB0FULL, 0x0000000000000000ULL, 0xE9BE7914C03E56F1ULL, 0x0000000000000000ULL) \
-    X("planet_pop_cmp_fn", rva_planet_pop_cmp_fn, near_planet_pop_cmp_fn, 0x7A42E46269CEFDA2ULL, 0x0000000000000000ULL, 0x404B2DD035325B48ULL, 0x0000000000000000ULL) \
+    X("planet_pop_cmp_fn", rva_planet_pop_cmp_fn, near_planet_pop_cmp_fn, 0x7796057AB9587D82ULL, 0x7A42E46269CEFDA2ULL, 0x1EF0741CE47CC330ULL, 0x404B2DD035325B48ULL) \
     X("timed_flags_tick_fn", rva_timed_flags_tick_fn, near_timed_flags_tick_fn, 0x628D15F12085E850ULL, 0x0000000000000000ULL, 0x859F94F8DF24DC1DULL, 0x0000000000000000ULL) \
     X("econ_add_trig_res_fn", rva_econ_add_trig_res_fn, near_econ_add_trig_res_fn, 0xC8A6F67E4D30DE63ULL, 0x0000000000000000ULL, 0xC903CCE69172B6FCULL, 0x0000000000000000ULL) \
     X("intel_from_pacts_fn", rva_intel_from_pacts_fn, near_intel_from_pacts_fn, 0xADAE4725FE0B408AULL, 0x0000000000000000ULL, 0x53B8984E14B1DC9BULL, 0x0000000000000000ULL) \
-    X("any_species_trig_fn", rva_any_species_trig_fn, near_any_species_trig_fn, 0xAE1166586DA7251AULL, 0x0000000000000000ULL, 0x52374B83055A9B5BULL, 0x0000000000000000ULL) \
+    X("any_species_trig_fn", rva_any_species_trig_fn, near_any_species_trig_fn, 0xAE1166586DA7251AULL, 0x0000000000000000ULL, 0x0980C587E7419567ULL, 0x52374B83055A9B5BULL) \
     X("tech_prereq_isful_fn", rva_tech_prereq_isful_fn, near_tech_prereq_isful_fn, 0x8DAF070E4E1885BBULL, 0x0000000000000000ULL, 0x7FD89A454DD74A94ULL, 0x0000000000000000ULL) \
     X("diplo_will_accept_fn", rva_diplo_will_accept_fn, near_diplo_will_accept_fn, 0x8FEFD0031D6266B8ULL, 0x0000000000000000ULL, 0x077E8B82F733824CULL, 0x0000000000000000ULL) \
     X("count_mutual_rivals_fn", rva_count_mutual_rivals_fn, near_count_mutual_rivals_fn, 0x3D7B08084F7C9FA8ULL, 0x0000000000000000ULL, 0xA1CCD7D4199891F3ULL, 0x0000000000000000ULL) \
@@ -238,7 +238,7 @@
     X("exists_trig_eval_fn", rva_exists_trig_eval_fn, near_exists_trig_eval_fn, 0x6DE3DDECDB4E77CBULL, 0x0000000000000000ULL, 0x331110E3180C4C95ULL, 0x0000000000000000ULL) \
     X("modnode_add_node_fn", rva_modnode_add_node_fn, near_modnode_add_node_fn, 0x5AB1A38F49C0DD36ULL, 0x0000000000000000ULL, 0x7249C65EEC9A15A0ULL, 0x0000000000000000ULL) \
     X("modnode_ensure_uptodate_fn", rva_modnode_ensure_uptodate_fn, near_modnode_ensure_uptodate_fn, 0x9E197624EAC0D774ULL, 0x0000000000000000ULL, 0xDC2AF955A23C18FFULL, 0x0000000000000000ULL) \
-    X("collect_colonizable_sp_fn", rva_collect_colonizable_sp_fn, near_collect_colonizable_sp_fn, 0x5E6160C64EF4AEE2ULL, 0x0000000000000000ULL, 0x2D1844B264ADB846ULL, 0x0000000000000000ULL) \
+    X("collect_colonizable_sp_fn", rva_collect_colonizable_sp_fn, near_collect_colonizable_sp_fn, 0xC0F4FFE14B2164EFULL, 0x5E6160C64EF4AEE2ULL, 0x6E1F56F47F152055ULL, 0x2D1844B264ADB846ULL) \
     X("rh_u64_assign_fn", rva_rh_u64_assign_fn, near_rh_u64_assign_fn, 0x486D2C6977DC8A6BULL, 0x0000000000000000ULL, 0x1D72C3ACAEFFFF8FULL, 0x0000000000000000ULL) \
     X("pop_calc_happiness_fn", rva_pop_calc_happiness_fn, near_pop_calc_happiness_fn, 0xFAA0DC4CADB8E6F9ULL, 0x0000000000000000ULL, 0x3E4D5639FD61A5B4ULL, 0x0000000000000000ULL) \
     X("pop_calc_mod16e_fn", rva_pop_calc_mod16e_fn, near_pop_calc_mod16e_fn, 0xF88B9D684A397B7BULL, 0x0000000000000000ULL, 0x2EEEF48E77EE1130ULL, 0x0000000000000000ULL) \
@@ -252,10 +252,10 @@
     X("sys_blocks_sensors_fn", rva_sys_blocks_sensors_fn, near_sys_blocks_sensors_fn, 0x38DA2AF0A15BBECCULL, 0x0000000000000000ULL, 0xF7459F16046647E8ULL, 0x0000000000000000ULL) \
     X("econ_tbl_reset_fn", rva_econ_tbl_reset_fn, near_econ_tbl_reset_fn, 0x88400E3B2EC495C2ULL, 0x0000000000000000ULL, 0x12CB5466D72A2DB0ULL, 0x0000000000000000ULL) \
     X("econ_tbl_add_fn", rva_econ_tbl_add_fn, near_econ_tbl_add_fn, 0x90EFB192B2B97406ULL, 0x0000000000000000ULL, 0x36E01D1977DEB643ULL, 0x0000000000000000ULL) \
-    X("econ_unit_net_fn", rva_econ_unit_net_fn, near_econ_unit_net_fn, 0x16DD1DBB55F9E27DULL, 0x0000000000000000ULL, 0xC34E31C94DBB1A32ULL, 0x0000000000000000ULL) \
+    X("econ_unit_net_fn", rva_econ_unit_net_fn, near_econ_unit_net_fn, 0x4D3BA98EA45B799FULL, 0x16DD1DBB55F9E27DULL, 0xF7DD3CADE914FD56ULL, 0xC34E31C94DBB1A32ULL) \
     X("upd_surveyed_sys_fn", rva_upd_surveyed_sys_fn, near_upd_surveyed_sys_fn, 0xE297E85224FD7EA6ULL, 0x0000000000000000ULL, 0x775964759BBCF87AULL, 0x0000000000000000ULL) \
     X("tick_timed_mods_fn", rva_tick_timed_mods_fn, near_tick_timed_mods_fn, 0x05FF0392F7664840ULL, 0x0000000000000000ULL, 0x3662C74F9A6797F6ULL, 0x0000000000000000ULL) \
-    X("tech_get_mod_fn", rva_tech_get_mod_fn, near_tech_get_mod_fn, 0x8321DEB6828D066AULL, 0x0000000000000000ULL, 0xC6171B3C8734A1E4ULL, 0x0000000000000000ULL) \
+    X("tech_get_mod_fn", rva_tech_get_mod_fn, near_tech_get_mod_fn, 0x7803AD64231C6AE5ULL, 0x8321DEB6828D066AULL, 0x2D6830D7425E786FULL, 0xC6171B3C8734A1E4ULL) \
     X("border_add_sys_fn", rva_border_add_sys_fn, near_border_add_sys_fn, 0xBA9A99A647CE209DULL, 0x0000000000000000ULL, 0x749C7DA8B35AA7AAULL, 0x0000000000000000ULL) \
     X("fleet_flagship_des_fn", rva_fleet_flagship_des_fn, near_fleet_flagship_des_fn, 0xA4286B56AA33A7AAULL, 0x0000000000000000ULL, 0x6F71A87A0B26B877ULL, 0x0000000000000000ULL) \
     X("ai_enact_decs_fn", rva_ai_enact_decs_fn, near_ai_enact_decs_fn, 0xA9C64A25EADBA318ULL, 0x0000000000000000ULL, 0xFE085CC7CDC519D3ULL, 0x0000000000000000ULL) \
@@ -266,14 +266,14 @@
     X("is_planet_class_trig_fn", rva_is_planet_class_trig_fn, near_is_planet_class_trig_fn, 0x254FE23CE685527BULL, 0x0000000000000000ULL, 0x6A224B3CADF602C2ULL, 0x0000000000000000ULL) \
     X("rand_gen_bulk_fn", rva_rand_gen_bulk_fn, near_rand_gen_bulk_fn, 0x21A9A9073228B960ULL, 0x0000000000000000ULL, 0x5E0F11E929021773ULL, 0x0000000000000000ULL) \
     X("ship_combat_par_fn", rva_ship_combat_par_fn, near_ship_combat_par_fn, 0xA2305F3D5AF83BCBULL, 0x0000000000000000ULL, 0xF866F5578CC6B12EULL, 0x0000000000000000ULL) \
-    X("ship_combat_worker_fn", rva_ship_combat_worker_fn, near_ship_combat_worker_fn, 0x8EBC25BFE7CF788BULL, 0x0000000000000000ULL, 0xB23A5E932D841DCFULL, 0x0000000000000000ULL) \
+    X("ship_combat_worker_fn", rva_ship_combat_worker_fn, near_ship_combat_worker_fn, 0xAD0C0769DB33E8C5ULL, 0x8EBC25BFE7CF788BULL, 0x21EF58FC2CCC0BFDULL, 0xB23A5E932D841DCFULL) \
     X("ship_upd_combat_fn", rva_ship_upd_combat_fn, near_ship_upd_combat_fn, 0x35EDB42CBF0D87AEULL, 0x0000000000000000ULL, 0x7C8B6054702046FCULL, 0x0000000000000000ULL) \
     X("fc_find_worker_fn", rva_fc_find_worker_fn, near_fc_find_worker_fn, 0x1A657F1C5D170D99ULL, 0x0000000000000000ULL, 0x7007B6A670CBE51EULL, 0x0000000000000000ULL) \
     X("ship_aura_tick_fn", rva_ship_aura_tick_fn, near_ship_aura_tick_fn, 0xFE44E34A0E9CB4B3ULL, 0x0000000000000000ULL, 0x2F61FD8350D64E45ULL, 0x0000000000000000ULL) \
     X("aura_entry_get_fn", rva_aura_entry_get_fn, near_aura_entry_get_fn, 0x1CD546E73BFA984DULL, 0x0000000000000000ULL, 0xF08A8D9A2E293E74ULL, 0x0000000000000000ULL) \
     X("tech_has_tier_fn", rva_tech_has_tier_fn, near_tech_has_tier_fn, 0x20FC533B67B5AC3EULL, 0x0000000000000000ULL, 0x3F31F8EEBBF9D8F3ULL, 0x0000000000000000ULL) \
     X("pump_midtick_frame_fn", rva_pump_midtick_frame_fn, near_pump_midtick_frame_fn, 0x3029CD150DBAA0A9ULL, 0x0000000000000000ULL, 0xC74B0C503AA52277ULL, 0x0000000000000000ULL) \
-    X("async_ai_dispatch_fn", rva_async_ai_dispatch_fn, near_async_ai_dispatch_fn, 0x8A5170ED5A2EE717ULL, 0x0000000000000000ULL, 0xDAAD1BE6691E60FFULL, 0x0000000000000000ULL) \
+    X("async_ai_dispatch_fn", rva_async_ai_dispatch_fn, near_async_ai_dispatch_fn, 0x8A5170ED5A2EE717ULL, 0x0000000000000000ULL, 0xEDEFC90E7357B5CDULL, 0xDAAD1BE6691E60FFULL) \
     X("spy_get_infil_level_fn", rva_spy_get_infil_level_fn, near_spy_get_infil_level_fn, 0xBB8C44F0CC4FE63CULL, 0x0000000000000000ULL, 0x5BC609F93065D2CEULL, 0x0000000000000000ULL) \
     X("intel_level_flags_fn", rva_intel_level_flags_fn, near_intel_level_flags_fn, 0x7D066F9D8F2DDF62ULL, 0x0000000000000000ULL, 0xE48F834DAFB6E4A9ULL, 0x0000000000000000ULL) \
     X("intel_pact_flags_fn", rva_intel_pact_flags_fn, near_intel_pact_flags_fn, 0x43EC9E21DB677394ULL, 0x0000000000000000ULL, 0x9469EFD6F12A5DC5ULL, 0x0000000000000000ULL) \
@@ -281,7 +281,7 @@
     X("fed_intel_a_fn", rva_fed_intel_a_fn, near_fed_intel_a_fn, 0x7F32BAE57F608038ULL, 0x0000000000000000ULL, 0x05F0AF40FA1ECBC2ULL, 0x0000000000000000ULL) \
     X("fed_intel_b_fn", rva_fed_intel_b_fn, near_fed_intel_b_fn, 0x8E29E7AFA4456364ULL, 0x0000000000000000ULL, 0xABCB3E7D68896F0BULL, 0x0000000000000000ULL) \
     X("first_contact_lookup_fn", rva_first_contact_lookup_fn, near_first_contact_lookup_fn, 0xF5B9623828930512ULL, 0x0000000000000000ULL, 0xEB49EC0D71B9935FULL, 0x0000000000000000ULL) \
-    X("any_owned_pop_group_fn", rva_any_owned_pop_group_fn, near_any_owned_pop_group_fn, 0x18328EAFACAF2886ULL, 0x0000000000000000ULL, 0x6C8BD764E9FD564AULL, 0x0000000000000000ULL) \
+    X("any_owned_pop_group_fn", rva_any_owned_pop_group_fn, near_any_owned_pop_group_fn, 0x18328EAFACAF2886ULL, 0x0000000000000000ULL, 0xA9CFF772A2C93F48ULL, 0x6C8BD764E9FD564AULL) \
     X("country_update_policies_fn", rva_country_update_policies_fn, near_country_update_policies_fn, 0x1FBDBD3B66FAC050ULL, 0x0000000000000000ULL, 0x23FEE2816BE1D6ECULL, 0x0000000000000000ULL) \
     X("make_rival_possible_fn", rva_make_rival_possible_fn, near_make_rival_possible_fn, 0x4FAC9C66DF6AFF44ULL, 0x0000000000000000ULL, 0x1EAD54C91AEBF2DAULL, 0x0000000000000000ULL) \
     X("diplo_action_possible_fn", rva_diplo_action_possible_fn, near_diplo_action_possible_fn, 0x17D8BC17EF2CEA14ULL, 0x0000000000000000ULL, 0xD7AE49C0619D7262ULL, 0x0000000000000000ULL) \
@@ -309,18 +309,18 @@
     X("tech_check_potential_fn", rva_tech_check_potential_fn, near_tech_check_potential_fn, 0x903EAE0CA14A791EULL, 0x0000000000000000ULL, 0x3CCA1FF436532CC8ULL, 0x0000000000000000ULL) \
     X("border_sdf_gen_fn", rva_border_sdf_gen_fn, near_border_sdf_gen_fn, 0x6E02D080AA3595BEULL, 0x0000000000000000ULL, 0x01EA3F2AD09B4060ULL, 0x0000000000000000ULL) \
     X("border_sdf_row_fn", rva_border_sdf_row_fn, near_border_sdf_row_fn, 0x5AC267B39F392B56ULL, 0x0000000000000000ULL, 0x72A4844FC598176EULL, 0x0000000000000000ULL) \
-    X("border_field_pixel_fn", rva_border_field_pixel_fn, near_border_field_pixel_fn, 0x96EC3BC5A24BA6B5ULL, 0x0000000000000000ULL, 0xA3D5906783446114ULL, 0x0000000000000000ULL) \
+    X("border_field_pixel_fn", rva_border_field_pixel_fn, near_border_field_pixel_fn, 0x740870BA529CC42EULL, 0x96EC3BC5A24BA6B5ULL, 0xCEC6EDC998C2B1F3ULL, 0xA3D5906783446114ULL) \
     X("mega_can_afford_fn", rva_mega_can_afford_fn, near_mega_can_afford_fn, 0x0217EF89C77D4B50ULL, 0x0000000000000000ULL, 0xEFB897ECAE3FA1E6ULL, 0x0000000000000000ULL) \
     X("mega_possible_fn", rva_mega_possible_fn, near_mega_possible_fn, 0x3DC5A4E3C4156ECAULL, 0x0000000000000000ULL, 0x5AC63D895B0A2CAFULL, 0x0000000000000000ULL) \
     X("mega_ai_plan_fn", rva_mega_ai_plan_fn, near_mega_ai_plan_fn, 0x2B20099ADC48A5DDULL, 0x0000000000000000ULL, 0x020FF8ED58412E96ULL, 0x0000000000000000ULL) \
-    X("mega_ship_cands_fn", rva_mega_ship_cands_fn, near_mega_ship_cands_fn, 0x9C4ECAF06B79F965ULL, 0x0000000000000000ULL, 0x93EDBD2C9314572DULL, 0x0000000000000000ULL) \
+    X("mega_ship_cands_fn", rva_mega_ship_cands_fn, near_mega_ship_cands_fn, 0x9C4ECAF06B79F965ULL, 0x0000000000000000ULL, 0xE09A71A8E35CC6B3ULL, 0x93EDBD2C9314572DULL) \
     X("sb_size_allow_bldg_fn", rva_sb_size_allow_bldg_fn, near_sb_size_allow_bldg_fn, 0xD20590B385B5D5B4ULL, 0x0000000000000000ULL, 0x0EB741E1C9DAE7ECULL, 0x0000000000000000ULL) \
     X("sb_size_allow_mod_fn", rva_sb_size_allow_mod_fn, near_sb_size_allow_mod_fn, 0xD20590B385B5D5B4ULL, 0x0000000000000000ULL, 0x0EB741E1C9DAE7ECULL, 0x0000000000000000ULL) \
-    X("sb_can_build_bldg_fn", rva_sb_can_build_bldg_fn, near_sb_can_build_bldg_fn, 0x68FA69C6EF763114ULL, 0x0000000000000000ULL, 0xA24BA26FD71ED20AULL, 0x0000000000000000ULL) \
+    X("sb_can_build_bldg_fn", rva_sb_can_build_bldg_fn, near_sb_can_build_bldg_fn, 0xDF8EBA08221A9E2BULL, 0x68FA69C6EF763114ULL, 0x8C57738E08B2BE79ULL, 0xA24BA26FD71ED20AULL) \
     X("cb_entry_isvalid_fn", rva_cb_entry_isvalid_fn, near_cb_entry_isvalid_fn, 0xC7E21D985D752A99ULL, 0x0000000000000000ULL, 0xA328920953582AE8ULL, 0x0000000000000000ULL) \
     X("country_has_claim_fn", rva_country_has_claim_fn, near_country_has_claim_fn, 0xDF9C698231EDD7E4ULL, 0x0000000000000000ULL, 0x39E992E9A61D3967ULL, 0x0000000000000000ULL) \
-    X("any_rel_country_trig_fn", rva_any_rel_country_trig_fn, near_any_rel_country_trig_fn, 0x2AD3F9E9FDA49B58ULL, 0x0000000000000000ULL, 0xB0489F412AA36CE1ULL, 0x0000000000000000ULL) \
-    X("any_country_trig_fn", rva_any_country_trig_fn, near_any_country_trig_fn, 0x3C0CD4F009381775ULL, 0x0000000000000000ULL, 0x7811418E0B6CE101ULL, 0x0000000000000000ULL) \
+    X("any_rel_country_trig_fn", rva_any_rel_country_trig_fn, near_any_rel_country_trig_fn, 0x2AD3F9E9FDA49B58ULL, 0x0000000000000000ULL, 0xC26425924AE1F4CAULL, 0xB0489F412AA36CE1ULL) \
+    X("any_country_trig_fn", rva_any_country_trig_fn, near_any_country_trig_fn, 0x3C0CD4F009381775ULL, 0x0000000000000000ULL, 0x09BC226C79BF1D32ULL, 0x7811418E0B6CE101ULL) \
     X("mod_clear_parfor_fn", rva_mod_clear_parfor_fn, near_mod_clear_parfor_fn, 0xC9A1F09FC5E74876ULL, 0x0000000000000000ULL, 0x8054CBDB83AC37A0ULL, 0x0000000000000000ULL) \
     X("apply_spynet_mod_fn", rva_apply_spynet_mod_fn, near_apply_spynet_mod_fn, 0xAA4DAB9EC3968C22ULL, 0x0000000000000000ULL, 0xDB09254499A36034ULL, 0x0000000000000000ULL) \
     X("intel_calc_max_fn", rva_intel_calc_max_fn, near_intel_calc_max_fn, 0xD84943ED5F4A8B3FULL, 0x0000000000000000ULL, 0x251AB98C5FE6954FULL, 0x0000000000000000ULL) \
@@ -344,7 +344,7 @@
     X("combat_fleets_upd_fn", rva_combat_fleets_upd_fn, near_combat_fleets_upd_fn, 0xD788F52AAEFFA071ULL, 0x0000000000000000ULL, 0xAC517B9B36E89BEBULL, 0x0000000000000000ULL) \
     X("map_graphics_upd_fn", rva_map_graphics_upd_fn, near_map_graphics_upd_fn, 0x61DC87D6E6649232ULL, 0x0000000000000000ULL, 0xAED7944E14308396ULL, 0x0000000000000000ULL) \
     X("entity_graphics_upd_fn", rva_entity_graphics_upd_fn, near_entity_graphics_upd_fn, 0x136E5E8668A139FCULL, 0x0000000000000000ULL, 0xB5EAF282FD7A71FFULL, 0x0000000000000000ULL) \
-    X("ingame_topbar_upd_fn", rva_ingame_topbar_upd_fn, near_ingame_topbar_upd_fn, 0x9D2C1B171418042CULL, 0x0000000000000000ULL, 0x1EE48D124A161E05ULL, 0x0000000000000000ULL) \
+    X("ingame_topbar_upd_fn", rva_ingame_topbar_upd_fn, near_ingame_topbar_upd_fn, 0x92ADF44F5D474969ULL, 0x9D2C1B171418042CULL, 0x1398490BCD8B3E96ULL, 0x1EE48D124A161E05ULL) \
     X("particle_mgr_upd_fn", rva_particle_mgr_upd_fn, near_particle_mgr_upd_fn, 0xAAB1161FA5BDF449ULL, 0x0000000000000000ULL, 0xE5BC91043B962108ULL, 0x0000000000000000ULL) \
     X("entity_mgr_scene_upd_fn", rva_entity_mgr_scene_upd_fn, near_entity_mgr_scene_upd_fn, 0x6F7AB5E39F8A24A0ULL, 0x0000000000000000ULL, 0x87817A1F2D329E23ULL, 0x0000000000000000ULL) \
     X("border_field_gen_fn", rva_border_field_gen_fn, near_border_field_gen_fn, 0x9091891F9624B903ULL, 0x0000000000000000ULL, 0x08E4AEB9A137E6FCULL, 0x0000000000000000ULL) \
@@ -356,6 +356,6 @@
     X("hyperlane_allpairs_fn", rva_hyperlane_allpairs_fn, near_hyperlane_allpairs_fn, 0x9DE1D757D274FA88ULL, 0x0000000000000000ULL, 0x623F65D0AE241D29ULL, 0x0000000000000000ULL) \
     X("gui_update_pos_fn", rva_gui_update_pos_fn, near_gui_update_pos_fn, 0xCA5EE5848FAC1206ULL, 0x0000000000000000ULL, 0x86D477F639481339ULL, 0x0000000000000000ULL) \
     X("collect_valid_sys_fn", rva_collect_valid_sys_fn, near_collect_valid_sys_fn, 0x5182F88995B92A26ULL, 0x0000000000000000ULL, 0xDBA3454FF13E829BULL, 0x0000000000000000ULL) \
-    X("any_system_trig_fn", rva_any_system_trig_fn, near_any_system_trig_fn, 0xD90F55CB4174B159ULL, 0x0000000000000000ULL, 0xD56BB7D9DAF54CFAULL, 0x0000000000000000ULL) \
+    X("any_system_trig_fn", rva_any_system_trig_fn, near_any_system_trig_fn, 0xD90F55CB4174B159ULL, 0x0000000000000000ULL, 0xA543E6400FEF2B28ULL, 0xD56BB7D9DAF54CFAULL) \
     X("filter_sys_cands_fn", rva_filter_sys_cands_fn, near_filter_sys_cands_fn, 0x19B893B3CE07BA5EULL, 0x0000000000000000ULL, 0xCFD8DF8999567825ULL, 0x0000000000000000ULL) \
     X("find_sys_fleet_act_fn", rva_find_sys_fleet_act_fn, near_find_sys_fleet_act_fn, 0x954F1C3069097AEFULL, 0x0000000000000000ULL, 0x49F257F51DADE8A7ULL, 0x0000000000000000ULL)

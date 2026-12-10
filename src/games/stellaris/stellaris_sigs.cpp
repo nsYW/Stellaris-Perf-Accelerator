@@ -22,10 +22,10 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
-constexpr uint32_t kCacheVersion = 2u;
+constexpr uint32_t kCacheVersion = 3u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v101_0rva_body_contracts_20261210";
+    static constexpr char kTag[] = "stellaris_perf_accel_v102_0rva_body_contracts_fullchunk_20261211";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -9115,6 +9115,22 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
     // Respect pe.allow_parallel (false on live /MT host startup to avoid spawning threads
     // before host _initterm_e completes; true on offline buffer runs).
     const bool ok = SolveAllOnPeView(pe, out_sigs);
+    // Universal Post-Solve RVA Bounds Gate: zero any out-of-image RVA before caching or hooking.
+    if (ok) {
+        std::vector<uint32_t> san_rvas, san_offs;
+        std::vector<uint8_t> san_extra;
+        PackToCache(out_sigs, san_rvas, san_offs, san_extra);
+        bool any_bad = false;
+        for (uint32_t& v : san_rvas) {
+            if (v >= pe.size_of_image) {
+                v = 0u;
+                any_bad = true;
+            }
+        }
+        if (any_bad) {
+            UnpackFromCache(san_rvas, san_offs, san_extra.data(), san_extra.size(), out_sigs);
+        }
+    }
     QueryPerformanceCounter(&t1);
     out_sigs.from_disk_cache = false;
     out_sigs.solve_ms = (freq.QuadPart > 0)
