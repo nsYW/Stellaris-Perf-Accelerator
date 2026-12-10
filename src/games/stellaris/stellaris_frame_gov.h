@@ -6,7 +6,7 @@ namespace stellaris_frame {
 struct FrameGovConfig {
     bool   fg_speed5_decouple             = true;
     double fg_speed5_render_ms            = 16.0;
-    double fg_speed5_lategame_render_ms   = 250.0;
+    double fg_speed5_lategame_render_ms   = 16.0;
     double fg_input_grace_ms              = 250.0;
     double bg_render_interval_ms          = 350.0;
     bool   startup_skip_vsync             = true;

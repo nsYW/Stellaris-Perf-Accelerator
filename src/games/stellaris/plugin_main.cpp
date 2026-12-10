@@ -241,7 +241,7 @@ void InitPlugin(HMODULE hMod) {
     stellaris_frame::FrameGovConfig fg_cfg{};
     fg_cfg.fg_speed5_decouple           = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
     fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 250, ini));
+    fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 16, ini));
     fg_cfg.fg_input_grace_ms            = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_input_grace_ms", 250, ini));
     fg_cfg.bg_render_interval_ms        = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
     fg_cfg.startup_skip_vsync             = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;

@@ -268,7 +268,11 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     }
     const double base_ms = EffectiveRenderIntervalMs(now_ms);
     if (base_ms <= 0.0) return false;
-    const double midtick_ms = (base_ms * 4.0 > 1000.0) ? (base_ms * 4.0) : 1000.0;
+    // Honor smooth 30-60+ FPS targets during mid-tick rendering too; only widen to 1000ms+
+    // when backgrounded or when user explicitly configures a low-FPS late-game throttle (>33ms).
+    const double midtick_ms = (base_ms <= 33.0)
+        ? base_ms
+        : ((base_ms * 4.0 > 1000.0) ? (base_ms * 4.0) : 1000.0);
     const double elapsed_ms = now_ms - g_last_render_done_ms;
     if (elapsed_ms < midtick_ms) {
         if (out_rem_ms) *out_rem_ms = midtick_ms - elapsed_ms;

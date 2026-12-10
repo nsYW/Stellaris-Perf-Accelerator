@@ -128,6 +128,56 @@ unsigned CalcScanWorkers(const sig_engine::PeView& pe, size_t work_items) noexce
     return (hw > 0u) ? hw : 1u;
 }
 
+// Compute and validate a direct rel32 branch/call target inside `.text`.
+inline uint32_t ValidDirectBranchTarget(const sig_engine::PeView& pe,
+                                        uint32_t insn_rva,
+                                        const sig_x64::InsnInfo& info) noexcept {
+    if (!info.is_direct_call_rel32 && !info.is_direct_jmp_rel32) return 0u;
+    const int64_t tgt = static_cast<int64_t>(insn_rva) + info.len + info.rel32;
+    if (tgt <= 0 || tgt > 0xFFFFFFFFLL) return 0u;
+    const uint32_t rva = static_cast<uint32_t>(tgt);
+    return pe.IsTextRva(rva) ? rva : 0u;
+}
+
+// Walk instruction boundaries forward from an aligned code RVA up to `limit` bytes.
+// Stops immediately if decoding fails (`info.len == 0`) or `cb` returns false.
+template <typename Fn>
+void ForEachInsnFrom(const sig_engine::PeView& pe,
+                     uint32_t base_rva,
+                     uint32_t limit,
+                     Fn&& cb) {
+    if (!base_rva || limit == 0u) return;
+    const uint8_t* p = pe.RvaToPtr(base_rva, limit);
+    if (!p) return;
+    uint32_t off = 0u;
+    while (off < limit) {
+        const sig_x64::InsnInfo info = sig_x64::DecodeInsn(p + off, limit - off);
+        if (info.len == 0u || off + info.len > limit) break;
+        if (!cb(off, p + off, info)) break;
+        off += info.len;
+    }
+}
+
+// Walk instruction boundaries forward from an aligned code RVA and invoke `cb(off, target_rva)`
+// for every direct `call rel32` starting in `[min_off, max_off)` whose target lies inside `.text`.
+template <typename Fn>
+void ForEachCallInWindow(const sig_engine::PeView& pe,
+                         uint32_t base_rva,
+                         uint32_t min_off,
+                         uint32_t max_off,
+                         Fn&& cb) {
+    if (!base_rva || max_off <= min_off) return;
+    ForEachInsnFrom(pe, base_rva, max_off, [&](uint32_t off, const uint8_t*, const sig_x64::InsnInfo& info) -> bool {
+        if (off >= min_off && off + 5u <= max_off && info.is_direct_call_rel32) {
+            const uint32_t tgt = ValidDirectBranchTarget(pe, base_rva + off, info);
+            if (tgt) {
+                if (!cb(off, tgt)) return false;
+            }
+        }
+        return true;
+    });
+}
+
 template <typename Fn>
 void ForEachCallTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
     if (!target_rva || !pe.text.ptr) return;
@@ -140,22 +190,23 @@ void ForEachCallTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
         }
         return;
     }
-    const uint8_t* text = pe.text.ptr;
-    const uint32_t tv   = pe.text.va;
-    const uint32_t ts   = pe.text.SpanSize();
-    const uint8_t* cur  = text;
-    const uint8_t* const end = (ts >= 5u) ? (text + ts - 4u) : text;
-    while (cur < end) {
-        const auto* hit = static_cast<const uint8_t*>(
-            std::memchr(cur, 0xE8, static_cast<size_t>(end - cur)));
-        if (!hit) break;
-        const uint32_t off = static_cast<uint32_t>(hit - text);
-        int32_t rel = 0;
-        std::memcpy(&rel, hit + 1u, 4u);
-        if (static_cast<uint32_t>(static_cast<int64_t>(tv + off) + 5 + rel) == target_rva) {
-            if (!cb(tv + off)) break;
-        }
-        cur = hit + 1u;
+    for (const auto& fn : pe.pdata_fns) {
+        if (fn.end_rva <= fn.begin_rva) continue;
+        const uint32_t sz = fn.end_rva - fn.begin_rva;
+        bool stop = false;
+        ForEachInsnFrom(pe, fn.begin_rva, sz, [&](uint32_t off, const uint8_t*, const sig_x64::InsnInfo& info) -> bool {
+            if (info.is_direct_call_rel32) {
+                const uint32_t dst = ValidDirectBranchTarget(pe, fn.begin_rva + off, info);
+                if (dst == target_rva) {
+                    if (!cb(fn.begin_rva + off)) {
+                        stop = true;
+                        return false;
+                    }
+                }
+            }
+            return true;
+        });
+        if (stop) break;
     }
 }
 
@@ -1586,25 +1637,35 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
                     // Locate `lea rcx, [rsp+0x40]; call CString::Append; mov rbx, rdi; mov r13d, 1`
                     static constexpr uint8_t kPreLoop[5]  = {0x48u, 0x8Du, 0x4Cu, 0x24u, 0x40u};
                     static constexpr uint8_t kLoopInit[9] = {0x48u, 0x8Bu, 0xDFu, 0x41u, 0xBDu, 0x01u, 0x00u, 0x00u, 0x00u};
-                    for (uint32_t i = 0u; i + 20u <= sz; ++i) {
-                        if (std::memcmp(p + i, kPreLoop, 5u) == 0 && p[i + 5u] == 0xE8u &&
-                            std::memcmp(p + i + 10u, kLoopInit, 9u) == 0) {
-                            const uint32_t app_tgt = DecodeRel32Target(pe, b + i + 5u, 1u, 5u, true);
-                            if (app_tgt && pe.IsTextRva(app_tgt)) {
-                                out.rva_cstring_append    = app_tgt;
-                                out.rva_clog_nl_loop_site = b + i + 10u;
-                                // Scan forward up to 64 bytes for `cmp rcx, r13; jb rel8` (49 3B CD 72 xx) -> done target
-                                for (uint32_t j = i + 19u; j + 5u <= sz && j < i + 72u; ++j) {
-                                    if (p[j] == 0x49u && p[j + 1u] == 0x3Bu && p[j + 2u] == 0xCDu && p[j + 3u] == 0x72u) {
-                                        const int8_t rel8 = static_cast<int8_t>(p[j + 4u]);
-                                        out.rva_clog_nl_done_tgt = static_cast<uint32_t>(static_cast<int64_t>(b + j + 5u) + rel8);
-                                        break;
-                                    }
+                    ForEachInsnFrom(pe, b, sz, [&](uint32_t i, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (i + 20u <= sz && info.len == 5u && std::memcmp(ip, kPreLoop, 5u) == 0) {
+                            const auto cinfo = sig_x64::DecodeInsn(ip + 5u, sz - (i + 5u));
+                            if (cinfo.len == 5u && cinfo.is_direct_call_rel32 &&
+                                std::memcmp(ip + 10u, kLoopInit, 9u) == 0) {
+                                const uint32_t app_tgt = ValidDirectBranchTarget(pe, b + i + 5u, cinfo);
+                                if (app_tgt) {
+                                    out.rva_cstring_append    = app_tgt;
+                                    out.rva_clog_nl_loop_site = b + i + 10u;
+                                    // Scan forward up to 53 bytes on instruction boundaries for `cmp rcx, r13; jb rel8`
+                                    const uint32_t scan_lim = (i + 72u < sz) ? (72u - 19u) : (sz - (i + 19u));
+                                    ForEachInsnFrom(pe, b + i + 19u, scan_lim, [&](uint32_t j, const uint8_t* jp, const sig_x64::InsnInfo& jinfo) -> bool {
+                                        if (jinfo.len == 3u && j + 5u <= scan_lim &&
+                                            jp[0] == 0x49u && jp[1] == 0x3Bu && jp[2] == 0xCDu && jp[3] == 0x72u) {
+                                            const int8_t rel8 = static_cast<int8_t>(jp[4]);
+                                            const uint32_t done_rva = static_cast<uint32_t>(static_cast<int64_t>(b + i + 19u + j + 5u) + rel8);
+                                            if (pe.IsTextRva(done_rva)) {
+                                                out.rva_clog_nl_done_tgt = done_rva;
+                                            }
+                                            return false;
+                                        }
+                                        return true;
+                                    });
                                 }
+                                return false;
                             }
-                            break;
                         }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -1859,18 +1920,20 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
             uint32_t rb = 0u, re = 0u;
             if (pe.LookupFunction(rem_fn, rb, re)) {
                 const uint32_t rsz = re - rb;
-                const uint8_t* rp  = pe.RvaToPtr(rb, rsz);
-                if (rp) {
-                    for (uint32_t i = 0u; i + 8u <= rsz; ++i) {
-                        if (rp[i] == 0x48u && rp[i + 1u] == 0x8Bu && rp[i + 2u] == 0xD7u && rp[i + 3u] == 0xE8u) {
-                            const uint32_t dst = DecodeRel32Target(pe, rb + i + 3u, 1u, 5u, true);
-                            if (dst && pe.IsTextRva(dst)) {
+                ForEachInsnFrom(pe, rb, rsz, [&](uint32_t i, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (info.len == 3u && i + 8u <= rsz &&
+                        ip[0] == 0x48u && ip[1] == 0x8Bu && ip[2] == 0xD7u) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 3u, rsz - (i + 3u));
+                        if (cinfo.is_direct_call_rel32) {
+                            const uint32_t dst = ValidDirectBranchTarget(pe, rb + i + 3u, cinfo);
+                            if (dst) {
                                 ctor_fn = dst;
-                                break;
+                                return false;
                             }
                         }
                     }
-                }
+                    return true;
+                });
             }
             // Locate the sole sibling function calling ctor_fn -> InsertAt (0x1D749F0)
             if (ctor_fn) {
@@ -2352,20 +2415,16 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
                     if (sp && std::memcmp(sp, kCmpSteal, sizeof(kCmpSteal)) == 0 &&
                         cp && std::memcmp(cp, kCheckTask, sizeof(kCheckTask)) == 0) {
                         uint32_t loop_rva = 0u;
-                        const uint8_t* tp = pe.RvaToPtr(pump_rva, 0xB0u);
-                        if (tp) {
-                            for (uint32_t j = 0x60u; j + 5u <= 0xA8u; ++j) {
-                                if (tp[j] == 0xE9u) {
-                                    int32_t rel = 0;
-                                    std::memcpy(&rel, tp + j + 1u, 4u);
-                                    const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(pump_rva + j + 5u) + rel);
-                                    if (dst < site_rva && (site_rva - dst) < 0x120u) {
-                                        loop_rva = dst;
-                                        break;
-                                    }
+                        ForEachInsnFrom(pe, pump_rva, 0xB0u, [&](uint32_t j, const uint8_t*, const sig_x64::InsnInfo& info) -> bool {
+                            if (j >= 0x60u && j + 5u <= 0xA8u && info.is_direct_jmp_rel32) {
+                                const uint32_t dst = ValidDirectBranchTarget(pe, pump_rva + j, info);
+                                if (dst && dst < site_rva && (site_rva - dst) < 0x120u) {
+                                    loop_rva = dst;
+                                    return false;
                                 }
                             }
-                        }
+                            return true;
+                        });
                         if (loop_rva) {
                             const uint32_t fn_rva = ResolveRootFunctionRva(pe, site_rva);
                             out.parfor_sites[pf_cnt].site_rva = site_rva;
@@ -2538,20 +2597,22 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             if (hit) {
                 const uint32_t copy_site = hit + 10u; // 0x02EE278
                 // Verify `or r14d, 1; xor ebx, ebx; jmp rel32` near +0x13C
-                const uint8_t* p = pe.RvaToPtr(copy_site, 0x160u);
-                if (p) {
-                    for (uint32_t j = 0x120u; j + 11u <= 0x158u; ++j) {
-                        if (p[j] == 0x41u && p[j + 1u] == 0x83u && p[j + 2u] == 0xCEu && p[j + 3u] == 0x01u &&
-                            p[j + 4u] == 0x33u && p[j + 5u] == 0xDBu && p[j + 6u] == 0xE9u) {
-                            const uint32_t tgt = DecodeRel32Target(pe, copy_site + j + 6u, 1u, 5u, true);
+                ForEachInsnFrom(pe, copy_site, 0x160u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x120u && j + 11u <= 0x158u && info.len == 4u &&
+                        ip[0] == 0x41u && ip[1] == 0x83u && ip[2] == 0xCEu && ip[3] == 0x01u &&
+                        ip[4] == 0x33u && ip[5] == 0xDBu) {
+                        const auto jinfo = sig_x64::DecodeInsn(ip + 6u, 0x160u - (j + 6u));
+                        if (jinfo.is_direct_jmp_rel32) {
+                            const uint32_t tgt = ValidDirectBranchTarget(pe, copy_site + j + 6u, jinfo);
                             if (tgt) {
                                 out.rva_ship_upd_copy_site = copy_site;
                                 out.rva_ship_upd_call_tgt  = tgt;
                             }
-                            break;
+                            return false;
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -2572,38 +2633,47 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                 const uint8_t* p = pe.RvaToPtr(copy_site, 0x480u);
                 if (p) {
                     // Find `or r14d, 1; jmp rel32` -> call_tgt (0x02EF805)
-                    for (uint32_t j = 0x140u; j + 9u <= 0x180u; ++j) {
-                        if (p[j] == 0x41u && p[j + 1u] == 0x83u && p[j + 2u] == 0xCEu && p[j + 3u] == 0x01u &&
-                            p[j + 4u] == 0xE9u) {
-                            const uint32_t call_tgt = DecodeRel32Target(pe, copy_site + j + 4u, 1u, 5u, true);
-                            if (call_tgt) {
-                                out.rva_fleet_mis_skip_site = skip_site;
-                                out.rva_fleet_mis_copy_site = copy_site;
-                                out.rva_fleet_mis_call_tgt  = call_tgt;
-                                // Extract `call CStrikeCraftManager::Update` at call_tgt + 0x0E (`lea rcx, [rbx+0x930]; call rel32`)
-                                const uint8_t* cp = pe.RvaToPtr(call_tgt, 0x28u);
-                                if (cp) {
-                                    for (uint32_t k = 0u; k + 12u <= 0x24u; ++k) {
-                                        if (cp[k] == 0x48u && cp[k + 1u] == 0x8Du && cp[k + 2u] == 0x8Bu &&
-                                            cp[k + 3u] == 0x30u && cp[k + 4u] == 0x09u && cp[k + 7u] == 0xE8u) {
-                                            out.rva_strike_craft_mgr_upd = DecodeRel32Target(pe, call_tgt + k + 7u, 1u, 5u, true);
+                    ForEachInsnFrom(pe, copy_site, 0x180u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (j >= 0x140u && j + 9u <= 0x180u && info.len == 4u &&
+                            ip[0] == 0x41u && ip[1] == 0x83u && ip[2] == 0xCEu && ip[3] == 0x01u) {
+                            const auto jinfo = sig_x64::DecodeInsn(ip + 4u, 0x180u - (j + 4u));
+                            if (jinfo.is_direct_jmp_rel32) {
+                                const uint32_t call_tgt = ValidDirectBranchTarget(pe, copy_site + j + 4u, jinfo);
+                                if (call_tgt) {
+                                    out.rva_fleet_mis_skip_site = skip_site;
+                                    out.rva_fleet_mis_copy_site = copy_site;
+                                    out.rva_fleet_mis_call_tgt  = call_tgt;
+                                    // Extract `call CStrikeCraftManager::Update` at call_tgt + 0x0E (`lea rcx, [rbx+0x930]; call rel32`)
+                                    ForEachInsnFrom(pe, call_tgt, 0x28u, [&](uint32_t k, const uint8_t* kip, const sig_x64::InsnInfo& kinfo) -> bool {
+                                        if (k + 12u <= 0x24u && kinfo.len == 7u &&
+                                            kip[0] == 0x48u && kip[1] == 0x8Du && kip[2] == 0x8Bu &&
+                                            kip[3] == 0x30u && kip[4] == 0x09u) {
+                                            const auto cinfo = sig_x64::DecodeInsn(kip + 7u, 0x28u - (k + 7u));
+                                            if (cinfo.is_direct_call_rel32) {
+                                                const uint32_t sc_tgt = ValidDirectBranchTarget(pe, call_tgt + k + 7u, cinfo);
+                                                if (sc_tgt) {
+                                                    out.rva_strike_craft_mgr_upd = sc_tgt;
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        return true;
+                                    });
+                                    // Find `inc r15; cmp r15, r12; jl` (49 FF C7 4D 3B FC 0F 8C) for next_tgt (0x02EFA24)
+                                    for (uint32_t k = 0x3E0u; k + 8u <= 0x478u; ++k) {
+                                        if (p[k] == 0x49u && p[k + 1u] == 0xFFu && p[k + 2u] == 0xC7u &&
+                                            p[k + 3u] == 0x4Du && p[k + 4u] == 0x3Bu && p[k + 5u] == 0xFCu &&
+                                            p[k + 6u] == 0x0Fu && p[k + 7u] == 0x8Cu) {
+                                            out.rva_fleet_mis_next_tgt = copy_site + k;
                                             break;
                                         }
                                     }
                                 }
-                                // Find `inc r15; cmp r15, r12; jl` (49 FF C7 4D 3B FC 0F 8C) for next_tgt (0x02EFA24)
-                                for (uint32_t k = 0x3E0u; k + 8u <= 0x478u; ++k) {
-                                    if (p[k] == 0x49u && p[k + 1u] == 0xFFu && p[k + 2u] == 0xC7u &&
-                                        p[k + 3u] == 0x4Du && p[k + 4u] == 0x3Bu && p[k + 5u] == 0xFCu &&
-                                        p[k + 6u] == 0x0Fu && p[k + 7u] == 0x8Cu) {
-                                        out.rva_fleet_mis_next_tgt = copy_site + k;
-                                        break;
-                                    }
-                                }
+                                return false;
                             }
-                            break;
                         }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -2650,15 +2720,19 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                 const uint8_t* p = pe.RvaToPtr(loop_site, 0x40u);
                 if (p && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0xF8u && p[3] == 0x8Bu && p[4] == 0xDEu) {
                     out.rva_sys_access_loop_site = loop_site;
-                    for (uint32_t j = 0x10u; j + 10u <= 0x38u; ++j) {
-                        if (p[j] == 0xE8u && p[j + 5u] == 0x84u && p[j + 6u] == 0xC0u) {
-                            out.rva_sys_access_check_fn = DecodeRel32Target(pe, loop_site + j, 1u, 5u, true);
+                    ForEachInsnFrom(pe, loop_site, 0x40u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (j >= 0x10u && j + 10u <= 0x38u) {
+                            if (info.is_direct_call_rel32 && ip[5] == 0x84u && ip[6] == 0xC0u) {
+                                const uint32_t tgt = ValidDirectBranchTarget(pe, loop_site + j, info);
+                                if (tgt) out.rva_sys_access_check_fn = tgt;
+                            }
+                            if (info.len == 3u && ip[0] == 0x83u && ip[1] == 0xFBu && ip[2] == 0x06u && ip[3] == 0x7Cu) {
+                                out.rva_sys_access_loop_done = loop_site + j + 5u; // 0x00820726
+                                return false;
+                            }
                         }
-                        if (p[j] == 0x83u && p[j + 1u] == 0xFBu && p[j + 2u] == 0x06u && p[j + 3u] == 0x7Cu) {
-                            out.rva_sys_access_loop_done = loop_site + j + 5u; // 0x00820726
-                            break;
-                        }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -2709,20 +2783,26 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                         }
                     }
                     // Extract call 0x3a9a00 + hit_tgt (0xE8F6BA) + miss_tgt (0xE8F6D3)
-                    for (uint32_t j = 0xE0u; j + 16u <= 0x150u; ++j) {
-                        if (p[j] == 0xE8u && p[j + 5u] == 0x4Cu && p[j + 6u] == 0x39u && p[j + 7u] == 0x6Cu &&
-                            p[j + 8u] == 0x24u && p[j + 9u] == 0x70u && p[j + 10u] == 0x7Cu) {
-                            out.rva_vec2_len_sq_fn = DecodeRel32Target(pe, site + j, 1u, 5u, true);
-                            const int8_t hit_rel8 = static_cast<int8_t>(p[j + 11u]);
-                            out.rva_fleet_combat_hit_tgt = static_cast<uint32_t>(static_cast<int64_t>(site + j + 12u) + hit_rel8);
+                    ForEachInsnFrom(pe, site, 0x160u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (j >= 0xE0u && j + 16u <= 0x150u) {
+                            if (info.is_direct_call_rel32 && ip[5] == 0x4Cu && ip[6] == 0x39u && ip[7] == 0x6Cu &&
+                                ip[8] == 0x24u && ip[9] == 0x70u && ip[10] == 0x7Cu) {
+                                const uint32_t tgt = ValidDirectBranchTarget(pe, site + j, info);
+                                if (tgt) out.rva_vec2_len_sq_fn = tgt;
+                                const int8_t hit_rel8 = static_cast<int8_t>(ip[11]);
+                                const uint32_t hit_rva = static_cast<uint32_t>(static_cast<int64_t>(site + j + 12u) + hit_rel8);
+                                if (pe.IsTextRva(hit_rva)) out.rva_fleet_combat_hit_tgt = hit_rva;
+                            }
+                            if (ip[0] == 0x4Cu && ip[1] == 0x3Bu && ip[2] == 0x64u && ip[3] == 0x24u &&
+                                ip[4] == 0x78u && ip[5] == 0x7Du) {
+                                const int8_t miss_rel8 = static_cast<int8_t>(ip[6]);
+                                const uint32_t miss_rva = static_cast<uint32_t>(static_cast<int64_t>(site + j + 7u) + miss_rel8);
+                                if (pe.IsTextRva(miss_rva)) out.rva_fleet_combat_miss_tgt = miss_rva;
+                                return false;
+                            }
                         }
-                        if (p[j] == 0x4Cu && p[j + 1u] == 0x3Bu && p[j + 2u] == 0x64u && p[j + 3u] == 0x24u &&
-                            p[j + 4u] == 0x78u && p[j + 5u] == 0x7Du) {
-                            const int8_t miss_rel8 = static_cast<int8_t>(p[j + 6u]);
-                            out.rva_fleet_combat_miss_tgt = static_cast<uint32_t>(static_cast<int64_t>(site + j + 7u) + miss_rel8);
-                            break;
-                        }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -2759,16 +2839,17 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             const uint32_t hit = find_unique(kPat, sizeof(kPat));
             if (hit) {
                 out.rva_dirty_hashset_merge = ResolveRootFunctionRva(pe, hit);
-                const uint8_t* p = pe.RvaToPtr(hit, 0xD0u);
-                if (p) {
-                    for (uint32_t j = 0x80u; j + 9u <= 0xC8u; ++j) {
-                        if (p[j] == 0xE8u && p[j + 5u] == 0x48u && p[j + 6u] == 0x83u &&
-                            p[j + 7u] == 0xC3u && p[j + 8u] == 0x08u) {
-                            out.rva_dirty_hashset_insert = DecodeRel32Target(pe, hit + j, 1u, 5u, true);
-                            break;
+                ForEachInsnFrom(pe, hit, 0xD0u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x80u && j + 9u <= 0xC8u && info.is_direct_call_rel32 &&
+                        ip[5] == 0x48u && ip[6] == 0x83u && ip[7] == 0xC3u && ip[8] == 0x08u) {
+                        const uint32_t tgt = ValidDirectBranchTarget(pe, hit + j, info);
+                        if (tgt) {
+                            out.rva_dirty_hashset_insert = tgt;
+                            return false;
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -2836,15 +2917,20 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             if (hit) {
                 const uint32_t fn = ResolveRootFunctionRva(pe, hit);
                 out.rva_shipsize_get_mod_val = fn;
-                const uint8_t* p = pe.RvaToPtr(hit, 0x50u);
-                if (p) {
-                    for (uint32_t j = 0x20u; j + 7u <= 0x48u; ++j) {
-                        if (p[j] == 0x49u && p[j + 1u] == 0x8Bu && p[j + 2u] == 0xCAu && p[j + 3u] == 0xE8u) {
-                            out.rva_shipsize_alias_fn = DecodeRel32Target(pe, hit + j + 3u, 1u, 5u, true);
-                            break;
+                ForEachInsnFrom(pe, hit, 0x50u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x20u && j + 8u <= 0x50u && info.len == 3u &&
+                        ip[0] == 0x49u && ip[1] == 0x8Bu && ip[2] == 0xCAu) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 3u, 0x50u - (j + 3u));
+                        if (cinfo.is_direct_call_rel32) {
+                            const uint32_t tgt = ValidDirectBranchTarget(pe, hit + j + 3u, cinfo);
+                            if (tgt) {
+                                out.rva_shipsize_alias_fn = tgt;
+                                return false;
+                            }
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -2863,12 +2949,20 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                     int32_t rel = 0;
                     std::memcpy(&rel, text + (hit - tv) + 18u, 4u);
                     out.rva_cloak_shared_done = static_cast<uint32_t>(static_cast<int64_t>(hit + 22u) + rel);
-                    for (uint32_t j = 0x160u; j + 10u <= 0x195u; ++j) {
-                        if (p[j] == 0x49u && p[j + 1u] == 0x8Bu && p[j + 2u] == 0xCEu && p[j + 3u] == 0xE8u) {
-                            out.rva_cloak_map_upsert = DecodeRel32Target(pe, site + j + 3u, 1u, 5u, true);
-                            break;
+                    ForEachInsnFrom(pe, site, 0x1D0u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (j >= 0x160u && j + 10u <= 0x195u && info.len == 3u &&
+                            ip[0] == 0x49u && ip[1] == 0x8Bu && ip[2] == 0xCEu) {
+                            const auto cinfo = sig_x64::DecodeInsn(ip + 3u, 0x1D0u - (j + 3u));
+                            if (cinfo.is_direct_call_rel32) {
+                                const uint32_t tgt = ValidDirectBranchTarget(pe, site + j + 3u, cinfo);
+                                if (tgt) {
+                                    out.rva_cloak_map_upsert = tgt;
+                                    return false;
+                                }
+                            }
                         }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -2883,20 +2977,22 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             if (hit) {
                 const uint32_t fn = ResolveRootFunctionRva(pe, hit);
                 out.rva_check_aura_changes = fn;
-                const uint8_t* p = pe.RvaToPtr(fn, 0x1B8u);
-                if (p) {
-                    for (uint32_t j = 0x180u; j + 12u <= 0x1B0u; ++j) {
-                        if (p[j] == 0x48u && p[j + 1u] == 0x8Du && p[j + 2u] == 0x0Du && p[j + 7u] == 0xE8u) {
+                ForEachInsnFrom(pe, fn, 0x1B8u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x180u && j + 12u <= 0x1B0u && info.len == 7u &&
+                        ip[0] == 0x48u && ip[1] == 0x8Du && ip[2] == 0x0Du) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 7u, 0x1B8u - (j + 7u));
+                        if (cinfo.is_direct_call_rel32) {
                             const uint32_t vec = DecodeRel32Target(pe, fn + j, 3u, 7u, false);
-                            const uint32_t pfn = DecodeRel32Target(pe, fn + j + 7u, 1u, 5u, true);
+                            const uint32_t pfn = ValidDirectBranchTarget(pe, fn + j + 7u, cinfo);
                             if (vec && pfn && IsDataVirtualRva(pe, vec, 16u)) {
                                 out.rva_dirty_ships_vec  = vec;
                                 out.rva_dirty_ships_push = pfn;
                             }
-                            break;
+                            return false;
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -2937,20 +3033,25 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
 
         // Extract rva_strike_craft_launch & rva_combat_regen_def from rva_econ_mod_twin (0x0072E280)
         if (out.rva_econ_mod_twin) {
-            const uint8_t* p = pe.RvaToPtr(out.rva_econ_mod_twin, 0x350u);
-            if (p) {
-                for (uint32_t j = 0x270u; j + 12u <= 0x320u; ++j) {
-                    if (!out.rva_strike_craft_launch &&
-                        p[j] == 0x48u && p[j + 1u] == 0x81u && p[j + 2u] == 0xC1u &&
-                        p[j + 3u] == 0x30u && p[j + 4u] == 0x09u && p[j + 7u] == 0xE8u) {
-                        out.rva_strike_craft_launch = DecodeRel32Target(pe, out.rva_econ_mod_twin + j + 7u, 1u, 5u, true);
+            ForEachInsnFrom(pe, out.rva_econ_mod_twin, 0x350u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                if (j >= 0x270u && j + 12u <= 0x320u) {
+                    if (!out.rva_strike_craft_launch && info.len == 7u &&
+                        ip[0] == 0x48u && ip[1] == 0x81u && ip[2] == 0xC1u &&
+                        ip[3] == 0x30u && ip[4] == 0x09u) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 7u, 0x350u - (j + 7u));
+                        if (cinfo.is_direct_call_rel32) {
+                            const uint32_t tgt = ValidDirectBranchTarget(pe, out.rva_econ_mod_twin + j + 7u, cinfo);
+                            if (tgt) out.rva_strike_craft_launch = tgt;
+                        }
                     }
-                    if (!out.rva_combat_regen_def && p[j] == 0x4Cu && p[j + 1u] == 0x8Bu && p[j + 2u] == 0x0Du) {
+                    if (!out.rva_combat_regen_def && info.len == 7u &&
+                        ip[0] == 0x4Cu && ip[1] == 0x8Bu && ip[2] == 0x0Du) {
                         const uint32_t tgt = DecodeRel32Target(pe, out.rva_econ_mod_twin + j, 3u, 7u, false);
                         if (tgt && IsDataVirtualRva(pe, tgt, 8u)) out.rva_combat_regen_def = tgt;
                     }
                 }
-            }
+                return !(out.rva_strike_craft_launch && out.rva_combat_regen_def);
+            });
         }
 
         // Deep Gameplay & Main-Thread Acceleration Cluster
@@ -3098,21 +3199,22 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
 
             // Double GetSystemIntelLevel jb in UpdateSystemAccessAndStatusCache (0x0082025C)
             if (out.rva_sys_access_update && out.rva_get_sys_intel_fn) {
-                const uint8_t* p = pe.RvaToPtr(out.rva_sys_access_update, 0x340u);
-                if (p) {
-                    for (uint32_t j = 0x100u; j + 28u <= 0x160u; ++j) {
-                        if (p[j] == 0x49u && p[j + 1u] == 0x8Bu && p[j + 2u] == 0xD4u &&
-                            p[j + 3u] == 0x49u && p[j + 4u] == 0x8Bu && p[j + 5u] == 0xCDu &&
-                            p[j + 6u] == 0xE8u && p[j + 11u] == 0x3Cu && p[j + 12u] == 0x03u &&
-                            p[j + 13u] == 0x0Fu && p[j + 14u] == 0x82u) {
-                            const uint32_t cal = DecodeRel32Target(pe, out.rva_sys_access_update + j + 6u, 1u, 5u, true);
+                ForEachInsnFrom(pe, out.rva_sys_access_update, 0x160u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x100u && j + 28u <= 0x160u && info.len == 3u &&
+                        ip[0] == 0x49u && ip[1] == 0x8Bu && ip[2] == 0xD4u &&
+                        ip[3] == 0x49u && ip[4] == 0x8Bu && ip[5] == 0xCDu) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 6u, 0x160u - (j + 6u));
+                        if (cinfo.is_direct_call_rel32 &&
+                            ip[11] == 0x3Cu && ip[12] == 0x03u && ip[13] == 0x0Fu && ip[14] == 0x82u) {
+                            const uint32_t cal = ValidDirectBranchTarget(pe, out.rva_sys_access_update + j + 6u, cinfo);
                             if (cal == out.rva_get_sys_intel_fn) {
                                 out.rva_sysacc_dbl_intel_jb = out.rva_sys_access_update + j + 13u;
-                                break;
+                                return false;
                             }
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -3944,24 +4046,13 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             const uint32_t mfw = find_unique(kMfw, sizeof(kMfw));
             if (mfw) {
                 out.rva_memfile_write_fn = mfw;
-                const uint8_t* p = pe.RvaToPtr(mfw, 0x80u);
-                if (p) {
-                    for (uint32_t j = 0x58u; j + 5u <= 0x7Cu; ++j) {
-                        if (p[j] == 0xE8u) {
-                            const uint32_t append_fn = DecodeRel32Target(pe, mfw + j, 1u, 5u, true);
-                            const uint8_t* ap = append_fn ? pe.RvaToPtr(append_fn, 0x48u) : nullptr;
-                            if (ap) {
-                                for (uint32_t k = 0x20u; k + 5u <= 0x44u; ++k) {
-                                    if (ap[k] == 0xE8u) {
-                                        out.rva_bytearr_reserve_fn = DecodeRel32Target(pe, append_fn + k, 1u, 5u, true);
-                                        break;
-                                    }
-                                }
-                            }
-                            if (out.rva_bytearr_reserve_fn) break;
-                        }
-                    }
-                }
+                ForEachCallInWindow(pe, mfw, 0x58u, 0x7Cu, [&](uint32_t, uint32_t append_fn) -> bool {
+                    ForEachCallInWindow(pe, append_fn, 0x20u, 0x44u, [&](uint32_t, uint32_t res_fn) -> bool {
+                        out.rva_bytearr_reserve_fn = res_fn;
+                        return false;
+                    });
+                    return out.rva_bytearr_reserve_fn == 0u;
+                });
                 // Resolve CMemoryFile::GetSize (0x1D04820) & GetChar (0x1D04690) from CMemoryFile vtable in .rdata
                 if (pe.rdata.ptr) {
                     const uint64_t mfw_va = pe.image_base + mfw;
@@ -4193,16 +4284,21 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             });
             if (scr_hit) {
                 out.rva_strip_cr_fn = scr_hit;
-                // Decode CString::Assign (0x00174070) from `lea rcx, [rsi]; call rel32` near end of StripCRToCString
-                const uint8_t* p = pe.RvaToPtr(scr_hit, 0x2B8u);
-                if (p) {
-                    for (uint32_t j = 0x260u; j + 12u <= 0x2B0u; ++j) {
-                        if (p[j] == 0x48u && p[j + 1u] == 0x8Bu && p[j + 2u] == 0xCEu && p[j + 3u] == 0xE8u) {
-                            out.rva_cstring_assign_fn = DecodeRel32Target(pe, scr_hit + j + 3u, 1u, 5u, true);
-                            break;
+                // Decode CString::Assign (0x00174070) from `mov rcx, rsi; call rel32` near end of StripCRToCString
+                ForEachInsnFrom(pe, scr_hit, 0x2B8u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j >= 0x260u && j + 12u <= 0x2B0u && info.len == 3u &&
+                        ip[0] == 0x48u && ip[1] == 0x8Bu && ip[2] == 0xCEu) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 3u, 0x2B8u - (j + 3u));
+                        if (cinfo.is_direct_call_rel32) {
+                            const uint32_t tgt = ValidDirectBranchTarget(pe, scr_hit + j + 3u, cinfo);
+                            if (tgt) {
+                                out.rva_cstring_assign_fn = tgt;
+                                return false;
+                            }
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -5001,17 +5097,10 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             // Main & Worker Late-Game Cluster
             auto find_e8_callers = [&](uint32_t target_rva) -> std::vector<uint32_t> {
                 std::vector<uint32_t> hits;
-                if (!target_rva || !g_text || g_text_sz < 5u) return hits;
-                for (size_t i = 0u; i + 5u <= g_text_sz; ++i) {
-                    if (g_text[i] == 0xE8u) {
-                        int32_t disp = 0;
-                        std::memcpy(&disp, g_text + i + 1u, 4u);
-                        const uint32_t site = pe.text.va + static_cast<uint32_t>(i);
-                        if (static_cast<uint32_t>(static_cast<int64_t>(site) + 5 + disp) == target_rva) {
-                            hits.push_back(site);
-                        }
-                    }
-                }
+                ForEachCallTo(pe, target_rva, [&](uint32_t site) -> bool {
+                    hits.push_back(site);
+                    return true;
+                });
                 return hits;
             };
 
@@ -5260,25 +5349,21 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                     if (pe.LookupFunction(sk, b, e)) {
                         out.rva_skel_update_fn  = b;
                         out.rva_skel_update_end = e;
-                        const uint8_t* sp = pe.RvaToPtr(b, e - b);
-                        if (sp) {
-                            for (uint32_t i = 0u; i + 5u <= e - b; ++i) {
-                                if (sp[i] != 0xE8u) continue;
-                                const uint32_t tgt = DecodeRel32Target(pe, b + i, 1u, 5u, true);
-                                const uint8_t* tp = tgt ? pe.RvaToPtr(tgt, 24u) : nullptr;
-                                if (!tp) continue;
-                                if (!out.rva_eigen_ret4_fn && tp[0] == 0xB8u && tp[1] == 0x04u && tp[2] == 0x00u &&
-                                    tp[3] == 0x00u && tp[4] == 0x00u && tp[5] == 0xC3u) {
-                                    out.rva_eigen_ret4_fn = tgt;
-                                } else if (!out.rva_eigen_noop_fn && tp[0] == 0xC2u && tp[1] == 0x00u && tp[2] == 0x00u) {
-                                    out.rva_eigen_noop_fn = tgt;
-                                } else if (!out.rva_eigen_assert_store_fn &&
-                                           tp[0] == 0x48u && tp[1] == 0x89u && tp[2] == 0x5Cu && tp[3] == 0x24u && tp[4] == 0x08u &&
-                                           tp[15] == 0x57u && tp[20] == 0x49u && tp[21] == 0x8Bu && tp[22] == 0xE9u) {
-                                    out.rva_eigen_assert_store_fn = tgt;
-                                }
+                        ForEachCallInWindow(pe, b, 0u, e - b, [&](uint32_t, uint32_t tgt) -> bool {
+                            const uint8_t* tp = pe.RvaToPtr(tgt, 24u);
+                            if (!tp) return true;
+                            if (!out.rva_eigen_ret4_fn && tp[0] == 0xB8u && tp[1] == 0x04u && tp[2] == 0x00u &&
+                                tp[3] == 0x00u && tp[4] == 0x00u && tp[5] == 0xC3u) {
+                                out.rva_eigen_ret4_fn = tgt;
+                            } else if (!out.rva_eigen_noop_fn && tp[0] == 0xC2u && tp[1] == 0x00u && tp[2] == 0x00u) {
+                                out.rva_eigen_noop_fn = tgt;
+                            } else if (!out.rva_eigen_assert_store_fn &&
+                                       tp[0] == 0x48u && tp[1] == 0x89u && tp[2] == 0x5Cu && tp[3] == 0x24u && tp[4] == 0x08u &&
+                                       tp[15] == 0x57u && tp[20] == 0x49u && tp[21] == 0x8Bu && tp[22] == 0xE9u) {
+                                out.rva_eigen_assert_store_fn = tgt;
                             }
-                        }
+                            return !(out.rva_eigen_ret4_fn && out.rva_eigen_noop_fn && out.rva_eigen_assert_store_fn);
+                        });
                     }
                 }
                 static constexpr uint8_t kSlerp[34] = {
@@ -5416,17 +5501,23 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             // CScopeChangeTrigger::EvaluateProfiled & ResolveScopeLink
             if (out.rva_scope_switch_err_site) {
                 const uint32_t sc = ResolveRootFunctionRva(pe, out.rva_scope_switch_err_site);
-                const uint8_t* p  = sc ? pe.RvaToPtr(sc, 0x78u) : nullptr;
-                if (p) {
-                    for (uint32_t off = 0x38u; off + 12u <= 0x74u; ++off) {
-                        if (p[off] == 0x48u && p[off + 1u] == 0x8Bu && p[off + 2u] == 0x89u &&
-                            p[off + 3u] == 0xC8u && p[off + 4u] == 0x00u && p[off + 5u] == 0x00u &&
-                            p[off + 6u] == 0x00u && p[off + 7u] == 0xE8u) {
-                            out.rva_scope_change_eval_fn  = sc;
-                            out.rva_resolve_scope_link_fn = DecodeRel32Target(pe, sc + off + 7u, 1u, 5u, true);
-                            break;
+                if (sc) {
+                    ForEachInsnFrom(pe, sc, 0x78u, [&](uint32_t off, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (off >= 0x38u && off + 12u <= 0x74u && info.len == 7u &&
+                            ip[0] == 0x48u && ip[1] == 0x8Bu && ip[2] == 0x89u &&
+                            ip[3] == 0xC8u && ip[4] == 0x00u && ip[5] == 0x00u && ip[6] == 0x00u) {
+                            const auto cinfo = sig_x64::DecodeInsn(ip + 7u, 0x78u - (off + 7u));
+                            if (cinfo.is_direct_call_rel32) {
+                                const uint32_t tgt = ValidDirectBranchTarget(pe, sc + off + 7u, cinfo);
+                                if (tgt) {
+                                    out.rva_scope_change_eval_fn  = sc;
+                                    out.rva_resolve_scope_link_fn = tgt;
+                                    return false;
+                                }
+                            }
                         }
-                    }
+                        return true;
+                    });
                 }
             }
 
@@ -5632,22 +5723,20 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                         if (out.rva_err_no_mod_scope_site && out.rva_err_var_skip_tgt) {
                             const uint32_t s1 = out.rva_err_no_mod_scope_site - var_fn;
                             const uint32_t ex = out.rva_err_var_skip_tgt - var_fn;
-                            for (uint32_t off = s1 + 12u; off + 5u <= ex; ++off) {
-                                if (p[off] == 0xE8u) {
-                                    const uint32_t callee = DecodeRel32Target(pe, var_fn + off, 1u, 5u, true);
-                                    const uint8_t* cp = callee ? pe.RvaToPtr(callee, 16u) : nullptr;
-                                    // LogError variadic prologue: 48 89 54 24 10 4C 89 44 24 18 4C 89 4C 24 20
-                                    if (cp && cp[0] == 0x48u && cp[1] == 0x89u && cp[2] == 0x54u &&
-                                        cp[3] == 0x24u && cp[4] == 0x10u &&
-                                        cp[5] == 0x4Cu && cp[6] == 0x89u && cp[7] == 0x44u &&
-                                        cp[8] == 0x24u && cp[9] == 0x18u &&
-                                        cp[10] == 0x4Cu && cp[11] == 0x89u && cp[12] == 0x4Cu &&
-                                        cp[13] == 0x24u && cp[14] == 0x20u) {
-                                        out.rva_log_error_fn = callee;
-                                        break;
-                                    }
+                            ForEachCallInWindow(pe, var_fn, s1 + 12u, ex, [&](uint32_t, uint32_t callee) -> bool {
+                                const uint8_t* cp = pe.RvaToPtr(callee, 16u);
+                                // LogError variadic prologue: 48 89 54 24 10 4C 89 44 24 18 4C 89 4C 24 20
+                                if (cp && cp[0] == 0x48u && cp[1] == 0x89u && cp[2] == 0x54u &&
+                                    cp[3] == 0x24u && cp[4] == 0x10u &&
+                                    cp[5] == 0x4Cu && cp[6] == 0x89u && cp[7] == 0x44u &&
+                                    cp[8] == 0x24u && cp[9] == 0x18u &&
+                                    cp[10] == 0x4Cu && cp[11] == 0x89u && cp[12] == 0x4Cu &&
+                                    cp[13] == 0x24u && cp[14] == 0x20u) {
+                                    out.rva_log_error_fn = callee;
+                                    return false;
                                 }
-                            }
+                                return true;
+                            });
                         }
                     }
                 }
@@ -5722,31 +5811,30 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
 
             // CModifier breakdown emplace, vals push, AutoFillDesign, GetOrCreateToken
             if (out.rva_cmod_add_modifier) {
-                const uint8_t* p = pe.RvaToPtr(out.rva_cmod_add_modifier, 0x200u);
-                if (p) {
-                    for (uint32_t off = 0x100u; off + 12u < 0x1F0u; ++off) {
-                        if (p[off] == 0x48u && p[off + 1u] == 0x8Du && p[off + 2u] == 0x8Eu &&
-                            p[off + 3u] == 0x88u && p[off + 4u] == 0x00u && p[off + 5u] == 0x00u &&
-                            p[off + 6u] == 0x00u && p[off + 7u] == 0xE8u) {
-                            out.rva_cmod_breakdown_emplace_fn = DecodeRel32Target(pe, out.rva_cmod_add_modifier + off + 7u, 1u, 5u, true);
-                            break;
-                        }
-                    }
-                }
-            }
-            if (out.rva_cmod_add_single) {
-                const uint8_t* p = pe.RvaToPtr(out.rva_cmod_add_single, 0xB0u);
-                if (p) {
-                    for (uint32_t off = 0x70u; off + 5u < 0xA8u; ++off) {
-                        if (p[off] == 0xE8u) {
-                            const uint32_t tgt = DecodeRel32Target(pe, out.rva_cmod_add_single + off, 1u, 5u, true);
-                            if (tgt && tgt != out.rva_cmod_keys_push) {
-                                out.rva_cmod_vals_push_fn = tgt;
-                                break;
+                ForEachInsnFrom(pe, out.rva_cmod_add_modifier, 0x200u, [&](uint32_t off, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (off >= 0x100u && off + 12u < 0x1F0u && info.len == 7u &&
+                        ip[0] == 0x48u && ip[1] == 0x8Du && ip[2] == 0x8Eu &&
+                        ip[3] == 0x88u && ip[4] == 0x00u && ip[5] == 0x00u && ip[6] == 0x00u) {
+                        const auto cinfo = sig_x64::DecodeInsn(ip + 7u, 0x200u - (off + 7u));
+                        if (cinfo.is_direct_call_rel32) {
+                            const uint32_t tgt = ValidDirectBranchTarget(pe, out.rva_cmod_add_modifier + off + 7u, cinfo);
+                            if (tgt) {
+                                out.rva_cmod_breakdown_emplace_fn = tgt;
+                                return false;
                             }
                         }
                     }
-                }
+                    return true;
+                });
+            }
+            if (out.rva_cmod_add_single) {
+                ForEachCallInWindow(pe, out.rva_cmod_add_single, 0x70u, 0xA8u, [&](uint32_t, uint32_t tgt) -> bool {
+                    if (tgt != out.rva_cmod_keys_push) {
+                        out.rva_cmod_vals_push_fn = tgt;
+                        return false;
+                    }
+                    return true;
+                });
             }
             {
                 static constexpr uint8_t kAf[23] = {
@@ -5782,15 +5870,14 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                     ForEachCallTo(pe, out.rva_focus_finish_card_fn, [&](uint32_t call_rva) -> bool {
                         const uint32_t fn = ResolveRootFunctionRva(pe, call_rva);
                         if (!fn) return true;
-                        const uint8_t* fp = pe.RvaToPtr(fn, 0x900u);
-                        if (!fp) return true;
-                        for (uint32_t off = 0u; off + 5u < 0x8F0u; ++off) {
-                            if (fp[off] == 0xE8u && DecodeRel32Target(pe, fn + off, 1u, 5u, true) == out.rva_focus_refresh_cards_fn) {
+                        ForEachCallInWindow(pe, fn, 0u, 0x8F0u, [&](uint32_t, uint32_t tgt) -> bool {
+                            if (tgt == out.rva_focus_refresh_cards_fn) {
                                 out.rva_focus_daily_upd_fn = fn;
                                 return false;
                             }
-                        }
-                        return true;
+                            return true;
+                        });
+                        return out.rva_focus_daily_upd_fn == 0u;
                     });
                 }
             }
@@ -5895,31 +5982,27 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                 if (s) out.rva_has_modifier_trig_fn = ResolveRootFunctionRva(pe, s);
             }
             if (out.rva_collect_pop_groups_fn) {
-                const uint8_t* p = pe.RvaToPtr(out.rva_collect_pop_groups_fn, 0x160u);
-                if (p) {
-                    for (uint32_t off = 0u; off + 5u < 0x140u; ++off) {
-                        if (p[off] != 0xE8u) continue;
-                        const uint32_t tgt = DecodeRel32Target(pe, out.rva_collect_pop_groups_fn + off, 1u, 5u, true);
-                        const uint8_t* tp = tgt ? pe.RvaToPtr(tgt, 0xC5u) : nullptr;
-                        // 0x00DE4470 signature: sub rsp, 0x28; mov rax, rcx; shr rax, 0x20; movsx rax, al; add rax, 1
-                        if (tp && tp[0] == 0x48u && tp[1] == 0x83u && tp[2] == 0xECu && tp[3] == 0x28u &&
-                            tp[4] == 0x48u && tp[5] == 0x8Bu && tp[6] == 0xC1u &&
-                            tp[7] == 0x48u && tp[8] == 0xC1u && tp[9] == 0xE8u && tp[10] == 0x20u &&
-                            tp[11] == 0x48u && tp[12] == 0x0Fu && tp[13] == 0xBEu && tp[14] == 0xC0u) {
-                            out.rva_resolve_scobj_fn = tgt;
-                            if (tp[0x6Au] == 0x48u && tp[0x6Bu] == 0x8Bu && tp[0x6Cu] == 0x05u) {
-                                out.rva_resolve_scobj_pool0_ptr = DecodeRel32Target(pe, tgt + 0x6Au, 3u, 7u, false);
-                            }
-                            if (tp[0x99u] == 0x48u && tp[0x9Au] == 0x8Bu && tp[0x9Bu] == 0x05u) {
-                                out.rva_resolve_scobj_null0_ptr = DecodeRel32Target(pe, tgt + 0x99u, 3u, 7u, false);
-                            }
-                            if (tp[0xBCu] == 0xE8u) {
-                                out.rva_resolve_scobj_abort_fn = DecodeRel32Target(pe, tgt + 0xBCu, 1u, 5u, true);
-                            }
-                            break;
+                ForEachCallInWindow(pe, out.rva_collect_pop_groups_fn, 0u, 0x140u, [&](uint32_t, uint32_t tgt) -> bool {
+                    const uint8_t* tp = pe.RvaToPtr(tgt, 0xC5u);
+                    // 0x00DE4470 signature: sub rsp, 0x28; mov rax, rcx; shr rax, 0x20; movsx rax, al; add rax, 1
+                    if (tp && tp[0] == 0x48u && tp[1] == 0x83u && tp[2] == 0xECu && tp[3] == 0x28u &&
+                        tp[4] == 0x48u && tp[5] == 0x8Bu && tp[6] == 0xC1u &&
+                        tp[7] == 0x48u && tp[8] == 0xC1u && tp[9] == 0xE8u && tp[10] == 0x20u &&
+                        tp[11] == 0x48u && tp[12] == 0x0Fu && tp[13] == 0xBEu && tp[14] == 0xC0u) {
+                        out.rva_resolve_scobj_fn = tgt;
+                        if (tp[0x6Au] == 0x48u && tp[0x6Bu] == 0x8Bu && tp[0x6Cu] == 0x05u) {
+                            out.rva_resolve_scobj_pool0_ptr = DecodeRel32Target(pe, tgt + 0x6Au, 3u, 7u, false);
                         }
+                        if (tp[0x99u] == 0x48u && tp[0x9Au] == 0x8Bu && tp[0x9Bu] == 0x05u) {
+                            out.rva_resolve_scobj_null0_ptr = DecodeRel32Target(pe, tgt + 0x99u, 3u, 7u, false);
+                        }
+                        if (tp[0xBCu] == 0xE8u) {
+                            out.rva_resolve_scobj_abort_fn = DecodeRel32Target(pe, tgt + 0xBCu, 1u, 5u, true);
+                        }
+                        return false;
                     }
-                }
+                    return true;
+                });
             }
 
             {
@@ -5952,39 +6035,33 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             if (out.rva_vis_sys_scan_site) {
                 out.rva_upd_sys_vis_fn = ResolveRootFunctionRva(pe, out.rva_vis_sys_scan_site);
                 if (out.rva_upd_sys_vis_fn && out.rva_has_known_obj_fn) {
-                    const uint8_t* p = pe.RvaToPtr(out.rva_upd_sys_vis_fn, 0x2A0u);
-                    if (p) {
-                        uint32_t prev_callee = 0u;
-                        for (uint32_t off = 0x200u; off + 5u < 0x290u; ++off) {
-                            if (p[off] != 0xE8u) continue;
-                            const uint32_t c = DecodeRel32Target(pe, out.rva_upd_sys_vis_fn + off, 1u, 5u, true);
-                            if (c == out.rva_has_known_obj_fn && prev_callee) {
-                                out.rva_upd_sys_vis_helper_fn = prev_callee;
-                                break;
-                            }
-                            if (c) prev_callee = c;
+                    uint32_t prev_callee = 0u;
+                    ForEachCallInWindow(pe, out.rva_upd_sys_vis_fn, 0x200u, 0x290u, [&](uint32_t, uint32_t c) -> bool {
+                        if (c == out.rva_has_known_obj_fn && prev_callee) {
+                            out.rva_upd_sys_vis_helper_fn = prev_callee;
+                            return false;
                         }
-                    }
+                        prev_callee = c;
+                        return true;
+                    });
                 }
             }
             if (out.rva_e8ed70_cloak_site) {
                 out.rva_fleet_combat_check_fn = ResolveRootFunctionRva(pe, out.rva_e8ed70_cloak_site);
             }
             if (out.rva_sys_access_update) {
-                const uint8_t* p = pe.RvaToPtr(out.rva_sys_access_update, 0x350u);
-                if (p) {
-                    // Find repeated call to 0x00820C40 inside UpdateSystemAccessAndStatusCache (at +0x2B7 & +0x316)
-                    for (uint32_t off = 0x2A0u; off + 5u < 0x340u; ++off) {
-                        if (p[off] != 0xE8u) continue;
-                        const uint32_t c = DecodeRel32Target(pe, out.rva_sys_access_update + off, 1u, 5u, true);
-                        if (!c) continue;
-                        for (uint32_t off2 = off + 5u; off2 + 5u < 0x340u; ++off2) {
-                            if (p[off2] == 0xE8u && DecodeRel32Target(pe, out.rva_sys_access_update + off2, 1u, 5u, true) == c) {
-                                out.rva_country_is_hostile_alt_fn = c;
-                                break;
-                            }
+                // Find repeated call to 0x00820C40 inside UpdateSystemAccessAndStatusCache (at +0x2B7 & +0x316)
+                std::vector<uint32_t> calls;
+                ForEachCallInWindow(pe, out.rva_sys_access_update, 0x2A0u, 0x340u, [&](uint32_t, uint32_t c) -> bool {
+                    calls.push_back(c);
+                    return true;
+                });
+                for (size_t a = 0u; a < calls.size() && !out.rva_country_is_hostile_alt_fn; ++a) {
+                    for (size_t b = a + 1u; b < calls.size(); ++b) {
+                        if (calls[a] == calls[b]) {
+                            out.rva_country_is_hostile_alt_fn = calls[a];
+                            break;
                         }
-                        if (out.rva_country_is_hostile_alt_fn) break;
                     }
                 }
             }
@@ -6372,59 +6449,41 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
 
                 // Call-chain resolved RVAs from existing verified anchors
                 if (out.rva_intel_entry_update_fn) {
-                    const uint8_t* p = pe.RvaToPtr(out.rva_intel_entry_update_fn, 0x300u);
-                    if (p) {
-                        uint32_t first_call = 0u, last_call = 0u;
-                        for (uint32_t k = 0u; k + 5u <= 0x2F0u; ++k) {
-                            if (p[k] == 0xE8u) {
-                                const uint32_t tgt = DecodeRel32Target(pe, out.rva_intel_entry_update_fn + k, 1u, 5u, true);
-                                if (tgt) {
-                                    if (!first_call) first_call = tgt;
-                                    last_call = tgt;
-                                }
+                    uint32_t first_call = 0u, last_call = 0u;
+                    ForEachCallInWindow(pe, out.rva_intel_entry_update_fn, 0u, 0x2F0u, [&](uint32_t, uint32_t tgt) -> bool {
+                        if (!first_call) first_call = tgt;
+                        last_call = tgt;
+                        return true;
+                    });
+                    if (first_call) out.rva_first_contact_lookup_fn = first_call;
+                    if (last_call) {
+                        bool saw_lvl = false;
+                        ForEachCallInWindow(pe, last_call, 0u, 0x58u, [&](uint32_t, uint32_t tgt) -> bool {
+                            if (tgt == out.rva_intel_get_level_fn && tgt != 0u) {
+                                saw_lvl = true;
+                            } else if (saw_lvl) {
+                                out.rva_intel_level_flags_fn = tgt;
+                                return false;
                             }
-                        }
-                        if (first_call) out.rva_first_contact_lookup_fn = first_call;
-                        if (last_call) {
-                            const uint8_t* q = pe.RvaToPtr(last_call, 0x60u);
-                            if (q) {
-                                bool saw_lvl = false;
-                                for (uint32_t k = 0u; k + 5u <= 0x58u; ++k) {
-                                    if (q[k] == 0xE8u) {
-                                        const uint32_t tgt = DecodeRel32Target(pe, last_call + k, 1u, 5u, true);
-                                        if (tgt == out.rva_intel_get_level_fn && tgt != 0u) {
-                                            saw_lvl = true;
-                                        } else if (saw_lvl && tgt) {
-                                            out.rva_intel_level_flags_fn = tgt;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                            return true;
+                        });
                     }
                 }
                 if (out.rva_intel_from_pacts_fn) {
-                    const uint8_t* p = pe.RvaToPtr(out.rva_intel_from_pacts_fn, 0x720u);
-                    if (p) {
-                        static constexpr uint8_t kFedProl[16] = { 0x48u,0x89u,0x5Cu,0x24u,0x08u,0x57u,0x48u,0x83u,0xECu,0x20u,0x8Bu,0x81u,0x20u,0x01u,0x00u,0x00u };
-                        for (uint32_t k = 0u; k + 5u <= 0x710u; ++k) {
-                            if (p[k] == 0xE8u) {
-                                const uint32_t tgt = DecodeRel32Target(pe, out.rva_intel_from_pacts_fn + k, 1u, 5u, true);
-                                if (!tgt) continue;
-                                const uint8_t* tp = pe.RvaToPtr(tgt, 0x20u);
-                                if (tp && std::memcmp(tp, kFedProl, sizeof(kFedProl)) == 0 &&
-                                    tp[0x13u] == 0xC1u && tp[0x14u] == 0xE8u) {
-                                    if (tp[0x15u] == 0x0Bu && !out.rva_fed_intel_a_fn) {
-                                        out.rva_fed_intel_a_fn = tgt;
-                                    } else if (tp[0x15u] == 0x1Bu && !out.rva_fed_intel_b_fn) {
-                                        out.rva_fed_intel_b_fn = tgt;
-                                    }
-                                    if (out.rva_fed_intel_a_fn && out.rva_fed_intel_b_fn) break;
-                                }
+                    static constexpr uint8_t kFedProl[16] = { 0x48u,0x89u,0x5Cu,0x24u,0x08u,0x57u,0x48u,0x83u,0xECu,0x20u,0x8Bu,0x81u,0x20u,0x01u,0x00u,0x00u };
+                    ForEachCallInWindow(pe, out.rva_intel_from_pacts_fn, 0u, 0x710u, [&](uint32_t, uint32_t tgt) -> bool {
+                        const uint8_t* tp = pe.RvaToPtr(tgt, 0x20u);
+                        if (tp && std::memcmp(tp, kFedProl, sizeof(kFedProl)) == 0 &&
+                            tp[0x13u] == 0xC1u && tp[0x14u] == 0xE8u) {
+                            if (tp[0x15u] == 0x0Bu && !out.rva_fed_intel_a_fn) {
+                                out.rva_fed_intel_a_fn = tgt;
+                            } else if (tp[0x15u] == 0x1Bu && !out.rva_fed_intel_b_fn) {
+                                out.rva_fed_intel_b_fn = tgt;
                             }
+                            if (out.rva_fed_intel_a_fn && out.rva_fed_intel_b_fn) return false;
                         }
-                    }
+                        return true;
+                    });
                 }
                 {
                     const uint32_t ships_off = 0x3138u + out.off_country_hi_delta;
@@ -6463,53 +6522,41 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                     static constexpr char kSupremStr[] = "diplo_stance_supremacist";
                     const uint32_t env_fn = ResolveUniqueStringFn(pe, kSupremStr, sizeof(kSupremStr) - 1u, true);
                     if (env_fn) {
-                        const uint8_t* p = pe.RvaToPtr(env_fn, 0x1000u);
-                        if (p) {
-                            for (uint32_t k = 0xC00u; k + 5u <= 0xF00u; ++k) {
-                                if (p[k] != 0xE8u) continue;
-                                const uint32_t tgt = DecodeRel32Target(pe, env_fn + k, 1u, 5u, true);
-                                if (!tgt) continue;
-                                const uint8_t* tp = pe.RvaToPtr(tgt, 0x40u);
-                                if (!tp) continue;
-                                bool calls_base = false;
-                                for (uint32_t m = 0x10u; m + 5u <= 0x38u; ++m) {
-                                    if (tp[m] == 0xE8u && DecodeRel32Target(pe, tgt + m, 1u, 5u, true) == out.rva_diplo_action_possible_fn) {
-                                        calls_base = true;
-                                        break;
-                                    }
+                        ForEachCallInWindow(pe, env_fn, 0xC00u, 0xF00u, [&](uint32_t, uint32_t tgt) -> bool {
+                            bool calls_base = false;
+                            ForEachCallInWindow(pe, tgt, 0x10u, 0x38u, [&](uint32_t, uint32_t inner_tgt) -> bool {
+                                if (inner_tgt == out.rva_diplo_action_possible_fn) {
+                                    calls_base = true;
+                                    return false;
                                 }
-                                if (calls_base) {
-                                    out.rva_make_rival_possible_fn = tgt;
-                                    break;
-                                }
+                                return true;
+                            });
+                            if (calls_base) {
+                                out.rva_make_rival_possible_fn = tgt;
+                                return false;
                             }
-                        }
+                            return true;
+                        });
                     }
                 }
                 if (out.rva_diplo_res_agr_acc_fn && out.rva_country_rel_lookup) {
-                    const uint8_t* p = pe.RvaToPtr(out.rva_diplo_res_agr_acc_fn, 0xD00u);
-                    if (p) {
-                        uint32_t dist_fn = 0u;
-                        for (uint32_t k = 0xB80u; k + 5u <= 0xCE0u; ++k) {
-                            if (p[k] != 0xE8u) continue;
-                            const uint32_t tgt = DecodeRel32Target(pe, out.rva_diplo_res_agr_acc_fn + k, 1u, 5u, true);
-                            if (!tgt) continue;
-                            const uint8_t* tp = pe.RvaToPtr(tgt, 0x180u);
-                            if (!tp) continue;
-                            bool calls_rel = false;
-                            for (uint32_t m = 0x40u; m + 5u <= 0x160u; ++m) {
-                                if (tp[m] == 0xE8u && DecodeRel32Target(pe, tgt + m, 1u, 5u, true) == out.rva_country_rel_lookup) {
-                                    calls_rel = true;
-                                    break;
-                                }
+                    uint32_t dist_fn = 0u;
+                    ForEachCallInWindow(pe, out.rva_diplo_res_agr_acc_fn, 0xB80u, 0xCE0u, [&](uint32_t, uint32_t tgt) -> bool {
+                        bool calls_rel = false;
+                        ForEachCallInWindow(pe, tgt, 0x40u, 0x160u, [&](uint32_t, uint32_t inner_tgt) -> bool {
+                            if (inner_tgt == out.rva_country_rel_lookup) {
+                                calls_rel = true;
+                                return false;
                             }
-                            if (calls_rel) {
-                                dist_fn = tgt;
-                                break;
-                            }
+                            return true;
+                        });
+                        if (calls_rel) {
+                            dist_fn = tgt;
+                            return false;
                         }
-                        if (dist_fn) out.rva_diplo_dist_factor_fn = dist_fn;
-                    }
+                        return true;
+                    });
+                    if (dist_fn) out.rva_diplo_dist_factor_fn = dist_fn;
                 }
 
                 // Endgame Trigger/ShipDesign/Pathing/Border/AI/Diplo Cluster
@@ -6604,12 +6651,7 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                     ForEachCallTo(pe, out.rva_sb_comp_potential_fn, [&](uint32_t call_rva) -> bool {
                         const uint32_t caller_fn = ResolveRootFunctionRva(pe, call_rva);
                         if (!caller_fn || call_rva < caller_fn + 0x100u || call_rva > caller_fn + 0x350u) return true;
-                        const uint8_t* fp = pe.RvaToPtr(caller_fn, 0x260u);
-                        if (!fp) return true;
-                        for (uint32_t k = 0x100u; k + 5u <= 0x220u; ++k) {
-                            if (fp[k] != 0xE8u) continue;
-                            const uint32_t tgt = DecodeRel32Target(pe, caller_fn + k, 1u, 5u, true);
-                            if (!tgt) continue;
+                        ForEachCallInWindow(pe, caller_fn, 0x100u, 0x220u, [&](uint32_t, uint32_t tgt) -> bool {
                             const uint8_t* tp = pe.RvaToPtr(tgt, sizeof(kSbSizeProl));
                             if (tp && std::memcmp(tp, kSbSizeProl, sizeof(kSbSizeProl)) == 0) {
                                 if (!out.rva_sb_size_allow_bldg_fn) {
@@ -6618,9 +6660,10 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                                 } else if (tgt != out.rva_sb_size_allow_bldg_fn && !out.rva_sb_size_allow_mod_fn) {
                                     out.rva_sb_size_allow_mod_fn = tgt;
                                 }
-                                break;
+                                return false;
                             }
-                        }
+                            return true;
+                        });
                         return !(out.rva_sb_size_allow_bldg_fn && out.rva_sb_size_allow_mod_fn);
                     });
                     if (can_bldg_inner) {
@@ -6781,16 +6824,20 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                         if (ContainsBytes(fptr, flen, kSysScopeRsp, sizeof(kSysScopeRsp)) &&
                             out.rva_event_scope_isvalid_fn != 0u) {
                             size_t pos_isvalid = 0u, pos_vtf8 = 0u;
-                            for (size_t k = 0x100u; k + 6u <= flen; ++k) {
-                                if (!pos_isvalid && fptr[k] == 0xE8u) {
-                                    if (DecodeRel32Target(pe, fb + static_cast<uint32_t>(k), 1u, 5u, true) == out.rva_event_scope_isvalid_fn) {
-                                        pos_isvalid = k;
+                            ForEachInsnFrom(pe, fb, static_cast<uint32_t>(flen), [&](uint32_t k, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                                if (k >= 0x100u) {
+                                    if (!pos_isvalid && info.is_direct_call_rel32) {
+                                        if (ValidDirectBranchTarget(pe, fb + k, info) == out.rva_event_scope_isvalid_fn) {
+                                            pos_isvalid = k;
+                                        }
+                                    }
+                                    if (!pos_vtf8 && info.len == sizeof(kCallVtF8) &&
+                                        std::memcmp(ip, kCallVtF8, sizeof(kCallVtF8)) == 0) {
+                                        pos_vtf8 = k;
                                     }
                                 }
-                                if (!pos_vtf8 && std::memcmp(fptr + k, kCallVtF8, sizeof(kCallVtF8)) == 0) {
-                                    pos_vtf8 = k;
-                                }
-                            }
+                                return !(pos_isvalid != 0u && pos_vtf8 != 0u);
+                            });
                             if (pos_isvalid != 0u && pos_vtf8 != 0u && pos_isvalid < pos_vtf8) {
                                 any_rva = fb;
                                 ++any_hits;
