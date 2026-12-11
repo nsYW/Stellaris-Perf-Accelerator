@@ -222,7 +222,46 @@ void TestRobinHood192Parity() {
         const uint8_t* got = stellaris_sim::RobinHood192FindFast(table.data(), kMask, kMaxDist, miss);
         CHECK(got == end_ptr, "RobinHood192FindFast miss mismatch for key=%u", miss);
     }
-    std::printf("[PASS] RobinHood192FindFast exact parity (hits + misses + sentinel)\n");
+
+    // Regression test: tail chain hitting the 0xFF (int8_t -1) end sentinel MUST terminate immediately
+    // without walking past end_ptr (previously uint8_t(0xFF) >= psl walked OOB!).
+    {
+        std::vector<uint8_t> tail_tbl((kTotalSlots + 2u) * 0xC0u, 0u);
+        const uint8_t* tail_end = tail_tbl.data() + static_cast<size_t>(kMask + 1 + kMaxDist) * 0xC0u;
+        // Fill every slot from kMask through kMask + kMaxDist with colliding PSLs, then 0xFF sentinel at tail_end,
+        // and put a poison non-zero byte right after tail_end that an OOB probe would wrongly read.
+        for (size_t s = static_cast<size_t>(kMask); s <= static_cast<size_t>(kMask + kMaxDist); ++s) {
+            uint8_t* b = tail_tbl.data() + s * 0xC0u;
+            b[4] = static_cast<uint8_t>(s - static_cast<size_t>(kMask) + 1u);
+            uint32_t dummy = 0xCAFE0000u + static_cast<uint32_t>(s);
+            std::memcpy(b + 8u, &dummy, 4u);
+        }
+        tail_tbl[static_cast<size_t>(kMask + 1 + kMaxDist) * 0xC0u + 4u] = 0xFFu;
+        // Pick a key that hashes to slot == kMask
+        uint32_t tail_key = 0u;
+        for (uint32_t cand = 1u; cand < 100000u; ++cand) {
+            if ((fnv4(cand) & static_cast<uint32_t>(kMask)) == static_cast<uint32_t>(kMask)) {
+                tail_key = cand;
+                break;
+            }
+        }
+        // Put tail_key AFTER the sentinel to prove an OOB walk would falsely find it instead of returning tail_end!
+        uint8_t* oob_b = tail_tbl.data() + static_cast<size_t>(kMask + 2 + kMaxDist) * 0xC0u;
+        oob_b[4] = static_cast<uint8_t>(kMaxDist + 3u);
+        std::memcpy(oob_b + 8u, &tail_key, 4u);
+        const uint8_t* got_tail = stellaris_sim::RobinHood192FindFast(tail_tbl.data(), kMask, kMaxDist, tail_key);
+        CHECK(got_tail == tail_end, "RobinHood192FindFast walked past 0xFF end sentinel!");
+
+        // Empty table sentinel at slot 0 (mask == 0, max_dist == 0)
+        std::vector<uint8_t> empty_tbl(2u * 0xC0u, 0u);
+        empty_tbl[4u] = 0xFFu;
+        empty_tbl[0xC0u + 4u] = 2u;
+        std::memcpy(empty_tbl.data() + 0xC0u + 8u, &tail_key, 4u);
+        const uint8_t* got_empty = stellaris_sim::RobinHood192FindFast(empty_tbl.data(), 0, 0u, tail_key);
+        CHECK(got_empty == empty_tbl.data() + 0xC0u || got_empty == empty_tbl.data(),
+              "RobinHood192FindFast failed on empty 0xFF sentinel table!");
+    }
+    std::printf("[PASS] RobinHood192FindFast exact parity (hits + misses + 0xFF sentinel OOB regression)\n");
 }
 
 void TestConstMaskDecoderAndHelpers() {

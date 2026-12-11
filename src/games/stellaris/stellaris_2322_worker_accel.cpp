@@ -8485,8 +8485,9 @@ void __fastcall DetourShipMovPar(uint8_t* ship) noexcept {
     bool is_combat = false;
     if (r14b != 0u && !bpl && !chk_b) {
         uint8_t* f = get_fleet();
-        const uint8_t* f810 = *reinterpret_cast<const uint8_t* const*>(f + 0x810u);
-        if (*reinterpret_cast<const int32_t*>(f810 + 0x32Cu) != 0 &&
+        const uint8_t* f810 = f ? *reinterpret_cast<const uint8_t* const*>(f + 0x810u) : nullptr;
+        if (f810 != nullptr &&
+            *reinterpret_cast<const int32_t*>(f810 + 0x32Cu) != 0 &&
             *reinterpret_cast<const int32_t*>(f + 0x7B4u) != 0 &&
             ((*reinterpret_cast<const uint32_t*>(f + 0x1268u) & 2u) == 0u)) {
             is_combat = true;
@@ -8989,48 +8990,42 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     }
 
     auto& rtls = t_regen_tls;
-    const uint32_t fid    = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
-    const uint32_t dep_ep = stellaris_deep::GetDeepEpoch();
-    const uint8_t* fleet  = nullptr;
-    uint8_t        sb_bits = 0u;
-    if (rtls.last_ep == dep_ep && rtls.last_fid == fid && rtls.last_fleet &&
-        *reinterpret_cast<const uint32_t*>(rtls.last_fleet + 0x30u) == fid) {
-        fleet = rtls.last_fleet;
-        const uint32_t cur_sys_id = *reinterpret_cast<const uint32_t*>(fleet + 0x5A8u);
-        if (cur_sys_id == rtls.last_sys_id) {
-            sb_bits = rtls.last_sb_bits;
-        } else {
-            const uint8_t* sys      = ResolvePool(g_gal_pool_slot, cur_sys_id, 0x08u, g_null_gal_slot);
-            const uint8_t* null_gal = *reinterpret_cast<const uint8_t* const*>(g_null_gal_slot);
-            if (sys != null_gal && CallVtableBool(sys, 0x08u)) {
-                const uint32_t sb_id = *reinterpret_cast<const uint32_t*>(sys + 0x12F8u);
-                const uint8_t* sb    = ResolvePool(g_starbase_pool_slot, sb_id, 0x20u, g_null_starbase_slot);
-                const uint8_t* sb338 = *reinterpret_cast<const uint8_t* const*>(sb + 0x338u);
-                sb_bits = static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(sb338 + 0x80u) & 0x7u);
-            }
-            rtls.last_sys_id  = cur_sys_id;
-            rtls.last_sb_bits = sb_bits;
-        }
+    const uint32_t fid        = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
+    const uint32_t dep_ep     = stellaris_deep::GetDeepEpoch();
+    const uint8_t* null_fleet = *reinterpret_cast<const uint8_t* const*>(g_null_fleet_slot);
+    const uint8_t* cand       = ResolvePoolHitOnly(g_fleet_pool_slot, fid, 0x30u);
+    const uint8_t* fleet      = (cand && cand != null_fleet) ? cand : null_fleet;
+    if (!fleet) {
+        g_orig_ship_upd_regen(ship);
+        return;
+    }
+
+    uint8_t sb_bits = 0u;
+    const uint32_t cur_sys_id = *reinterpret_cast<const uint32_t*>(fleet + 0x5A8u);
+    if (rtls.last_ep == dep_ep && rtls.last_fid == fid &&
+        rtls.last_fleet == fleet && cur_sys_id == rtls.last_sys_id) {
+        sb_bits = rtls.last_sb_bits;
     } else {
-        fleet = ResolvePool(g_fleet_pool_slot, fid, 0x30u, g_null_fleet_slot);
-        const uint32_t sys_id   = *reinterpret_cast<const uint32_t*>(fleet + 0x5A8u);
-        const uint8_t* sys      = ResolvePool(g_gal_pool_slot, sys_id, 0x08u, g_null_gal_slot);
+        const uint8_t* sys      = ResolvePool(g_gal_pool_slot, cur_sys_id, 0x08u, g_null_gal_slot);
         const uint8_t* null_gal = *reinterpret_cast<const uint8_t* const*>(g_null_gal_slot);
-        if (sys != null_gal && CallVtableBool(sys, 0x08u)) {
+        if (sys && sys != null_gal && CallVtableBool(sys, 0x08u)) {
             const uint32_t sb_id = *reinterpret_cast<const uint32_t*>(sys + 0x12F8u);
             const uint8_t* sb    = ResolvePool(g_starbase_pool_slot, sb_id, 0x20u, g_null_starbase_slot);
-            const uint8_t* sb338 = *reinterpret_cast<const uint8_t* const*>(sb + 0x338u);
-            sb_bits = static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(sb338 + 0x80u) & 0x7u);
+            const uint8_t* sb338 = sb ? *reinterpret_cast<const uint8_t* const*>(sb + 0x338u) : nullptr;
+            if (sb338) {
+                sb_bits = static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(sb338 + 0x80u) & 0x7u);
+            }
         }
         rtls.last_ep      = dep_ep;
         rtls.last_fid     = fid;
         rtls.last_fleet   = fleet;
-        rtls.last_sys_id  = sys_id;
+        rtls.last_sys_id  = cur_sys_id;
         rtls.last_sb_bits = sb_bits;
     }
 
     const uint8_t* f810  = *reinterpret_cast<const uint8_t* const*>(fleet + 0x810u);
-    const bool in_combat = (*reinterpret_cast<const int32_t*>(f810 + 0x32Cu) != 0 &&
+    const bool in_combat = (f810 != nullptr &&
+                            *reinterpret_cast<const int32_t*>(f810 + 0x32Cu) != 0 &&
                             *reinterpret_cast<const int32_t*>(fleet + 0x7B4u) != 0);
 
     // Exact per-ship input-fingerprint memo check (zero mod->keys scan & zero math on hit!)
@@ -10133,7 +10128,7 @@ void __fastcall DetourModNodeAddDep(uint8_t* child, uint8_t* parent) noexcept {
     if (data && mask > 0u) {
         const uint8_t* slot = data + (static_cast<size_t>(h & mask) << 3);
         uint8_t psl = 1u;
-        while (slot[0] >= psl) {
+        while (slot[0] != 0xFFu && static_cast<int8_t>(slot[0]) >= static_cast<int8_t>(psl)) {
             if (*reinterpret_cast<const uint32_t*>(slot + 4u) == child_id) {
                 found = true;
                 break;
@@ -10163,15 +10158,16 @@ uint32_t __fastcall DetourCloakDetLookup(const void* map_ptr, uint32_t sys_id) n
 
     // In-register 4-byte FNV-1a + Robin-Hood probe (ZERO cold end() sentinel deref on miss!)
     const uint32_t h       = Fnv1a32U32(sys_id);
-    const int64_t  mask    = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(m + 0x3Cu));
+    const uint32_t mask    = *reinterpret_cast<const uint32_t*>(m + 0x3Cu);
     const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(m + 0x30u);
-    const int64_t  idx     = static_cast<int64_t>(static_cast<int32_t>(h)) & mask;
-    const uint8_t* p       = buckets + idx * 12;
+    if (!buckets || mask == 0u) return 0u;
+    const size_t   idx     = static_cast<size_t>(h & mask);
+    const uint8_t* p       = buckets + idx * 12u;
 
     uint8_t dist = 1u;
-    while (*p >= dist) {
+    while (*p != 0xFFu && static_cast<int8_t>(*p) >= static_cast<int8_t>(dist)) {
         if (*reinterpret_cast<const uint32_t*>(p + 4u) == sys_id) {
-            return (*p == 0xFFu) ? 0u : *reinterpret_cast<const uint32_t*>(p + 8u);
+            return *reinterpret_cast<const uint32_t*>(p + 8u);
         }
         p += 12u;
         ++dist;

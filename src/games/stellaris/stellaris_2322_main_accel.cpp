@@ -567,7 +567,9 @@ void __fastcall DetourAuraScratchClear(uint8_t* arr) {
 }
 
 void __fastcall DetourAuraScratchResize(uint8_t* arr, int32_t new_sz) {
-    if (g_aura_scratch_va != 0u && !g_shutting_down.load(std::memory_order_relaxed)) {
+    if (g_aura_scratch_va != 0u &&
+        reinterpret_cast<uintptr_t>(arr) == g_aura_scratch_va &&
+        !g_shutting_down.load(std::memory_order_relaxed)) {
         const int32_t cur_sz = *reinterpret_cast<const int32_t*>(g_aura_scratch_va + 0x14u);
         if (new_sz <= cur_sz) {
             return; // Already >= required high-water mark!
@@ -1311,54 +1313,62 @@ struct GraphPosHashIndex {
 GraphPosHashIndex g_graph_pos_idx;
 
 void __fastcall DetourGraphPosLoop(void* ctx) {
-    bool built = false;
+    bool claimed = false;
     const uint32_t cur_tid = GetCurrentThreadId();
-    if (g_m6_idler_slot && cur_tid != 0u &&
-        g_graph_pos_idx.active_tid.load(std::memory_order_acquire) == 0u) {
-        const uint8_t* idler = *g_m6_idler_slot;
-        const uint8_t* p198  = idler ? *reinterpret_cast<const uint8_t* const*>(idler + 0x198u) : nullptr;
-        const uint8_t* tbl   = p198  ? *reinterpret_cast<const uint8_t* const*>(p198 + 0xA8u)   : nullptr;
-        if (tbl) {
-            const int32_t cnt = *reinterpret_cast<const int32_t*>(tbl + 0x3Cu);
-            const uint8_t* ptr = *reinterpret_cast<const uint8_t* const*>(tbl + 0x30u);
-            if (ptr && cnt >= 16) {
-                uint32_t cap = 64u;
-                while (cap < static_cast<uint32_t>(cnt) * 2u) cap <<= 1u;
-                if (g_graph_pos_idx.slot_gen.size() < cap) {
-                    g_graph_pos_idx.slot_gen.assign(cap, 0u);
-                    g_graph_pos_idx.slot_key.resize(cap);
-                    g_graph_pos_idx.slot_idx.resize(cap);
-                    g_graph_pos_idx.gen = 1u;
-                } else if (++g_graph_pos_idx.gen == 0u) {
-                    std::fill(g_graph_pos_idx.slot_gen.begin(), g_graph_pos_idx.slot_gen.end(), 0u);
-                    g_graph_pos_idx.gen = 1u;
-                }
-                const uint32_t mask = cap - 1u;
-                const uint32_t gen  = g_graph_pos_idx.gen;
-                for (int32_t i = 0; i < cnt; ++i) {
-                    const uint32_t k = *reinterpret_cast<const uint32_t*>(ptr + static_cast<size_t>(i) * 0x38u);
-                    uint32_t p = (k * 2654435761u) & mask;
-                    bool exists = false;
-                    while (g_graph_pos_idx.slot_gen[p] == gen) {
-                        if (g_graph_pos_idx.slot_key[p] == k) { exists = true; break; } // preserve first-match!
-                        p = (p + 1u) & mask;
+    if (g_m6_idler_slot && cur_tid != 0u) {
+        uint32_t expected = 0u;
+        if (g_graph_pos_idx.active_tid.compare_exchange_strong(
+                expected, cur_tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            claimed = true;
+            bool built = false;
+            const uint8_t* idler = *g_m6_idler_slot;
+            const uint8_t* p198  = idler ? *reinterpret_cast<const uint8_t* const*>(idler + 0x198u) : nullptr;
+            const uint8_t* tbl   = p198  ? *reinterpret_cast<const uint8_t* const*>(p198 + 0xA8u)   : nullptr;
+            if (tbl) {
+                const int32_t cnt = *reinterpret_cast<const int32_t*>(tbl + 0x3Cu);
+                const uint8_t* ptr = *reinterpret_cast<const uint8_t* const*>(tbl + 0x30u);
+                if (ptr && cnt >= 16) {
+                    uint32_t cap = 64u;
+                    while (cap < static_cast<uint32_t>(cnt) * 2u) cap <<= 1u;
+                    if (g_graph_pos_idx.slot_gen.size() < cap) {
+                        g_graph_pos_idx.slot_gen.assign(cap, 0u);
+                        g_graph_pos_idx.slot_key.resize(cap);
+                        g_graph_pos_idx.slot_idx.resize(cap);
+                        g_graph_pos_idx.gen = 1u;
+                    } else if (++g_graph_pos_idx.gen == 0u) {
+                        std::fill(g_graph_pos_idx.slot_gen.begin(), g_graph_pos_idx.slot_gen.end(), 0u);
+                        g_graph_pos_idx.gen = 1u;
                     }
-                    if (!exists) {
-                        g_graph_pos_idx.slot_gen[p] = gen;
-                        g_graph_pos_idx.slot_key[p] = k;
-                        g_graph_pos_idx.slot_idx[p] = i;
+                    const uint32_t mask = cap - 1u;
+                    const uint32_t gen  = g_graph_pos_idx.gen;
+                    for (int32_t i = 0; i < cnt; ++i) {
+                        const uint32_t k = *reinterpret_cast<const uint32_t*>(ptr + static_cast<size_t>(i) * 0x38u);
+                        uint32_t p = (k * 2654435761u) & mask;
+                        bool exists = false;
+                        while (g_graph_pos_idx.slot_gen[p] == gen) {
+                            if (g_graph_pos_idx.slot_key[p] == k) { exists = true; break; } // preserve first-match!
+                            p = (p + 1u) & mask;
+                        }
+                        if (!exists) {
+                            g_graph_pos_idx.slot_gen[p] = gen;
+                            g_graph_pos_idx.slot_key[p] = k;
+                            g_graph_pos_idx.slot_idx[p] = i;
+                        }
                     }
+                    g_graph_pos_idx.ptr  = ptr;
+                    g_graph_pos_idx.cnt  = cnt;
+                    g_graph_pos_idx.mask = mask;
+                    built = true;
                 }
-                g_graph_pos_idx.ptr  = ptr;
-                g_graph_pos_idx.cnt  = cnt;
-                g_graph_pos_idx.mask = mask;
-                g_graph_pos_idx.active_tid.store(cur_tid, std::memory_order_release);
-                built = true;
+            }
+            if (!built) {
+                g_graph_pos_idx.active_tid.store(0u, std::memory_order_release);
+                claimed = false;
             }
         }
     }
     g_orig_graph_pos_loop(ctx);
-    if (built) g_graph_pos_idx.active_tid.store(0u, std::memory_order_release);
+    if (claimed) g_graph_pos_idx.active_tid.store(0u, std::memory_order_release);
 }
 
 float* __fastcall DetourGetGraphicalPosition(const uint8_t* self, float* out_v3) {

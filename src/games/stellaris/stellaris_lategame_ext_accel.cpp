@@ -4501,8 +4501,8 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
 
     uint8_t* const* const ships_arr = *reinterpret_cast<uint8_t* const* const*>(ships_wrap + 0x08u);
     const uint32_t* const rng_arr   = *reinterpret_cast<const uint32_t* const*>(rng_wrap + 0x08u);
-    const uint8_t* const  buckets   = *reinterpret_cast<const uint8_t* const*>(tgt_cache + 0x08u);
-    if (!ships_arr || !rng_arr || !buckets) {
+    const uint8_t* const  rh_data   = *reinterpret_cast<const uint8_t* const*>(tgt_cache + 0x08u);
+    if (!ships_arr || !rng_arr) {
         g_orig_ship_combat_worker(ctx, range);
         return;
     }
@@ -4517,7 +4517,6 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
     const uint32_t fp_cap = fleet_pool ? *reinterpret_cast<const uint32_t*>(fleet_pool + 0x20u) : 0u;
 
     const uint32_t rh_mask  = *reinterpret_cast<const uint32_t*>(tgt_cache + 0x14u);
-    const uint32_t rh_end_i = static_cast<uint32_t>(tgt_cache[0x18u]) + 1u + rh_mask;
 
     // Register-cache last fleet resolution & target bucket across clustered ships
     uint32_t       last_fid     = 0xFFFFFFFFu;
@@ -4534,6 +4533,7 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
         }
 
         uint8_t* const ship = ships_arr[i];
+        if (!ship) continue;
         const uint32_t fid  = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
 
         if (!last_valid || fid != last_fid) {
@@ -4560,31 +4560,28 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
                 continue;
             }
 
-            const uint32_t key = *reinterpret_cast<const uint32_t*>(fleet + 0x30u);
-            uint32_t h = (0x811C9DC5u ^ (key & 0xFFu)) * 0x01000193u;
-            h = (h ^ ((key >> 8u) & 0xFFu)) * 0x01000193u;
-            h = (h ^ ((key >> 16u) & 0xFFu)) * 0x01000193u;
-            h = (h ^ (key >> 24u)) * 0x01000193u;
-            const uint32_t start_slot = h & rh_mask;
-            const uint8_t* b = buckets + static_cast<size_t>(start_slot) * 0xC0u;
+            const uint8_t* found_bucket = nullptr;
+            if (rh_data != nullptr && rh_mask > 0u) {
+                const uint32_t key = *reinterpret_cast<const uint32_t*>(fleet + 0x30u);
+                uint32_t h = (0x811C9DC5u ^ (key & 0xFFu)) * 0x01000193u;
+                h = (h ^ ((key >> 8u) & 0xFFu)) * 0x01000193u;
+                h = (h ^ ((key >> 16u) & 0xFFu)) * 0x01000193u;
+                h = (h ^ (key >> 24u)) * 0x01000193u;
+                const uint32_t start_slot = h & rh_mask;
+                const uint8_t* b = rh_data + static_cast<size_t>(start_slot) * 0xC0u;
 
-            uint8_t dist = 1u;
-            bool found = false;
-            if (b[4u] >= 1u) {
-                for (;;) {
+                uint8_t dist = 1u;
+                while (b[4u] != 0u && b[4u] != 0xFFu &&
+                       static_cast<int8_t>(b[4u]) >= static_cast<int8_t>(dist)) {
                     if (*reinterpret_cast<const uint32_t*>(b + 8u) == key) {
-                        found = true;
+                        found_bucket = b;
                         break;
                     }
                     ++dist;
                     b += 0xC0u;
-                    if (dist > b[4u]) break;
                 }
             }
-            if (!found) {
-                b = buckets + static_cast<size_t>(rh_end_i) * 0xC0u;
-            }
-            last_targets = (b[4u] != 0xFFu) ? (b + 0x10u) : g_sw_static_empty_sobj;
+            last_targets = (found_bucket != nullptr) ? (found_bucket + 0x10u) : g_sw_static_empty_sobj;
         } else if (!last_combat) {
             continue;
         }

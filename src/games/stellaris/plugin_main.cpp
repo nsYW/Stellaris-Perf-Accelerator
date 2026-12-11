@@ -387,8 +387,15 @@ void InitPlugin(HMODULE hMod) {
     sd_cfg.loc_db_hash_sidecar   = GetPrivateProfileIntA("sim_deep_accel", "loc_db_hash_sidecar", 1, ini) != 0;
     sd_cfg.gui_find_child_fast   = GetPrivateProfileIntA("sim_deep_accel", "gui_find_child_fast", 1, ini) != 0;
     sd_cfg.gui_batch_delete_opt  = GetPrivateProfileIntA("sim_deep_accel", "gui_batch_delete_opt", 1, ini) != 0;
-    sd_cfg.timer_dtor_o1_index   = GetPrivateProfileIntA("sim_deep_accel", "timer_dtor_o1_index", 1, ini) != 0;
+    sd_cfg.timer_dtor_o1_index   = GetPrivateProfileIntA("sim_deep_accel", "timer_dtor_o1_index", 0, ini) != 0;
     const bool sd_ok = stellaris_sim_deep::InitSimDeepAccel(host_base, sd_cfg);
+    // Avoid double-hooking CModifierNode::AddDependent when sim_deep already installed it
+    if (sd_cfg.modnode_inval_opt && s.rva_modnode_add_dep_fn && s.near_modnode_add_dep_fn >= 5u &&
+        s.rva_modsys_dirty_ins_fn && s.rva_modnode_inval_dep_fn && s.near_modnode_inval_dep_fn >= 5u &&
+        s.rva_modmgr_ptr && s.rva_modnode_mark_rec_fn &&
+        stellaris_sim_deep::GetSimDeepAccelStats().d1_modnode_hooks >= 2u) {
+        w23_cfg.modnode_read_first_lock = false;
+    }
 
     stellaris_io::IoAccelConfig io_cfg{};
     io_cfg.lexer_fast_ram    = GetPrivateProfileIntA("io_accel", "lexer_fast_ram", 1, ini) != 0;

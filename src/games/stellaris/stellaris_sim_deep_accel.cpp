@@ -251,15 +251,16 @@ void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
     if (data && mask > 0u) {
         uint8_t* slot = data + (static_cast<size_t>(h & mask) << 3);
         uint8_t psl = 1u;
-        while (slot[0] >= psl) {
+        while (slot[0] != 0xFFu && static_cast<int8_t>(slot[0]) >= static_cast<int8_t>(psl)) {
             if (*reinterpret_cast<const uint32_t*>(slot + 4u) == child_id) {
                 handled = true;
                 break;
             }
             slot += 8;
             ++psl;
+            if (psl >= 0x7Fu) break;
         }
-        if (!handled) {
+        if (!handled && psl < 0x7Fu) {
             const uint32_t cur_cnt = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
             if (slot[0] == 0u && psl <= *(tbl + 0x18u) &&
                 static_cast<uint64_t>(cur_cnt + 1u) * 10ULL < static_cast<uint64_t>(mask) * 9ULL) {
@@ -308,6 +309,10 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
     if (!arr) {
         arr = g_fn_modsys_get_tls(tls_ctx);
     }
+    if (!arr) {
+        g_orig_modsys_mark_dirty(sys, handle, bucket);
+        return;
+    }
 
     // In-register FNV-1a 32-bit hash (eliminates stack STLF stall)
     const uint32_t h = stellaris_common::Fnv1a32U32(handle);
@@ -315,21 +320,26 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
     uint8_t* const tbl  = arr + static_cast<size_t>(bucket) * 40u;
     const uint32_t mask = *reinterpret_cast<const uint32_t*>(tbl + 0x14u);
     uint8_t* const data = *reinterpret_cast<uint8_t* const*>(tbl + 0x08u);
+    if (!data || mask == 0u) {
+        g_orig_modsys_mark_dirty(sys, handle, bucket);
+        return;
+    }
     uint8_t* slot = data + (static_cast<size_t>(h & mask) << 3);
 
     uint8_t psl = 1u;
-    while (slot[0] >= psl) {
+    while (slot[0] != 0xFFu && static_cast<int8_t>(slot[0]) >= static_cast<int8_t>(psl)) {
         if (*reinterpret_cast<const uint32_t*>(slot + 4u) == handle) {
             *(sys + 0x941u) = 1u;
             return;
         }
         slot += 8;
         ++psl;
+        if (psl >= 0x7Fu) break;
     }
 
     // Direct empty-slot insert when safely below load factor 0.9 and max_psl (no shift/rehash needed)
     const uint32_t cur_cnt = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
-    if (slot[0] == 0u && psl <= *(tbl + 0x18u) && mask > 0u &&
+    if (psl < 0x7Fu && slot[0] == 0u && psl <= *(tbl + 0x18u) && mask > 0u &&
         static_cast<uint64_t>(cur_cnt + 1u) * 10ULL < static_cast<uint64_t>(mask) * 9ULL) {
         slot[0] = psl;
         *reinterpret_cast<uint32_t*>(slot + 4u) = handle;
@@ -1654,35 +1664,47 @@ TimerListNode* TimerMapTake(void* obj) noexcept {
 
 void* __fastcall DetourTimerCtor(void* self) {
     void* ret = g_orig_timer_ctor(self);
-    TimerListNode* const tail = *g_timer_tail_ptr;
-    if (tail && tail->obj == self) {
-        TimerMapInsert(self, tail);
+    if (g_timer_tail_ptr) {
+        TimerListNode* const tail = *g_timer_tail_ptr;
+        if (tail && tail->obj == self && tail->deleted == 0u) {
+            TimerMapInsert(self, tail);
+        }
     }
     return ret;
 }
 
 void* __fastcall DetourTimerDtor(void* self, int32_t flags) {
+    if (!self || !g_timer_head_ptr || !g_timer_tail_ptr || !g_timer_cnt_ptr ||
+        !g_timer_iter_ptr || !g_fn_crt_delete_sized) {
+        return g_orig_timer_dtor(self, flags);
+    }
     TimerListNode* const node = TimerMapTake(self);
-    if (node && node->obj == self && *g_timer_head_ptr != nullptr) {
-        *reinterpret_cast<uintptr_t*>(self) = g_timer_vtbl_a_va;
-        if (*g_timer_iter_ptr != 0u) {
-            node->deleted = 1u;
-        } else {
-            TimerListNode* const prev = node->prev;
-            TimerListNode* const next = node->next;
-            if (prev) prev->next = next;
-            if (next) next->prev = prev;
-            if (*g_timer_head_ptr == node) *g_timer_head_ptr = next;
-            if (*g_timer_tail_ptr == node) *g_timer_tail_ptr = prev;
-            g_fn_crt_delete_sized(node, 0x20u);
-            --(*g_timer_cnt_ptr);
+    if (node && *g_timer_head_ptr != nullptr && *g_timer_cnt_ptr > 0 &&
+        node->obj == self && node->deleted == 0u) {
+        TimerListNode* const prev = node->prev;
+        TimerListNode* const next = node->next;
+        const bool linked_ok =
+            (prev ? (prev->next == node) : (*g_timer_head_ptr == node)) &&
+            (next ? (next->prev == node) : (*g_timer_tail_ptr == node));
+        if (linked_ok) {
+            *reinterpret_cast<uintptr_t*>(self) = g_timer_vtbl_a_va;
+            if (*g_timer_iter_ptr != 0u) {
+                node->deleted = 1u;
+            } else {
+                if (prev) prev->next = next;
+                if (next) next->prev = prev;
+                if (*g_timer_head_ptr == node) *g_timer_head_ptr = next;
+                if (*g_timer_tail_ptr == node) *g_timer_tail_ptr = prev;
+                g_fn_crt_delete_sized(node, 0x20u);
+                --(*g_timer_cnt_ptr);
+            }
+            *reinterpret_cast<uintptr_t*>(self) = g_timer_vtbl_b_va;
+            if ((flags & 1) != 0) {
+                g_fn_crt_delete_sized(self, 0x30u);
+            }
+            g_timer_o1_unlinks.fetch_add(1u, std::memory_order_relaxed);
+            return self;
         }
-        *reinterpret_cast<uintptr_t*>(self) = g_timer_vtbl_b_va;
-        if ((flags & 1) != 0) {
-            g_fn_crt_delete_sized(self, 0x30u);
-        }
-        g_timer_o1_unlinks.fetch_add(1u, std::memory_order_relaxed);
-        return self;
     }
     return g_orig_timer_dtor(self, flags);
 }

@@ -16,7 +16,7 @@ struct SimDeepAccelConfig {
     bool loc_db_hash_sidecar   = true; // CLocalisationDatabase::Find O(1) flat hash sidecar
     bool gui_find_child_fast   = true; // CContainerWindow::FindChildByName zero-alloca ASCII fast scan
     bool gui_batch_delete_opt  = true; // CGui::Update O(K*N)->O(N+K) batch deferred window removal
-    bool timer_dtor_o1_index   = true; // CTimer::~CTimer O(N)->O(1) linked-list node hash index
+    bool timer_dtor_o1_index   = false; // CTimer::~CTimer O(N)->O(1) linked-list node hash index (opt-in)
 };
 
 struct SimDeepAccelStats {

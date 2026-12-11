@@ -81,7 +81,7 @@ void __fastcall DetourDailyUpdate(void* game_state) {
         date_days = *reinterpret_cast<const int32_t*>(
             reinterpret_cast<const uint8_t*>(game_state) + 0xC4u);
         if ((g_last_gs_ptr && g_last_gs_ptr != game_state) ||
-            (g_last_date_days >= 0 && date_days >= 0 && date_days < g_last_date_days)) {
+            (g_last_date_days >= 0 && date_days >= 0 && date_days != g_last_date_days + 1)) {
             stellaris_sim::NotifySessionReset();
             stellaris_lategame::NotifySessionReset();
             stellaris_deep::NotifySessionReset();

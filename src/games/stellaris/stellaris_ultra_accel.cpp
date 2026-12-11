@@ -5945,45 +5945,6 @@ const U9ModCatLutSnap* EnsureU9ModCatLutSlow(const uint8_t* db, uint32_t need_id
     return pub;
 }
 
-using FnU9CModGetChild = const void*(__fastcall*)(const uint8_t* cmod, const void* arg3);
-
-struct U9FakeCModifier {
-    void* const*   vtable;
-    uint64_t       pad08;
-    const int32_t* keys;
-    int32_t        key_cap;
-    int32_t        key_cnt;
-    uint64_t       pad20[3];
-    const uint8_t* vals16;
-    int32_t        val_cap;
-    int32_t        val_cnt;
-    const uint8_t* real_src; // +0x48: real src_cmod for v[10] (+0x50) GetChild delegation
-};
-static_assert(offsetof(U9FakeCModifier, keys) == 0x10u, "FakeCMod keys offset");
-static_assert(offsetof(U9FakeCModifier, key_cnt) == 0x1Cu, "FakeCMod key_cnt offset");
-static_assert(offsetof(U9FakeCModifier, vals16) == 0x38u, "FakeCMod vals16 offset");
-static_assert(offsetof(U9FakeCModifier, val_cnt) == 0x44u, "FakeCMod val_cnt offset");
-
-uint8_t __fastcall U9FakeCModIsEmptyFalse(const void*) noexcept {
-    return 0u;
-}
-
-const void* __fastcall U9FakeCModGetChild(const void* fake_p, const void* arg3) noexcept {
-    const auto* f = reinterpret_cast<const U9FakeCModifier*>(fake_p);
-    const uint8_t* real_src = f->real_src;
-    const uintptr_t svt = *reinterpret_cast<const uintptr_t*>(real_src);
-    return (*reinterpret_cast<const FnU9CModGetChild*>(svt + 0x50u))(real_src, arg3);
-}
-
-void* const kU9FakeCModVtable[12] = {
-    nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr,
-    reinterpret_cast<void*>(&U9FakeCModIsEmptyFalse), // +0x40: IsEmpty() -> false
-    nullptr,
-    reinterpret_cast<void*>(&U9FakeCModGetChild),     // +0x50: GetChild() -> delegates to real src_cmod
-    nullptr
-};
-
 struct U9FilteredEntry16 {
     int64_t  val;
     int32_t  id;
@@ -6002,8 +5963,6 @@ struct U9FilteredViewSlot {
     int32_t           src_cnt         = 0;
     int32_t           filtered_cnt    = -1; // -1=invalid, 0=empty, 1..64=compact, 65=overflow
     bool              keys_fit_u16    = true;
-    int32_t           keys[64]{};
-    U9FilteredEntry16 vals[64]{};
     uint16_t          keys_u16[64]{};
     int64_t           vals_i64[64]{};
 };
@@ -6197,8 +6156,6 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
             }
             if ((scope_mask & eff_allow) != 0u) {
                 if (fcnt < 64) {
-                    slot.keys[fcnt]     = mid;
-                    slot.vals[fcnt]     = e_first[i];
                     slot.keys_u16[fcnt] = static_cast<uint16_t>(mid);
                     slot.vals_i64[fcnt] = e_first[i].val;
                     if (uid > 0xFFFFu) fit_u16 = false;
@@ -6229,31 +6186,13 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         return;
     }
 
-    if (slot.filtered_cnt <= 64) {
-        if (!slot.keys_fit_u16 ||
-            !stellaris_lategame::CModifierAddPreFiltered(dst + 0x50u,
-                                                         slot.keys_u16,
-                                                         slot.vals_i64,
-                                                         slot.filtered_cnt,
-                                                         scale)) {
-            U9FakeCModifier fake{};
-            fake.vtable   = kU9FakeCModVtable;
-            fake.keys     = slot.keys;
-            fake.key_cap  = slot.filtered_cnt;
-            fake.key_cnt  = slot.filtered_cnt;
-            fake.vals16   = reinterpret_cast<const uint8_t*>(slot.vals);
-            fake.val_cap  = slot.filtered_cnt;
-            fake.val_cnt  = slot.filtered_cnt;
-            fake.real_src = src_cmod;
-            g_u9_fn_cmod_add_mod(dst + 0x50u,
-                                 reinterpret_cast<const uint8_t*>(&fake),
-                                 dst + 0x150u,
-                                 scale,
-                                 allow_mask,
-                                 0u,
-                                 nullptr);
-        }
-    } else {
+    // Always pass real src_cmod on fallback (breakdown, non-u16 key, overflow, or inactive merge hook)
+    if (slot.filtered_cnt > 64 || !slot.keys_fit_u16 ||
+        !stellaris_lategame::CModifierAddPreFiltered(dst + 0x50u,
+                                                     slot.keys_u16,
+                                                     slot.vals_i64,
+                                                     slot.filtered_cnt,
+                                                     scale)) {
         g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
     }
     g_u9_fn_add_dep(dst, src);
@@ -10798,6 +10737,7 @@ uintptr_t           g_pbest_min_hab_slot          = 0u;
 uintptr_t           g_pbest_gamestate_slot        = 0u;
 uintptr_t           g_pbest_null_species_slot     = 0u;
 uintptr_t           g_pbest_gamerules_slot        = 0u;
+uint32_t            g_pbest_can_col_vtbl_off      = 0u;
 
 struct ColSpMemoSlot {
     uint64_t                    epoch      = 0u;
@@ -10882,7 +10822,7 @@ int64_t* __fastcall DetourPlanetBestHab(int64_t* out_hab,
                                         uint8_t include_non_owned) noexcept {
     if (!out_hab || !country || !planet || !planet_class ||
         !g_pbest_min_hab_slot || !g_pbest_gamestate_slot || !g_pbest_null_species_slot ||
-        !g_pbest_gamerules_slot || !g_pbest_fn_collect_owned_sp ||
+        !g_pbest_gamerules_slot || !g_pbest_can_col_vtbl_off || !g_pbest_fn_collect_owned_sp ||
         !g_pbest_fn_can_colonize_rule || !g_pbest_fn_calc_hab_full) {
         return g_orig_planet_best_hab(out_hab, country, planet, planet_class, out_best_species, include_non_owned);
     }
@@ -10985,7 +10925,7 @@ int64_t* __fastcall DetourPlanetBestHab(int64_t* out_hab,
     if (sp_cnt > 0 && sp_ptr) {
         using FnPlanetCanColSp = uint8_t(__fastcall*)(const uint8_t* planet_this, uint32_t sp_id, uint8_t flag);
         const uintptr_t pvtbl  = *reinterpret_cast<const uintptr_t*>(planet);
-        const auto fn_can_col  = *reinterpret_cast<const FnPlanetCanColSp*>(pvtbl + 0x358u);
+        const auto fn_can_col  = *reinterpret_cast<const FnPlanetCanColSp*>(pvtbl + g_pbest_can_col_vtbl_off);
         for (int32_t i = 0; i < sp_cnt; ++i) {
             const uint8_t* sp = sp_ptr[i];
             if (!sp) continue;
@@ -11151,14 +11091,30 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
         // +0x14C: 48 8B 0D <g_GameRules> E8 <0x062C470>
         static constexpr uint8_t kCrPat[]  = { 0x48u, 0x8Bu, 0x0Du, 0,0,0,0, 0xE8u };
         static constexpr uint8_t kCrM[]    = { 1,1,1, 0,0,0,0, 1 };
+        // Dynamically resolve planet->CanColonize(sp_id, 0) vtable slot displacement
+        static constexpr uint8_t kCcFullPat[]  = {
+            0x48u, 0x8Bu, 0x06u, 0x45u, 0x33u, 0xC0u, 0x8Bu, 0x57u, 0x10u, 0x48u, 0x8Bu, 0xCEu, 0xFFu, 0x90u
+        };
+        static constexpr uint8_t kCcFullM[]    = { 1,1,1, 1,1,1, 1,1,1, 1,1,1, 1,1 };
+        static constexpr uint8_t kCcShortPat[] = { 0x48u, 0x8Bu, 0xCEu, 0xFFu, 0x90u };
+        static constexpr uint8_t kCcShortM[]   = { 1,1,1, 1,1 };
 
         const uintptr_t h_min = FindPatternInSpan(fn_addr + 0x20u, 0x28u, kMinPat, kMinM, sizeof(kMinPat));
         const uintptr_t h_own = FindPatternInSpan(fn_addr + 0xE0u, 0x30u, kOwnPat, kOwnM, sizeof(kOwnPat));
         const uintptr_t h_ns  = FindPatternInSpan(fn_addr + 0xF8u, 0x30u, kNsPat, kNsM, sizeof(kNsPat));
         const uintptr_t h_cr  = FindPatternInSpan(fn_addr + 0x138u, 0x30u, kCrPat, kCrM, sizeof(kCrPat));
+        const uintptr_t h_cc_full  = FindPatternInSpan(fn_addr + 0x110u, 0x60u, kCcFullPat, kCcFullM, sizeof(kCcFullPat));
+        const uintptr_t h_cc_short = h_cc_full ? 0u : FindPatternInSpan(fn_addr + 0x110u, 0x60u, kCcShortPat, kCcShortM, sizeof(kCcShortPat));
+        const uintptr_t cc_disp_va = h_cc_full ? (h_cc_full + sizeof(kCcFullPat))
+                                               : (h_cc_short ? (h_cc_short + sizeof(kCcShortPat)) : 0u);
 
         uintptr_t min_va = 0u, own_fn = 0u, ns_va = 0u, cr_fn = 0u;
-        if (h_min && h_own && h_ns && h_cr &&
+        uint32_t  can_col_vtbl_off = 0u;
+        const bool can_col_ok = cc_disp_va != 0u &&
+            eng::patch::SafeReadBytes(cc_disp_va, &can_col_vtbl_off, sizeof(can_col_vtbl_off)) &&
+            can_col_vtbl_off >= 0x100u && can_col_vtbl_off <= 0x800u &&
+            (can_col_vtbl_off & 7u) == 0u;
+        if (h_min && h_own && h_ns && h_cr && can_col_ok &&
             DecodeRel32Target(h_min + 7u, 7u, 3u, &min_va) &&
             DecodeCallE8Target(h_own + 3u, &own_fn) &&
             DecodeRel32Target(h_ns, 7u, 3u, &ns_va) &&
@@ -11167,6 +11123,7 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
             g_pbest_gamestate_slot       = host_base + sigs.rva_gamestate_ptr;
             g_pbest_null_species_slot    = ns_va;
             g_pbest_gamerules_slot       = host_base + sigs.rva_gamerules_ptr;
+            g_pbest_can_col_vtbl_off     = can_col_vtbl_off;
             g_pbest_fn_collect_owned_sp  = reinterpret_cast<FnCollectOwnedColSp>(own_fn);
             g_pbest_fn_can_colonize_rule = reinterpret_cast<FnCanColonizeRule>(cr_fn);
             g_pbest_fn_calc_hab_full     = reinterpret_cast<FnCalcHabFull7>(host_base + sigs.rva_calc_hab_full_fn);
@@ -12764,26 +12721,62 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
         if (site && eng::patch::SafeReadBytes(site, orig, sizeof(orig)) &&
             DecodeRel32Target(site + 4u, 7u, 2u, &flag_va)) {
             bool is_near = false;
-            uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 80u, &is_near));
+            uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 192u, &is_near));
             if (stub && is_near) {
                 uint8_t* p = stub;
-                *p++ = 0x53u;
+                // Save rbx + all Win64 volatile GPRs (rax, rcx, rdx, r8..r11)
+                *p++ = 0x53u;                                           // push rbx
+                *p++ = 0x50u;                                           // push rax
+                *p++ = 0x51u;                                           // push rcx
+                *p++ = 0x52u;                                           // push rdx
+                *p++ = 0x41u; *p++ = 0x50u;                             // push r8
+                *p++ = 0x41u; *p++ = 0x51u;                             // push r9
+                *p++ = 0x41u; *p++ = 0x52u;                             // push r10
+                *p++ = 0x41u; *p++ = 0x53u;                             // push r11
+                // Align stack to 16B and reserve 0x20 shadow space + 0x60 for xmm0..xmm5
                 *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
                 *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+                *p++ = 0x48u; *p++ = 0x81u; *p++ = 0xECu;               // sub rsp, 0x80
+                *p++ = 0x80u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+                // Save volatile xmm0..xmm5
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u; // movups [rsp+0x20], xmm0
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u; // movups [rsp+0x30], xmm1
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u; // movups [rsp+0x40], xmm2
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u; // movups [rsp+0x50], xmm3
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u; // movups [rsp+0x60], xmm4
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u; // movups [rsp+0x70], xmm5
+                // Call PrepareAiLptSchedule(rdi, r14d) -> rax
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;               // mov rcx, rdi
                 *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xF2u;               // mov edx, r14d
                 *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, PrepareAiLptSchedule
                 const uint64_t helper_va = reinterpret_cast<uint64_t>(&PrepareAiLptSchedule);
                 std::memcpy(p, &helper_va, 8u); p += 8u;
                 *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
-                *p++ = 0x5Bu;
+                // Write returned sorted pointer into [rbp+0x40]
                 *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x45u; *p++ = 0x40u; // mov [rbp+0x40], rax
+                // Restore volatile xmm0..xmm5, rsp, and all saved GPRs
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u; // movups xmm0, [rsp+0x20]
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u; // movups xmm1, [rsp+0x30]
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u; // movups xmm2, [rsp+0x40]
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u; // movups xmm3, [rsp+0x50]
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u; // movups xmm4, [rsp+0x60]
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u; // movups xmm5, [rsp+0x70]
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
+                *p++ = 0x41u; *p++ = 0x5Bu;                             // pop r11
+                *p++ = 0x41u; *p++ = 0x5Au;                             // pop r10
+                *p++ = 0x41u; *p++ = 0x59u;                             // pop r9
+                *p++ = 0x41u; *p++ = 0x58u;                             // pop r8
+                *p++ = 0x5Au;                                           // pop rdx
+                *p++ = 0x59u;                                           // pop rcx
+                *p++ = 0x58u;                                           // pop rax
+                *p++ = 0x5Bu;                                           // pop rbx
+                // Replay cmp byte ptr [flag_va], 0 while preserving original rax and EFLAGS
+                *p++ = 0x50u;                                           // push rax
                 *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, flag_va
                 const uint64_t fv64 = static_cast<uint64_t>(flag_va);
                 std::memcpy(p, &fv64, 8u); p += 8u;
                 *p++ = 0x80u; *p++ = 0x38u; *p++ = 0x00u;               // cmp byte ptr [rax], 0
+                *p++ = 0x58u;                                           // pop rax (flags unaffected)
                 if (EmitRel32Jmp(p, site + 11u) &&
                     eng::patch::InstallRawNear5Jump("Ultra.AiParUpdateLptSchedule", site, orig, sizeof(orig), stub)) {
                     g_patches_installed.fetch_add(1u, std::memory_order_relaxed);

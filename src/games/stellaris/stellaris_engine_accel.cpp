@@ -609,7 +609,7 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool) {
         return;
     }
 
-    if (cnt >= 4) {
+    if (cnt >= 4 && pool != nullptr) {
         // 16-slot direct-mapped stack coalescer for unbatched clears (e.g. 0x04039D0)
         uint8_t* c_keys[16]{};
         LONG     c_cnts[16]{};
@@ -624,7 +624,7 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool) {
                 ++c_cnts[sl];
             } else {
                 const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
-                if (vt == pooled_vt) {
+                if (pool != nullptr && vt == pooled_vt) {
                     uint8_t* const ev_ch  = c_keys[sl];
                     const LONG     ev_dec = c_cnts[sl];
                     c_keys[sl] = ch;
@@ -655,7 +655,7 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool) {
     for (int32_t i = 0; i < cnt; ++i) {
         uint8_t* ch = data[i].child;
         const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
-        if (vt == pooled_vt) {
+        if (pool != nullptr && vt == pooled_vt) {
             ReleasePooledChildWithDec(ch, pool, 1);
         } else {
             (*reinterpret_cast<const FnChildReleaseVfn*>(vt + 0x58u))(ch, pool);

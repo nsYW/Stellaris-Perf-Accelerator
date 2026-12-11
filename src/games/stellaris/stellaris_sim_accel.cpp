@@ -6314,6 +6314,12 @@ const uint8_t* RobinHood192FindFast(const uint8_t* buckets,
                                     int32_t mask,
                                     uint8_t max_dist,
                                     uint32_t key) noexcept {
+    if (!buckets) return nullptr;
+    const int64_t end_idx = static_cast<int64_t>(static_cast<int32_t>(max_dist) + 1 + mask);
+    if (mask <= 0) {
+        return buckets + end_idx * 0xC0LL;
+    }
+
     // Exact 4-byte FNV-1a (little-endian bytes of uint32_t key)
     uint32_t h = (0x811C9DC5u ^ (key & 0xFFu)) * 0x01000193u;
     h = (h ^ ((key >> 8u)  & 0xFFu)) * 0x01000193u;
@@ -6325,15 +6331,15 @@ const uint8_t* RobinHood192FindFast(const uint8_t* buckets,
     _mm_prefetch(reinterpret_cast<const char*>(cur + 0xC0), _MM_HINT_T0);
 
     uint8_t psl = 1u;
-    while (cur[4] >= psl) {
+    while (cur[4] != 0xFFu && static_cast<int8_t>(cur[4]) >= static_cast<int8_t>(psl)) {
         if (*reinterpret_cast<const uint32_t*>(cur + 8u) == key) {
             return cur;
         }
         cur += 0xC0u;
         ++psl;
+        if (psl >= 0x7Fu) break;
     }
 
-    const int64_t end_idx = static_cast<int64_t>(static_cast<int32_t>(max_dist) + 1 + mask);
     return buckets + end_idx * 0xC0LL;
 }
 

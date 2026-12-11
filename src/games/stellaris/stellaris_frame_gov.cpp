@@ -91,6 +91,7 @@ double g_ema_work_ms         = 10.0;
 int    g_fast_streak         = 0;
 int    g_slow_streak         = 0;
 
+double   g_last_render_start_ms   = 0.0;
 double   g_last_render_done_ms    = 0.0;
 double   g_last_input_ms          = 0.0;
 double   g_last_fg_poll_ms        = 0.0;
@@ -237,7 +238,7 @@ bool ShouldSkipVisualFrame(double now_ms) noexcept {
     if (!g_seen_first_tick.load(std::memory_order_relaxed)) return false;
     if (!g_speed5_active.load(std::memory_order_relaxed)) return false;
     if (!g_gov.IsSimRecentlyActive(now_ms, 4000.0)) return false;
-    if (g_last_render_done_ms <= 0.0) return false;
+    if (g_last_render_start_ms <= 0.0) return false;
 
     const bool fg = IsGameForeground(now_ms);
     if (fg && (now_ms - g_last_input_ms) < g_cfg.fg_input_grace_ms) {
@@ -245,7 +246,7 @@ bool ShouldSkipVisualFrame(double now_ms) noexcept {
     }
     const double target_ms = EffectiveRenderIntervalMs(now_ms);
     if (target_ms <= 0.0) return false;
-    return (now_ms - g_last_render_done_ms) < target_ms;
+    return (now_ms - g_last_render_start_ms) < target_ms;
 }
 
 // Honors the single per-frame decision made in DetourGuiHandleInput so DoRender never
@@ -260,7 +261,7 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     if (!g_seen_first_tick.load(std::memory_order_relaxed)) return false;
     if (!g_speed5_active.load(std::memory_order_relaxed)) return false;
     if (!g_gov.IsSimRecentlyActive(now_ms, 4000.0)) return false;
-    if (g_last_render_done_ms <= 0.0) return false;
+    if (g_last_render_start_ms <= 0.0) return false;
 
     const bool fg = IsGameForeground(now_ms);
     if (fg && (now_ms - g_last_input_ms) < g_cfg.fg_input_grace_ms) {
@@ -273,7 +274,7 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     const double midtick_ms = (base_ms <= 33.0)
         ? base_ms
         : ((base_ms * 4.0 > 1000.0) ? (base_ms * 4.0) : 1000.0);
-    const double elapsed_ms = now_ms - g_last_render_done_ms;
+    const double elapsed_ms = now_ms - g_last_render_start_ms;
     if (elapsed_ms < midtick_ms) {
         if (out_rem_ms) *out_rem_ms = midtick_ms - elapsed_ms;
         return true;
@@ -325,9 +326,20 @@ uint8_t __fastcall DetourIsTimeToRenderFrame(void* app, double bias) {
         }
         const double now_ms = g_gov.NowMs();
         MaybeCalibrateTsc(now_ms);
+        const double eff_ms = EffectiveRenderIntervalMs(now_ms);
+        if (eff_ms <= 20.0) {
+            // Smooth foreground 60+ FPS pacing: disable blind TSC suppression and poll input at 250 Hz
+            ClearMidTickTscFastPath();
+            if ((now_ms - g_last_mouse_poll_ms) >= 4.0) {
+                g_last_mouse_poll_ms = now_ms;
+                if (PollUserMouseActivity(now_ms)) {
+                    g_skip_visual_this_frame = false;
+                }
+            }
+        }
         double rem_ms = 0.0;
         if (ShouldSkipMidTickVisualFrame(now_ms, &rem_ms)) {
-            if (g_tsc_per_ms > 0.0 && rem_ms > 10.0) {
+            if (g_tsc_per_ms > 0.0 && eff_ms > 20.0 && rem_ms > 10.0) {
                 // Conservative 85% window capped at 100ms so input/FG/speed changes are re-checked >= 10 Hz
                 const double cap_ms = (rem_ms * 0.85 < 100.0) ? (rem_ms * 0.85) : 100.0;
                 const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
@@ -355,10 +367,12 @@ void __fastcall DetourPumpMidTickFrame(void* a1, void* a2) {
     ClearMidTickTscFastPath();
     const uint64_t renders_before = g_renders_completed;
     const bool     prev_skip      = g_skip_visual_this_frame;
+    const double   pump_start_ms  = g_gov.NowMs();
     g_orig_pump_midtick_frame(a1, a2);
-    // Advance g_last_render_done_ms only if a render actually ran (prevents render starvation).
+    // Advance render timestamps only if a render actually ran (prevents render starvation).
     if (g_renders_completed == renders_before && !g_orig_do_render && !prev_skip && !g_skip_visual_this_frame) {
-        g_last_render_done_ms = g_gov.NowMs();
+        g_last_render_start_ms = pump_start_ms;
+        g_last_render_done_ms  = g_gov.NowMs();
         MaybeCalibrateTsc(g_last_render_done_ms);
     }
 }
@@ -482,6 +496,7 @@ void __fastcall DetourAppDoRender(void* app, uint8_t check_fps) {
         return;
     }
     ClearMidTickTscFastPath();
+    g_last_render_start_ms = g_gov.NowMs();
     t_in_app_do_render = true;
     g_orig_do_render(app, check_fps);
     t_in_app_do_render = false;
@@ -674,6 +689,7 @@ void NotifySessionReset() noexcept {
     g_ema_work_ms            = 10.0;
     g_fast_streak            = 0;
     g_slow_streak            = 0;
+    g_last_render_start_ms   = 0.0;
     g_last_render_done_ms    = 0.0;
     g_skip_visual_this_frame = false;
     g_skipped_particle_dt    = 0.0;

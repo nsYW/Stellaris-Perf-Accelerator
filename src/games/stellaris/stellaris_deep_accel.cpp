@@ -1879,15 +1879,33 @@ __declspec(noinline) bool ResolveShipFleetSlow(uint32_t fid,
     return true;
 }
 
+__forceinline const uint8_t* ValidateFleetInPool(uint32_t fid) noexcept {
+    if (!g_fleet_pool_slot || !g_null_fleet_slot) return nullptr;
+    const uint8_t* const pool       = *g_fleet_pool_slot;
+    const uint8_t* const null_fleet = *g_null_fleet_slot;
+    if (!pool) return nullptr;
+    const uint32_t fidx = fid & 0x00FFFFFFu;
+    const uint32_t cap  = *reinterpret_cast<const uint32_t*>(pool + 0x20u);
+    if (fidx >= cap) return nullptr;
+    const uint8_t* const* const fp_arr = *reinterpret_cast<const uint8_t* const* const*>(pool + 0x18u);
+    if (!fp_arr) return nullptr;
+    const uint8_t* const cand = fp_arr[static_cast<size_t>(fidx) * 2u + 1u];
+    if (cand && cand != null_fleet && *reinterpret_cast<const uint32_t*>(cand + 0x30u) == fid) {
+        return cand;
+    }
+    return nullptr;
+}
+
 __forceinline bool ResolveShipFleetCached(uint32_t fid,
                                           ShipWepFlatTls& wtls,
                                           const uint8_t*& out_fleet,
                                           bool& out_valid,
                                           bool& out_in_combat) noexcept {
     const uint32_t dep_ep = g_deep_epoch.load(std::memory_order_relaxed);
-    if (wtls.last_fleet_ep == dep_ep && wtls.last_fleet_id == fid && wtls.last_fleet_ptr &&
-        *reinterpret_cast<const uint32_t*>(wtls.last_fleet_ptr + 0x30u) == fid) [[likely]] {
-        out_fleet     = wtls.last_fleet_ptr;
+    const uint8_t* const cand = ValidateFleetInPool(fid);
+    if (cand && wtls.last_fleet_ep == dep_ep && wtls.last_fleet_id == fid &&
+        wtls.last_fleet_ptr == cand) [[likely]] {
+        out_fleet     = cand;
         out_valid     = (wtls.last_fleet_valid != 0u);
         out_in_combat = (wtls.last_in_combat != 0u);
         return true;
@@ -1984,7 +2002,8 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
     bool           last_valid     = (wtls.last_fleet_valid != 0u);
     bool           last_in_combat = (wtls.last_in_combat != 0u);
 
-    int32_t render_countdown = 1; // Fires at idx = 0, 1000, 2000, ... (exact r15d % 1000 == 0!)
+    int32_t render_countdown = 1; // Fires at idx = 0, 1000, 2000, ...
+    int32_t combat_work_cnt  = 0;
 
     for (int64_t idx = 0; idx < total; ++idx) {
         if (idx + 4 < total) {
@@ -2000,11 +2019,11 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
         uint8_t* ship = ships[idx];
         if (ship) [[likely]] {
             const uint32_t fid = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
-            const uint8_t* fleet = last_fleet;
+            const uint8_t* const cand = ValidateFleetInPool(fid);
+            const uint8_t* fleet = cand;
             bool fleet_valid = last_valid;
             bool in_combat   = last_in_combat;
-            bool resolved    = (fid == last_fid && fleet != nullptr &&
-                                *reinterpret_cast<const uint32_t*>(fleet + 0x30u) == fid);
+            bool resolved    = (cand != nullptr && fid == last_fid && cand == last_fleet);
             if (!resolved) [[unlikely]] {
                 resolved = ResolveShipFleetSlow(fid, dep_ep, wtls, fleet, fleet_valid, in_combat);
                 if (resolved) {
@@ -2030,7 +2049,9 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
                             RunShipWepHangarSlow(ship, fleet, true, wtls);
                             ships = *ships_arr_slot;
                             if (!ships) return;
-                            last_fid = 0xFFFFFFFFu;
+                            last_fid   = 0xFFFFFFFFu;
+                            last_fleet = nullptr;
+                            ++combat_work_cnt;
                         } else {
                             // Check 0-hangar bitset via ship+0x18 (same cache line as ship+0x20!) BEFORE ship+0xA7C
                             const uint32_t ship_idx = (*reinterpret_cast<const uint32_t*>(ship + 0x18u)) & 0xFFFFFFu;
@@ -2056,13 +2077,16 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
             }
         }
 
-        if (--render_countdown <= 0) [[unlikely]] {
-            render_countdown = 1000;
+        // Pump mid-tick render check on normal 1000-ship cadence and every 64 active combat ships
+        if (--render_countdown <= 0 || combat_work_cnt >= 64) [[unlikely]] {
+            if (render_countdown <= 0) render_countdown = 1000;
+            combat_work_cnt = 0;
             if (g_fn_loop4_midtick_check && g_fn_loop4_midtick_check(gamestate_r13, 0u) != 0u) {
                 if (g_fn_loop4_midtick_do) g_fn_loop4_midtick_do();
                 ships = *ships_arr_slot;
                 if (!ships) return;
-                last_fid = 0xFFFFFFFFu;
+                last_fid   = 0xFFFFFFFFu;
+                last_fleet = nullptr;
             }
         }
     }
@@ -4198,16 +4222,16 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
         return;
     }
 
-    // Check fleet decay state {5, 6, 9} using TLS last-fleet cache (skips CFleetPool & CCountryPool!)
+    // Check fleet decay state {5, 6, 9} with pool-validated TLS cache
     const uint32_t fid = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
     const uint32_t ep  = g_deep_epoch.load(std::memory_order_relaxed);
     auto& rt = t_ship_repair_tls;
+    const uint8_t* const cand = ValidateFleetInPool(fid);
     bool is_decay = false;
-    if (rt.ep == ep && rt.fid == fid && rt.fleet &&
-        *reinterpret_cast<const uint32_t*>(rt.fleet + 0x30u) == fid) {
+    if (cand && rt.ep == ep && rt.fid == fid && rt.fleet == cand) {
         is_decay = (rt.is_decay != 0u);
     } else {
-        const uint8_t* fleet = ResolveObjByPool(g_fleet_pool_slot, g_null_fleet_slot, fid, 0x30u);
+        const uint8_t* fleet = cand ? cand : *g_null_fleet_slot;
         if (!fleet) {
             g_orig_ship_repair_upd(ship);
             return;
