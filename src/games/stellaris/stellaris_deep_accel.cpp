@@ -4910,52 +4910,54 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // Zero-allocation fused CTechManager::HasEnoughTierTechs (0x008FD9F0)
-    if (s.rva_tech_has_tier_fn && s.near_tech_has_tier_fn >= 5u) {
-        if (DecodeTechHasEnoughTierHelpers(host_base + s.rva_tech_has_tier_fn)) {
+    if (cfg.experimental_ship_planet) {
+        // Zero-allocation fused CTechManager::HasEnoughTierTechs (0x008FD9F0)
+        if (s.rva_tech_has_tier_fn && s.near_tech_has_tier_fn >= 5u) {
+            if (DecodeTechHasEnoughTierHelpers(host_base + s.rva_tech_has_tier_fn)) {
+                void* orig = nullptr;
+                if (hook_fn("STELLARIS_Tech_HasEnoughTierFused", s.rva_tech_has_tier_fn, s.near_tech_has_tier_fn,
+                            reinterpret_cast<void*>(&DetourTechHasEnoughTier), &orig)) {
+                    g_orig_tech_has_tier = reinterpret_cast<FnTechHasTier>(orig);
+                    any_ok = true;
+                }
+            }
+        }
+
+        // Strike craft update modifier scan cache (0x00919ED0) & manager 4-ahead prefetch (0x0091D070)
+        if (s.rva_strike_craft_upd_fn && InstallStrikeCraftUpdModCacheStub(host_base + s.rva_strike_craft_upd_fn)) {
+            any_ok = true;
+        }
+        if (s.rva_strike_craft_mgr_upd && InstallStrikeCraftMgrPrefetchStub(host_base + s.rva_strike_craft_mgr_upd)) {
+            any_ok = true;
+        }
+        if (s.rva_strike_craft_par_chunk_site && InstallStrikeCraftChunk16Patch(host_base + s.rva_strike_craft_par_chunk_site)) {
+            any_ok = true;
+        }
+        if (s.rva_parfor_worker_a7b8a0_fn && s.near_parfor_worker_a7b8a0_fn >= 5u &&
+            DecodeParForWorkerA7B8A0(host_base + s.rva_parfor_worker_a7b8a0_fn)) {
             void* orig = nullptr;
-            if (hook_fn("STELLARIS_Tech_HasEnoughTierFused", s.rva_tech_has_tier_fn, s.near_tech_has_tier_fn,
-                        reinterpret_cast<void*>(&DetourTechHasEnoughTier), &orig)) {
-                g_orig_tech_has_tier = reinterpret_cast<FnTechHasTier>(orig);
+            if (hook_fn("STELLARIS_ParForWorker_A7B8A0_HoistPrefetch",
+                        s.rva_parfor_worker_a7b8a0_fn, s.near_parfor_worker_a7b8a0_fn,
+                        reinterpret_cast<void*>(&DetourParForWorkerA7B8A0), &orig)) {
+                g_orig_parfor_worker_a7b8a0 = reinterpret_cast<FnParForWorkerA7B8A0>(orig);
                 any_ok = true;
             }
         }
-    }
 
-    // Strike craft update modifier scan cache (0x00919ED0) & manager 4-ahead prefetch (0x0091D070)
-    if (s.rva_strike_craft_upd_fn && InstallStrikeCraftUpdModCacheStub(host_base + s.rva_strike_craft_upd_fn)) {
-        any_ok = true;
-    }
-    if (s.rva_strike_craft_mgr_upd && InstallStrikeCraftMgrPrefetchStub(host_base + s.rva_strike_craft_mgr_upd)) {
-        any_ok = true;
-    }
-    if (s.rva_strike_craft_par_chunk_site && InstallStrikeCraftChunk16Patch(host_base + s.rva_strike_craft_par_chunk_site)) {
-        any_ok = true;
-    }
-    if (s.rva_parfor_worker_a7b8a0_fn && s.near_parfor_worker_a7b8a0_fn >= 5u &&
-        DecodeParForWorkerA7B8A0(host_base + s.rva_parfor_worker_a7b8a0_fn)) {
-        void* orig = nullptr;
-        if (hook_fn("STELLARIS_ParForWorker_A7B8A0_HoistPrefetch",
-                    s.rva_parfor_worker_a7b8a0_fn, s.near_parfor_worker_a7b8a0_fn,
-                    reinterpret_cast<void*>(&DetourParForWorkerA7B8A0), &orig)) {
-            g_orig_parfor_worker_a7b8a0 = reinterpret_cast<FnParForWorkerA7B8A0>(orig);
+        // CShip::RepairUpdate (0x00DB36A0) undamaged non-decaying fast-exit (composes with +0x5F hoist)
+        if (s.rva_ship_repair_upd_fn && s.near_ship_repair_upd_fn >= 5u && g_fleet_pool_slot && g_null_fleet_slot) {
+            void* orig = nullptr;
+            if (hook_fn("STELLARIS_ShipRepair_UndamagedFast", s.rva_ship_repair_upd_fn, s.near_ship_repair_upd_fn,
+                        reinterpret_cast<void*>(&DetourShipRepairUpd), &orig)) {
+                g_orig_ship_repair_upd = reinterpret_cast<FnShipRepairUpd>(orig);
+                any_ok = true;
+            }
+        }
+
+        // CPlanet::DailyUpdate (0x00F28FA0) single fleet pool resolve + SSE2 u16 flag scan
+        if (s.rva_planet_daily_upd_fn && InstallPlanetDailyUpdPatches(host_base + s.rva_planet_daily_upd_fn) > 0u) {
             any_ok = true;
         }
-    }
-
-    // CShip::RepairUpdate (0x00DB36A0) undamaged non-decaying fast-exit (composes with +0x5F hoist)
-    if (s.rva_ship_repair_upd_fn && s.near_ship_repair_upd_fn >= 5u && g_fleet_pool_slot && g_null_fleet_slot) {
-        void* orig = nullptr;
-        if (hook_fn("STELLARIS_ShipRepair_UndamagedFast", s.rva_ship_repair_upd_fn, s.near_ship_repair_upd_fn,
-                    reinterpret_cast<void*>(&DetourShipRepairUpd), &orig)) {
-            g_orig_ship_repair_upd = reinterpret_cast<FnShipRepairUpd>(orig);
-            any_ok = true;
-        }
-    }
-
-    // CPlanet::DailyUpdate (0x00F28FA0) single fleet pool resolve + SSE2 u16 flag scan
-    if (s.rva_planet_daily_upd_fn && InstallPlanetDailyUpdPatches(host_base + s.rva_planet_daily_upd_fn) > 0u) {
-        any_ok = true;
     }
 
     return any_ok;

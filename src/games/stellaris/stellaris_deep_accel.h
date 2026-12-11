@@ -24,7 +24,8 @@ struct DeepAccelConfig {
     bool arr2d_and_vis_quad_fast = true; // 2D CPdxArray 0B-memcpy elim + 0xE8ED70 uncloaked skip + 0x7BC250 surveyed O(1)
     bool tok_get_or_create_cache = true; // CTokenDatabase::GetOrCreateToken TLS hash cache
     bool opinion_main_scoped     = true; // Main-thread scoped GetOpinionOf cache (FocusDailyUpdate / AiStratWar)
-    bool loop2_ship_prefetch     = true; // Loop 2 ship update mid-function prefetch stub
+    bool loop2_ship_prefetch     = false; // Loop 2 ship update mid-function prefetch stub
+    bool experimental_ship_planet = false; // Opt-in: experimental TechTier/StrikeCraft/ShipRepair/PlanetDaily stubs
 };
 
 struct DeepAccelStats {

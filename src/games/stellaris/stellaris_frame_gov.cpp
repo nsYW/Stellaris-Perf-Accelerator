@@ -495,6 +495,14 @@ void __fastcall DetourSteamCloudUpdate(void* self) {
 }
 
 void __fastcall DetourAppDoRender(void* app, uint8_t check_fps) {
+    // Pure render-only pacing path when invasive GUI/scene skipping is disabled:
+    if (!g_orig_gui_handle_input && g_cfg.fg_speed5_decouple) {
+        const double now_ms = g_gov.NowMs();
+        if (!PollUserMouseActivity(now_ms) && ShouldSkipVisualFrame(now_ms)) {
+            g_frames_skipped.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+    }
     // Must skip DoRender when DetourGuiHandleInput skipped this frame's visual updaters.
     if (g_skip_visual_this_frame) {
         g_skip_visual_this_frame = false;
@@ -581,43 +589,45 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
                          s.near_app_do_render_fn, &DetourAppDoRender, &g_orig_do_render)) {
             ++g_decouple_hooks;
         }
-        if (HookFrameRva("STELLARIS_FG_GuiHandleInput", host_base, s.rva_gui_handle_input_fn,
-                         s.near_gui_handle_input_fn, &DetourGuiHandleInput, &g_orig_gui_handle_input)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_UpdateMapIcons", host_base, s.rva_ingame_mapicons_fn,
-                         s.near_ingame_mapicons_fn, &DetourUpdateMapIcons, &g_orig_mapicons_update)) {
-            ++g_decouple_hooks;
-        }
-        // Never skip UpdateTopbar / UpdateUiGrid: they prune clickable alert/notification buttons
-        // whose backing objects may expire during DailyUpdate (skipping them risks click-UAF).
         if (HookFrameRva("STELLARIS_FG_PumpMidTickFrame", host_base, s.rva_pump_midtick_frame_fn,
                          s.near_pump_midtick_frame_fn, &DetourPumpMidTickFrame, &g_orig_pump_midtick_frame)) {
             ++g_decouple_hooks;
         }
-        if (HookFrameRva("STELLARIS_FG_MapGraphicsUpdate", host_base, s.rva_map_graphics_upd_fn,
-                         s.near_map_graphics_upd_fn, &DetourMapGraphicsUpdate, &g_orig_map_graphics_upd)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_EntityGraphicsUpdate", host_base, s.rva_entity_graphics_upd_fn,
-                         s.near_entity_graphics_upd_fn, &DetourEntityGraphicsUpdate, &g_orig_entity_graphics_upd)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_ParticleMgrUpdate", host_base, s.rva_particle_mgr_upd_fn,
-                         s.near_particle_mgr_upd_fn, &DetourParticleMgrUpdate, &g_orig_particle_mgr_upd)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_EntityMgrUpdateScene", host_base, s.rva_entity_mgr_scene_upd_fn,
-                         s.near_entity_mgr_scene_upd_fn, &DetourEntityMgrUpdateScene, &g_orig_entity_mgr_scene_upd)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_SteamUpdate", host_base, s.rva_steam_upd_fn,
-                         s.near_steam_upd_fn, &DetourSteamUpdate, &g_orig_steam_upd)) {
-            ++g_decouple_hooks;
-        }
-        if (HookFrameRva("STELLARIS_FG_SteamCloudUpdate", host_base, s.rva_steam_cloud_upd_fn,
-                         s.near_steam_cloud_upd_fn, &DetourSteamCloudUpdate, &g_orig_steam_cloud_upd)) {
-            ++g_decouple_hooks;
+        // Invasive GUI/entity/particle/Steam skipping is strictly opt-in (default OFF)
+        // so HUD widgets, animations, hover state, and Steam/MP callbacks stay 100% untouched.
+        if (cfg.fg_invasive_scene_skip) {
+            if (HookFrameRva("STELLARIS_FG_GuiHandleInput", host_base, s.rva_gui_handle_input_fn,
+                             s.near_gui_handle_input_fn, &DetourGuiHandleInput, &g_orig_gui_handle_input)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_UpdateMapIcons", host_base, s.rva_ingame_mapicons_fn,
+                             s.near_ingame_mapicons_fn, &DetourUpdateMapIcons, &g_orig_mapicons_update)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_MapGraphicsUpdate", host_base, s.rva_map_graphics_upd_fn,
+                             s.near_map_graphics_upd_fn, &DetourMapGraphicsUpdate, &g_orig_map_graphics_upd)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_EntityGraphicsUpdate", host_base, s.rva_entity_graphics_upd_fn,
+                             s.near_entity_graphics_upd_fn, &DetourEntityGraphicsUpdate, &g_orig_entity_graphics_upd)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_ParticleMgrUpdate", host_base, s.rva_particle_mgr_upd_fn,
+                             s.near_particle_mgr_upd_fn, &DetourParticleMgrUpdate, &g_orig_particle_mgr_upd)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_EntityMgrUpdateScene", host_base, s.rva_entity_mgr_scene_upd_fn,
+                             s.near_entity_mgr_scene_upd_fn, &DetourEntityMgrUpdateScene, &g_orig_entity_mgr_scene_upd)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_SteamUpdate", host_base, s.rva_steam_upd_fn,
+                             s.near_steam_upd_fn, &DetourSteamUpdate, &g_orig_steam_upd)) {
+                ++g_decouple_hooks;
+            }
+            if (HookFrameRva("STELLARIS_FG_SteamCloudUpdate", host_base, s.rva_steam_cloud_upd_fn,
+                             s.near_steam_cloud_upd_fn, &DetourSteamCloudUpdate, &g_orig_steam_cloud_upd)) {
+                ++g_decouple_hooks;
+            }
         }
     }
 

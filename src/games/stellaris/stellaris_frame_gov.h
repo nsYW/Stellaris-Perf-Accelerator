@@ -5,6 +5,7 @@ namespace stellaris_frame {
 
 struct FrameGovConfig {
     bool   fg_speed5_decouple             = true;
+    bool   fg_invasive_scene_skip         = false; // Opt-in: also skip GUI hover/map/entity/particle/Steam updaters on decoupled frames
     double fg_speed5_render_ms            = 16.0;
     double fg_speed5_lategame_render_ms   = 16.0;
     double fg_input_grace_ms              = 250.0;
