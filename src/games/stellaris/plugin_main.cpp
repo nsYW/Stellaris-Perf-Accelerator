@@ -510,7 +510,7 @@ void InitPlugin(HMODULE hMod) {
     stellaris_lgext::LateGameExtConfig lgext_cfg{};
     lgext_cfg.enable_pop_group_count   = GetPrivateProfileIntA("lategame_ext_accel", "pop_group_count", 0, ini) != 0;
     lgext_cfg.enable_tech_and_mod_trig = GetPrivateProfileIntA("lategame_ext_accel", "tech_and_mod_trig", 0, ini) != 0;
-    lgext_cfg.enable_gamerules_cache   = GetPrivateProfileIntA("lategame_ext_accel", "gamerules_cache", 0, ini) != 0;
+    lgext_cfg.enable_gamerules_cache   = GetPrivateProfileIntA("lategame_ext_accel", "gamerules_cache", 1, ini) != 0;
     lgext_cfg.enable_prereqs_and_civic = GetPrivateProfileIntA("lategame_ext_accel", "prereqs_and_civic", 0, ini) != 0;
     lgext_cfg.enable_trait_sse2        = GetPrivateProfileIntA("lategame_ext_accel", "trait_sse2", 1, ini) != 0;
     lgext_cfg.enable_path_and_hostile  = GetPrivateProfileIntA("lategame_ext_accel", "path_and_hostile", 0, ini) != 0;

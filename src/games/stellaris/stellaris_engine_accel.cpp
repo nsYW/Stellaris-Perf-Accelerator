@@ -937,15 +937,18 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
 
                 const uint32_t bp_sys_id = *reinterpret_cast<const uint32_t*>(bp + 0x78u);
                 const uint8_t* bp_sys = ResolvePoolObj(g_galactic_db_slot, g_invalid_gal_slot, bp_sys_id, 8u);
+                if (!bp_sys) continue;
                 void* owner = g_fn_bfs_b3(bp_sys);
 
                 const uint32_t b60 = *reinterpret_cast<const uint32_t*>(bp + 0x60u);
                 const uint32_t b64 = *reinterpret_cast<const uint32_t*>(bp + 0x64u);
                 uint8_t* owner_obj = g_fn_bfs_b4(b60, b64);
-                const uintptr_t ovt = *reinterpret_cast<const uintptr_t*>(owner_obj);
-                if ((*reinterpret_cast<const FnBypassV28*>(ovt + 0x28u))(owner_obj) == 6) {
-                    uint8_t* owner_obj2 = g_fn_bfs_b4(b60, b64);
-                    owner = g_fn_bfs_b5(owner_obj2 ? (owner_obj2 - 0x38u) : nullptr);
+                if (owner_obj) {
+                    const uintptr_t ovt = *reinterpret_cast<const uintptr_t*>(owner_obj);
+                    if (ovt && (*reinterpret_cast<const FnBypassV28*>(ovt + 0x28u))(owner_obj) == 6) {
+                        uint8_t* owner_obj2 = g_fn_bfs_b4(b60, b64);
+                        owner = g_fn_bfs_b5(owner_obj2 ? (owner_obj2 - 0x38u) : nullptr);
+                    }
                 }
 
                 const uint8_t* bt_cur = *reinterpret_cast<const uint8_t* const*>(bp + 0x50u);
@@ -3053,15 +3056,18 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
 
                 const uint32_t bp_sys_id = *reinterpret_cast<const uint32_t*>(bp + 0x78u);
                 const uint8_t* bp_sys = ResolvePoolObj(g_galactic_db_slot, g_invalid_gal_slot, bp_sys_id, 8u);
+                if (!bp_sys) continue;
                 void* owner = g_fn_bfs2_b3(bp_sys);
 
                 const uint32_t b60 = *reinterpret_cast<const uint32_t*>(bp + 0x60u);
                 const uint32_t b64 = *reinterpret_cast<const uint32_t*>(bp + 0x64u);
                 uint8_t* owner_obj = g_fn_bfs2_b4(b60, b64);
-                const uintptr_t ovt = *reinterpret_cast<const uintptr_t*>(owner_obj);
-                if ((*reinterpret_cast<const FnBypassV28*>(ovt + 0x28u))(owner_obj) == 6) {
-                    uint8_t* owner_obj2 = g_fn_bfs2_b4(b60, b64);
-                    owner = g_fn_bfs2_b5(owner_obj2 ? (owner_obj2 - 0x38u) : nullptr);
+                if (owner_obj) {
+                    const uintptr_t ovt = *reinterpret_cast<const uintptr_t*>(owner_obj);
+                    if (ovt && (*reinterpret_cast<const FnBypassV28*>(ovt + 0x28u))(owner_obj) == 6) {
+                        uint8_t* owner_obj2 = g_fn_bfs2_b4(b60, b64);
+                        owner = g_fn_bfs2_b5(owner_obj2 ? (owner_obj2 - 0x38u) : nullptr);
+                    }
                 }
 
                 const uint8_t* bt_cur = *reinterpret_cast<const uint8_t* const*>(bp + 0x50u);
