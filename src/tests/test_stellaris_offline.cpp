@@ -2501,6 +2501,17 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_hyperlane_allpairs_fn, s.rva_gui_update_pos_fn,
                 s.rva_collect_valid_sys_fn, s.rva_any_system_trig_fn,
                 s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn);
+    CHECK(s.rva_remove_all_districts_fn != 0u && s.near_remove_all_districts_fn >= 5u &&
+          s.rva_district_db_ptr != 0u && s.rva_rad_get_target_fn != 0u &&
+          s.off_rad_flag != 0u && s.off_rad_data != 0u && s.off_rad_count > s.off_rad_data,
+          "RemoveAllDistricts crash guard 0-RVA resolution failed: fn=0x%X near=%u db=0x%X gt=0x%X offs=0x%X/0x%X/0x%X",
+          s.rva_remove_all_districts_fn, static_cast<unsigned>(s.near_remove_all_districts_fn),
+          s.rva_district_db_ptr, s.rva_rad_get_target_fn,
+          s.off_rad_flag, s.off_rad_data, s.off_rad_count);
+    std::printf("       Vanilla Crash Guard: RemoveAllDistricts=0x%X(near=%u) DB=0x%X Target=0x%X offs=0x%X/0x%X/0x%X\n",
+                s.rva_remove_all_districts_fn, static_cast<unsigned>(s.near_remove_all_districts_fn),
+                s.rva_district_db_ptr, s.rva_rad_get_target_fn,
+                s.off_rad_flag, s.off_rad_data, s.off_rad_count);
 
     // Disk-cache round-trip test (cold write -> warm load -> bit-exact comparison)
     wchar_t tmp_dir[MAX_PATH]{};

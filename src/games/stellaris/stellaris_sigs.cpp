@@ -25,7 +25,7 @@ constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
 constexpr uint32_t kCacheVersion = 3u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v102_0rva_body_contracts_fullchunk_20261211";
+    static constexpr char kTag[] = "stellaris_perf_accel_v103_0rva_body_contracts_rad_guard_20261211";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -6868,8 +6868,80 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
     }
 }
 
-constexpr uint32_t kRvaCount = 714u;
-constexpr uint32_t kOffCount = 30u;
+void ResolveRemoveAllDistrictsGuard(const sig_engine::PeView& pe, ResolvedSigs& out) {
+    // 100% Pure 0-RVA semantic chain:
+    // "REMOVE_ALL_DISTRICTS_EFFECT" -> tooltip fn (vtable+0x38) -> vtable+0x58 (rel_slot=+4)
+    // -> CRemoveAllDistrictsEffect::Execute, then instruction-boundary decode offsets & DB ptr.
+    static constexpr char kRadStr[] = "REMOVE_ALL_DISTRICTS_EFFECT";
+    const uint32_t tt_fn = ResolveUniqueStringFn(pe, kRadStr, sizeof(kRadStr) - 1u, true);
+    if (!tt_fn) return;
+    uint32_t exec_rva = 0u;
+    if (!ResolveVtableSibling(pe, tt_fn, 0u, 4, exec_rva) || !exec_rva || !pe.IsExecRva(exec_rva)) {
+        return;
+    }
+    uint32_t flag_off = 0u;
+    uint32_t get_planet_fn = 0u;
+    uint32_t count_off = 0u;
+    uint32_t data_off = 0u;
+    uint32_t db_ptr_rva = 0u;
+
+    const uint32_t win_len = 0x150u;
+    const uint8_t* code = pe.RvaToPtr(exec_rva, win_len);
+    if (!code) return;
+    for (uint32_t pos = 0u; pos < win_len; ) {
+        const auto ins = sig_x64::DecodeInsn(code + pos, win_len - pos);
+        if (ins.len == 0u) break;
+        const uint8_t* ip = code + pos;
+        const size_t ilen = ins.len;
+        const uint32_t ins_rva = exec_rva + pos;
+        // 80 B9 <u32> 00 : cmp byte ptr [rcx + disp32], 0
+        if (!flag_off && ilen == 7u && ip[0] == 0x80u && ip[1] == 0xB9u && ip[6] == 0x00u) {
+            uint32_t d = 0u;
+            std::memcpy(&d, ip + 2, 4u);
+            if (d >= 0x40u && d <= 0x200u) flag_off = d;
+        }
+        // E8 <i32> : first call -> Scope::GetPlanet
+        if (!get_planet_fn && ilen == 5u && ip[0] == 0xE8u) {
+            const uint32_t tgt = DecodeRel32Target(pe, ins_rva, 1u, 5u, true);
+            if (tgt && pe.IsExecRva(tgt)) get_planet_fn = tgt;
+        }
+        // 8B 9F <u32> : mov ebx, dword ptr [rdi + disp32] (planet->districts.count)
+        if (!count_off && ilen == 6u && ip[0] == 0x8Bu && ip[1] == 0x9Fu) {
+            uint32_t d = 0u;
+            std::memcpy(&d, ip + 2, 4u);
+            if (d >= 0x40u && d <= 0x400u) count_off = d;
+        }
+        // 48 8B 87 <u32> : mov rax, qword ptr [rdi + disp32] (planet->districts.data)
+        if (!data_off && ilen == 7u && ip[0] == 0x48u && ip[1] == 0x8Bu && ip[2] == 0x87u) {
+            uint32_t d = 0u;
+            std::memcpy(&d, ip + 3, 4u);
+            if (d >= 0x40u && d <= 0x400u) data_off = d;
+        }
+        // 48 8B 15 <i32> : mov rdx, qword ptr [rip + disp32] (g_DistrictDB)
+        if (ilen == 7u && ip[0] == 0x48u && ip[1] == 0x8Bu && ip[2] == 0x15u) {
+            int32_t d = 0;
+            std::memcpy(&d, ip + 3, 4u);
+            const int64_t tgt = static_cast<int64_t>(ins_rva) + 7LL + static_cast<int64_t>(d);
+            if (IsDataVirtualRva(pe, tgt, 8u)) {
+                db_ptr_rva = static_cast<uint32_t>(tgt);
+            }
+        }
+        pos += static_cast<uint32_t>(ins.len);
+    }
+
+    if (flag_off && get_planet_fn && count_off && data_off && db_ptr_rva && count_off > data_off &&
+        (count_off - data_off) <= 0x20u) {
+        out.rva_remove_all_districts_fn = exec_rva;
+        out.rva_district_db_ptr         = db_ptr_rva;
+        out.rva_rad_get_target_fn       = get_planet_fn;
+        out.off_rad_flag                = flag_off;
+        out.off_rad_data                = data_off;
+        out.off_rad_count               = count_off;
+    }
+}
+
+constexpr uint32_t kRvaCount = 717u;
+constexpr uint32_t kOffCount = 33u;
 constexpr uint32_t kNearLensBytes = 384u;
 constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
                                  sizeof(ParForWaitSite) * kMaxParForSites +
@@ -7140,7 +7212,8 @@ void PackToCache(const ResolvedSigs& s,
         s.rva_has_hyperlane_to_trig_fn, s.rva_hyperlane_allpairs_fn,
         s.rva_gui_update_pos_fn,
         s.rva_collect_valid_sys_fn, s.rva_any_system_trig_fn,
-        s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn
+        s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn,
+        s.rva_remove_all_districts_fn, s.rva_district_db_ptr, s.rva_rad_get_target_fn
     };
     offs = {
         s.off_task_impl, s.off_task_state, s.off_worker_prio, s.off_lane_scouting,
@@ -7153,7 +7226,8 @@ void PackToCache(const ResolvedSigs& s,
         s.econ_twin_ab_count, s.econ_twin_c_count,
         s.quad_mod_id0, s.quad_mod_id1, s.quad_mod_id2, s.quad_mod_id3,
         s.add_econ_invalid_id, s.hab_mod_id,
-        s.off_country_hi_delta, s.off_ship_alive_vslot
+        s.off_country_hi_delta, s.off_ship_alive_vslot,
+        s.off_rad_flag, s.off_rad_data, s.off_rad_count
     };
     uint32_t z[10] = {
         s.rva_zlib_deflate_init2, s.rva_zlib_deflate, s.rva_zlib_deflate_end,
@@ -7535,6 +7609,7 @@ void PackToCache(const ResolvedSigs& s,
     nl[360] = s.near_any_system_trig_fn;
     nl[361] = s.near_filter_sys_cands_fn;
     nl[362] = s.near_find_sys_fleet_act_fn;
+    nl[363] = s.near_remove_all_districts_fn;
 }
 
 bool UnpackFromCache(const std::vector<uint32_t>& rvas,
@@ -8259,6 +8334,9 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.rva_any_system_trig_fn       = rvas[711];
     s.rva_filter_sys_cands_fn      = rvas[712];
     s.rva_find_sys_fleet_act_fn    = rvas[713];
+    s.rva_remove_all_districts_fn  = rvas[714];
+    s.rva_district_db_ptr          = rvas[715];
+    s.rva_rad_get_target_fn        = rvas[716];
 
     s.off_task_impl       = offs[0];
     s.off_task_state      = offs[1];
@@ -8290,6 +8368,9 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.hab_mod_id          = offs[27];
     s.off_country_hi_delta = offs[28];
     s.off_ship_alive_vslot = offs[29];
+    s.off_rad_flag         = offs[30];
+    s.off_rad_data         = offs[31];
+    s.off_rad_count        = offs[32];
 
     size_t eo = 0u;
     std::memcpy(s.dead_qpc_sites,     extra + eo, sizeof(s.dead_qpc_sites));     eo += sizeof(s.dead_qpc_sites);
@@ -8676,6 +8757,7 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.near_any_system_trig_fn       = nl[360];
     s.near_filter_sys_cands_fn      = nl[361];
     s.near_find_sys_fleet_act_fn    = nl[362];
+    s.near_remove_all_districts_fn  = nl[363];
 
     uint32_t resolved_offs = 0u;
     if (s.off_task_impl)       ++resolved_offs;
@@ -8735,6 +8817,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
         aob_cache.ScanParallel(pe);
         ResolveExtendedLateCluster(pe, out, aob_cache, false);
     }
+    ResolveRemoveAllDistrictsGuard(pe, out);
 
     uint32_t off_cnt = 0u;
     if (out.off_task_impl)       ++off_cnt;
@@ -9108,6 +9191,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     if (out.rva_any_system_trig_fn)       out.near_any_system_trig_fn       = ComputeSafeHookLen(pe, out.rva_any_system_trig_fn);
     if (out.rva_filter_sys_cands_fn)      out.near_filter_sys_cands_fn      = ComputeSafeHookLen(pe, out.rva_filter_sys_cands_fn);
     if (out.rva_find_sys_fleet_act_fn)    out.near_find_sys_fleet_act_fn    = ComputeSafeHookLen(pe, out.rva_find_sys_fleet_act_fn);
+    if (out.rva_remove_all_districts_fn)  out.near_remove_all_districts_fn  = ComputeSafeHookLen(pe, out.rva_remove_all_districts_fn);
 
     return out.iat_heap_alloc != 0u;
 }

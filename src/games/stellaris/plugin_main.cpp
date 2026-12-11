@@ -72,6 +72,100 @@ void LogLine(const char* msg) {
     }
 }
 
+using RemoveAllDistrictsFn = void(__fastcall*)(void* effect, void* scope);
+using ScopeGetPlanetFn     = void*(__fastcall*)(void* scope);
+
+RemoveAllDistrictsFn  g_orig_remove_all_districts = nullptr;
+ScopeGetPlanetFn      g_rad_scope_get_planet      = nullptr;
+uintptr_t             g_rad_district_db_addr      = 0u;
+uint32_t              g_rad_flag_off              = 0u;
+uint32_t              g_rad_data_off              = 0u;
+uint32_t              g_rad_count_off             = 0u;
+std::atomic<uint64_t> g_rad_crashes_prevented{0};
+
+void __fastcall DetourRemoveAllDistricts(void* effect, void* scope) {
+    if (!effect || !scope) return;
+    if (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(effect) + g_rad_flag_off) == 0u) {
+        return;
+    }
+    if (g_rad_scope_get_planet) {
+        void* planet = g_rad_scope_get_planet(scope);
+        if (!planet) {
+            g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        // Mirror vanilla CPlanet::IsValid() check: (*(planet+8)->vtable+8)(planet+8)
+        void* iface = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(planet) + 8u);
+        void** vtbl = *reinterpret_cast<void***>(iface);
+        if (!vtbl || !vtbl[1]) return;
+        using IsValidFn = uint8_t(__fastcall*)(void*);
+        if (reinterpret_cast<IsValidFn>(vtbl[1])(iface) == 0u) {
+            return;
+        }
+        // Guard vanilla 4.6.2 missing count==0 check on planet->m_Districts before accessing [0]
+        const int32_t count = *reinterpret_cast<const int32_t*>(
+            reinterpret_cast<uintptr_t>(planet) + g_rad_count_off);
+        const uint32_t* data = *reinterpret_cast<const uint32_t* const*>(
+            reinterpret_cast<uintptr_t>(planet) + g_rad_data_off);
+        if (count <= 0 || !data) {
+            g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        // Guard against stale/destroyed district IDs that fall back to PAGE_READONLY g_NullDistrict
+        if (g_rad_district_db_addr) {
+            const uint8_t* db = *reinterpret_cast<const uint8_t* const*>(g_rad_district_db_addr);
+            if (!db) {
+                g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+            const uint32_t cap = *reinterpret_cast<const uint32_t*>(db + 0x20u);
+            const uint8_t* arr = *reinterpret_cast<const uint8_t* const*>(db + 0x18u);
+            if (!arr || cap == 0u) {
+                g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+            const int32_t check_n = (count > 256) ? 256 : count;
+            for (int32_t i = 0; i < check_n; ++i) {
+                const uint32_t id  = data[i];
+                const uint32_t idx = id & 0x00FFFFFFu;
+                if (idx >= cap) {
+                    g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+                const uint8_t* obj = *reinterpret_cast<const uint8_t* const*>(
+                    arr + (static_cast<size_t>(idx) * 16u) + 8u);
+                if (!obj || *reinterpret_cast<const uint32_t*>(obj + 8u) != id) {
+                    g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_remove_all_districts(effect, scope);
+}
+
+bool InstallRemoveAllDistrictsGuard(uintptr_t host_base, const stellaris_sigs::ResolvedSigs& s) {
+    if (!s.rva_remove_all_districts_fn || s.near_remove_all_districts_fn < 5u ||
+        !s.rva_rad_get_target_fn || !s.rva_district_db_ptr ||
+        !s.off_rad_flag || !s.off_rad_data || !s.off_rad_count) {
+        return false;
+    }
+    g_rad_scope_get_planet = reinterpret_cast<ScopeGetPlanetFn>(host_base + s.rva_rad_get_target_fn);
+    g_rad_district_db_addr = host_base + s.rva_district_db_ptr;
+    g_rad_flag_off         = s.off_rad_flag;
+    g_rad_data_off         = s.off_rad_data;
+    g_rad_count_off        = s.off_rad_count;
+    if (!eng::patch::InstallNear5Detour(
+            "remove_all_districts_guard",
+            host_base + s.rva_remove_all_districts_fn,
+            s.near_remove_all_districts_fn,
+            &DetourRemoveAllDistricts,
+            &g_orig_remove_all_districts) || !g_orig_remove_all_districts) {
+        return false;
+    }
+    return true;
+}
+
 void InitPlugin(HMODULE hMod) {
     if (g_initialized) return;
     g_initialized = true;
@@ -474,6 +568,11 @@ void InitPlugin(HMODULE hMod) {
     b_cfg.on_first_tick  = &ReclaimStartupVfsOnFirstTick;
     const bool bench_ok = stellaris_bench::InitDailyBench(host_base, b_cfg, stellaris_frame::NowMs());
 
+    bool rad_guard_ok = false;
+    if (GetPrivateProfileIntA("general", "crash_guard_remove_districts", 1, ini) != 0) {
+        rad_guard_ok = InstallRemoveAllDistrictsGuard(host_base, s);
+    }
+
     eng::patch::EndHookBatch();
     eng::patch::SealNearPool();
 
@@ -492,7 +591,7 @@ void InitPlugin(HMODULE hMod) {
     const auto lgextst = stellaris_lgext::GetLateGameExtStats();
     const auto ultrast = stellaris_ultra::GetUltraAccelStats();
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu wx=%d)",
+                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) radg=%d bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu wx=%d)",
                 STELLARIS_PERF_PRODUCT_NAME, STELLARIS_PERF_VERSION_STR,
                 slab_ok ? 1 : 0, vfs_ok ? 1 : 0, seq_ok ? 1 : 0, ff_ok ? 1 : 0, startup_ok ? 1 : 0,
                 sst.shader_cache_active ? 1 : 0, sst.physfs_buf_hooked ? 1 : 0,
@@ -559,7 +658,7 @@ void InitPlugin(HMODULE hMod) {
                 w23st.w11_modnode_rw_hooked ? 1 : 0,
                 lgextst.hooks_installed,
                 ultrast.hooks_installed, ultrast.patches_installed, ultrast.u11_devirt_sites,
-                bench_ok ? 1 : 0,
+                rad_guard_ok ? 1 : 0, bench_ok ? 1 : 0,
                 s.struct_offsets_resolved, s.off_country_hi_delta, s.off_ship_alive_vslot,
                 hst.inline_near5_hooks, hst.inline_abs14_hooks,
                 hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
@@ -577,6 +676,14 @@ void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
         eng::log::NotifyProcessTerminating();
     }
     stellaris_save::ShutdownSaveAccel(no_thread_join);
+    const uint64_t rad_prevented = g_rad_crashes_prevented.load(std::memory_order_relaxed);
+    if (rad_prevented > 0u) {
+        char gmsg[160]{};
+        _snprintf_s(gmsg, sizeof(gmsg), _TRUNCATE,
+                    "[GUARD] remove_all_districts empty-array guard prevented %llu vanilla crash(es)",
+                    static_cast<unsigned long long>(rad_prevented));
+        LogLine(gmsg);
+    }
     stellaris_bench::WriteSummaryReport(g_dll_dir, g_pe_summary);
     eng::log::FlushAll();
     stellaris_sim::ShutdownSimAccel(no_thread_join);

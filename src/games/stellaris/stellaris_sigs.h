@@ -850,6 +850,10 @@ struct ResolvedSigs {
     uint32_t rva_any_system_trig_fn       = 0; // 0x01ABA970 (CAnySystemTrigger::Evaluate)
     uint32_t rva_filter_sys_cands_fn      = 0; // 0x01AF7E40 (FilterSystemCandidates)
     uint32_t rva_find_sys_fleet_act_fn    = 0; // 0x00FBFFD0 (CFindSystemFleetAction)
+    // Vanilla Crash Guard Cluster (remove_all_districts empty-array guard)
+    uint32_t rva_remove_all_districts_fn  = 0; // 0x018A1E30 (CRemoveAllDistrictsEffect::Execute)
+    uint32_t rva_district_db_ptr          = 0; // 0x0335A278 (g_DistrictDB)
+    uint32_t rva_rad_get_target_fn        = 0; // 0x00B05120 (exact Scope target getter called by 0x18A1E30)
 
     // Legacy scalar zlib 1.2.8 cluster
     uint32_t rva_zlib_deflate_init2   = 0;
@@ -913,6 +917,9 @@ struct ResolvedSigs {
     uint32_t hab_mod_id            = 0; // 0x1E2 in CPlanet::CalcHabitability
     uint32_t off_country_hi_delta  = 0; // CCountry >=0x2AB0 struct delta vs v4.6.1 (0 on v4.6.1, +0x40 on v4.6.2)
     uint32_t off_ship_alive_vslot  = 0x318u; // CShip+0x20 vtable IsDead slot (0x318 on v4.6.1, 0x308 on v4.6.2)
+    uint32_t off_rad_flag          = 0; // CRemoveAllDistrictsEffect::m_bEnabled (0xC0)
+    uint32_t off_rad_data          = 0; // CPlanet::m_Districts.data (0x88)
+    uint32_t off_rad_count         = 0; // CPlanet::m_Districts.count (0x94)
     uint32_t struct_offsets_resolved = 0;
 
     // Safe Near-5 prologue lengths (verified instruction-boundary safe)
@@ -1279,6 +1286,7 @@ struct ResolvedSigs {
     uint8_t near_any_system_trig_fn       = 0;
     uint8_t near_filter_sys_cands_fn      = 0;
     uint8_t near_find_sys_fleet_act_fn    = 0;
+    uint8_t near_remove_all_districts_fn  = 0;
 
     uint32_t body_contracts_checked       = 0;
     uint32_t body_contracts_slept         = 0;
