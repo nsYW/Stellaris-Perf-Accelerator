@@ -401,12 +401,18 @@ void __fastcall DetourGuiHandleInput(uint8_t* gui, void* mouse, void* arg3, uint
     g_orig_gui_handle_input(gui, mouse, arg3, events);
 }
 
+uint64_t g_daily_tick_seq          = 0u;
+uint64_t g_mapicons_synced_tick_seq = 0u;
+
 void __fastcall DetourUpdateMapIcons(void* view) {
-    if (ShouldSkipVisualDecouple()) {
+    // Only skip redundant same-tick map-icon refreshes; always sync once after any daily tick
+    // so destroyed fleets/planets/alerts never leave clickable stale icons.
+    if (ShouldSkipVisualDecouple() && g_mapicons_synced_tick_seq == g_daily_tick_seq) {
         IncMainCounter(g_mapicons_skipped);
         return;
     }
     g_orig_mapicons_update(view);
+    g_mapicons_synced_tick_seq = g_daily_tick_seq;
 }
 
 void __fastcall DetourUpdateUiGrid(void* view) {
@@ -583,17 +589,8 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
                          s.near_ingame_mapicons_fn, &DetourUpdateMapIcons, &g_orig_mapicons_update)) {
             ++g_decouple_hooks;
         }
-        bool topbar_hooked = false;
-        if (HookFrameRva("STELLARIS_FG_UpdateTopbar", host_base, s.rva_ingame_topbar_upd_fn,
-                         s.near_ingame_topbar_upd_fn, &DetourUpdateTopbar, &g_orig_topbar_update)) {
-            topbar_hooked = true;
-            ++g_decouple_hooks;
-        }
-        if ((!topbar_hooked || (s.rva_ingame_uigrid_fn != s.rva_ingame_topbar_upd_fn)) &&
-            HookFrameRva("STELLARIS_FG_UpdateUiGrid", host_base, s.rva_ingame_uigrid_fn,
-                         s.near_ingame_uigrid_fn, &DetourUpdateUiGrid, &g_orig_uigrid_update)) {
-            ++g_decouple_hooks;
-        }
+        // Never skip UpdateTopbar / UpdateUiGrid: they prune clickable alert/notification buttons
+        // whose backing objects may expire during DailyUpdate (skipping them risks click-UAF).
         if (HookFrameRva("STELLARIS_FG_PumpMidTickFrame", host_base, s.rva_pump_midtick_frame_fn,
                          s.near_pump_midtick_frame_fn, &DetourPumpMidTickFrame, &g_orig_pump_midtick_frame)) {
             ++g_decouple_hooks;
@@ -640,6 +637,7 @@ double NowMs() noexcept {
 }
 
 void NotifyDailyTick(double tick_start_ms, double tick_end_ms) noexcept {
+    ++g_daily_tick_seq;
     g_seen_first_tick.store(true, std::memory_order_relaxed);
     g_gov.NotifySimActiveAt(tick_end_ms);
     MaybeCalibrateTsc(tick_end_ms);
@@ -693,6 +691,8 @@ void NotifySessionReset() noexcept {
     g_last_render_done_ms    = 0.0;
     g_skip_visual_this_frame = false;
     g_skipped_particle_dt    = 0.0;
+    ++g_daily_tick_seq;
+    g_mapicons_synced_tick_seq = 0u;
 }
 
 bool IsSkippingVisualFrame() noexcept {
