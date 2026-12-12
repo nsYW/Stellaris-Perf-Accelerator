@@ -1,4 +1,4 @@
-# Stellaris Performance Accelerator `v1.0.4` (`4.6.x+ x64`)
+# Stellaris Performance Accelerator `v1.0.5` (`4.6.x+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -48,9 +48,9 @@ Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CP
 
 ---
 
-## Core Mechanisms: Graph Theory & State-Space Optimization (`v1.0.4`)
+## Core Mechanisms: Graph Theory & State-Space Optimization (`v1.0.5`)
 
-This project attacks the two foundational mathematical bottlenecks of grand-strategy simulation—**large-scale dynamic graph computation** and **high-dimensional discrete state-space explosion**—achieving asymptotic complexity reductions under strict **100% bit-exact** equivalence, hardened for long-campaign stability with **351 normalized body-contract auto-sleep guards** (`v1.0.4` default profile trims high-risk UI/memory-pool/experimental hooks to optional INI toggles while retaining core speedup).
+This project attacks the two foundational mathematical bottlenecks of grand-strategy simulation—**large-scale dynamic graph computation** and **high-dimensional discrete state-space explosion**—achieving asymptotic complexity reductions under strict **100% bit-exact** equivalence, hardened for long-campaign stability with **351 normalized body-contract auto-sleep guards** (`v1.0.5` default profile trims high-risk UI/memory-pool/experimental hooks to optional INI toggles while retaining core speedup).
 
 ### 1. Graph Theory & Topological Acceleration
 1. **Late-Game Dependency DAG Acceleration & Relational Graph Pruning**
