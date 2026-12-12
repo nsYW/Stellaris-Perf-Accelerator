@@ -166,6 +166,45 @@ bool InstallRemoveAllDistrictsGuard(uintptr_t host_base, const stellaris_sigs::R
     return true;
 }
 
+using FnGetDoubleClickTime = UINT(WINAPI*)();
+FnGetDoubleClickTime  g_orig_get_dblclick = nullptr;
+std::atomic<uint64_t> g_dblclick_next_tick{0ULL};
+std::atomic<uint32_t> g_dblclick_cached_ms{500u};
+
+UINT WINAPI DetourGetDoubleClickTime() noexcept {
+    const uint64_t now = GetTickCount64();
+    if (now < g_dblclick_next_tick.load(std::memory_order_relaxed)) {
+        return static_cast<UINT>(g_dblclick_cached_ms.load(std::memory_order_relaxed));
+    }
+    const UINT v = g_orig_get_dblclick ? g_orig_get_dblclick() : 500u;
+    g_dblclick_cached_ms.store(static_cast<uint32_t>(v), std::memory_order_relaxed);
+    g_dblclick_next_tick.store(now + 5000ULL, std::memory_order_release);
+    return v;
+}
+
+bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base, uint32_t iat_rva) noexcept {
+    if (!iat_rva) return false;
+    auto** slot = reinterpret_cast<void**>(host_base + iat_rva);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        return false;
+    }
+    void* prev = *slot;
+    if (!prev) {
+        DWORD dummy = 0;
+        VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+        return false;
+    }
+    g_orig_get_dblclick = reinterpret_cast<FnGetDoubleClickTime>(prev);
+    const UINT init_v = g_orig_get_dblclick();
+    g_dblclick_cached_ms.store(static_cast<uint32_t>(init_v), std::memory_order_relaxed);
+    g_dblclick_next_tick.store(GetTickCount64() + 5000ULL, std::memory_order_release);
+    *slot = reinterpret_cast<void*>(&DetourGetDoubleClickTime);
+    DWORD dummy = 0;
+    VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+    return true;
+}
+
 void InitPlugin(HMODULE hMod) {
     if (g_initialized) return;
     g_initialized = true;
@@ -365,6 +404,10 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.loc_dup_index          = GetPrivateProfileIntA("sim_accel", "loc_dup_index", 1, ini) != 0;
     sim_cfg.parfor_wait_backoff    = GetPrivateProfileIntA("sim_accel", "parfor_wait_backoff", 1, ini) != 0;
     sim_cfg.fast_isqrt64_accel     = GetPrivateProfileIntA("sim_accel", "fast_isqrt64_accel", 1, ini) != 0;
+    sim_cfg.mapicon_prune_o_n      = GetPrivateProfileIntA("sim_accel", "mapicon_prune_o_n", 1, ini) != 0;
+    const bool iat_dblclick_on     = GetPrivateProfileIntA("sim_accel", "iat_dblclick_cache", 1, ini) != 0;
+    const bool iat_dblclick_ok     = iat_dblclick_on ? InstallGetDoubleClickTimeIatCache(host_base, s.iat_get_dblclick) : false;
+    (void)iat_dblclick_ok;
     stellaris_lategame::LateGameAccelConfig lg_cfg{};
     lg_cfg.fleet_cache_zero_copy   = GetPrivateProfileIntA("lategame_accel", "fleet_cache_zero_copy", 0, ini) != 0;
     lg_cfg.moddef_mesi_guard       = GetPrivateProfileIntA("lategame_accel", "moddef_mesi_guard", 1, ini) != 0;

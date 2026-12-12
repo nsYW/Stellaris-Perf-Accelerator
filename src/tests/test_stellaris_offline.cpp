@@ -2513,6 +2513,15 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_district_db_ptr, s.rva_rad_get_target_fn,
                 s.off_rad_flag, s.off_rad_data, s.off_rad_count);
 
+    CHECK(s.mapicon_prune_count >= 11u && s.rva_mapicon_pool_insert_fn != 0u && s.iat_get_dblclick != 0u,
+          "MapIcon O(N) prune / GetDoubleClickTime IAT 0-RVA resolution failed: clones=%u ins=0x%X dbl=0x%X",
+          s.mapicon_prune_count, s.rva_mapicon_pool_insert_fn, s.iat_get_dblclick);
+    std::printf("       MapIcon Prune O(N): %u clones (first=0x%X, pool_ins=0x%X) | IAT GetDoubleClickTime=0x%X\n",
+                s.mapicon_prune_count,
+                s.mapicon_prune_count ? s.mapicon_prune_sites[0] : 0u,
+                s.rva_mapicon_pool_insert_fn,
+                s.iat_get_dblclick);
+
     // Disk-cache round-trip test (cold write -> warm load -> bit-exact comparison)
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
@@ -4425,6 +4434,127 @@ int main(int argc, char** argv) {
               d0.disp_hash != d2.disp_hash && da0.disp_hash != da1.disp_hash,
               "BodyContract auto-sleep unit parity fail");
         std::printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests (incl. 0xCC assert regression)\n");
+    }
+    // MapIcon O(N^2)->O(N) Batch Prune Compaction bit-exact parity test (0, 1, partial, dupes, 5000-icon bulk)
+    {
+        struct FakeMapIcon;
+        struct FakeVtbl {
+            void* pad0[4];
+            uint8_t(__fastcall* should_remove)(void*); // +0x20
+            void* pad1[6];
+            void(__fastcall* hide)(void*);             // +0x58
+        };
+        struct FakeMapIcon {
+            const FakeVtbl* vtbl;
+            uint32_t id;
+            uint8_t  rem;
+            uint32_t hide_seq;
+        };
+        struct FakePdxArray {
+            void*    vtbl_pad; // +0x00
+            void**   data;     // +0x08
+            int32_t  cap;      // +0x10
+            int32_t  size;     // +0x14
+        };
+        static uint32_t s_hide_counter = 0u;
+        static auto fn_sr = [](void* p) noexcept -> uint8_t {
+            return static_cast<FakeMapIcon*>(p)->rem;
+        };
+        static auto fn_hd = [](void* p) noexcept -> void {
+            static_cast<FakeMapIcon*>(p)->hide_seq = ++s_hide_counter;
+        };
+        static const FakeVtbl kVt{ {nullptr,nullptr,nullptr,nullptr}, fn_sr, {nullptr,nullptr,nullptr,nullptr,nullptr,nullptr}, fn_hd };
+        static auto fn_ins = [](void* pool_v, int32_t idx, void** elem) noexcept -> void {
+            auto* a = static_cast<FakePdxArray*>(pool_v);
+            if (idx >= 0 && idx < a->cap) {
+                a->data[idx] = *elem;
+                a->size = idx + 1;
+            }
+        };
+
+        auto run_case = [&](int n_icons, int mode) {
+            std::vector<FakeMapIcon> icons_a(static_cast<size_t>(n_icons));
+            std::vector<FakeMapIcon> icons_b(static_cast<size_t>(n_icons));
+            std::vector<void*> arr_a(static_cast<size_t>(n_icons)), arr_b(static_cast<size_t>(n_icons));
+            std::vector<void*> pool_a(static_cast<size_t>(n_icons + 4), nullptr), pool_b(static_cast<size_t>(n_icons + 4), nullptr);
+            std::vector<void*> all_a, all_b;
+            std::mt19937 rng(0x5678u + static_cast<uint32_t>(n_icons * 31 + mode));
+            for (int i = 0; i < n_icons; ++i) {
+                uint8_t r = 0u;
+                if (mode == 1) r = (i == n_icons / 2) ? 1u : 0u;
+                else if (mode == 2) r = (rng() % 3u == 0u) ? 1u : 0u;
+                else if (mode == 3) r = 1u; // 100% solar-system-entry bulk prune
+                icons_a[i] = FakeMapIcon{ &kVt, static_cast<uint32_t>(i), r, 0u };
+                icons_b[i] = FakeMapIcon{ &kVt, static_cast<uint32_t>(i), r, 0u };
+                arr_a[i] = &icons_a[i];
+                arr_b[i] = &icons_b[i];
+                all_a.push_back(&icons_a[i]);
+                all_b.push_back(&icons_b[i]);
+                if (i % 7 == 0) {
+                    // Add unrelated non-pruned sentinel pointers & duplicate entry stress
+                    all_a.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000u + i * 16u)));
+                    all_b.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000u + i * 16u)));
+                }
+            }
+            FakePdxArray ia{ nullptr, arr_a.data(), n_icons, n_icons };
+            FakePdxArray pa{ nullptr, pool_a.data(), n_icons + 4, 0 };
+            FakePdxArray aa{ nullptr, all_a.data(), static_cast<int32_t>(all_a.size()), static_cast<int32_t>(all_a.size()) };
+
+            s_hide_counter = 0u;
+            const int32_t ret_a = stellaris_sim::PruneMapIconArrayFast(
+                reinterpret_cast<uint8_t*>(&ia),
+                reinterpret_cast<uint8_t*>(&pa),
+                reinterpret_cast<uint8_t*>(&aa),
+                fn_ins);
+
+            // Vanilla O(N^2) reference loop
+            FakePdxArray ib{ nullptr, arr_b.data(), n_icons, n_icons };
+            FakePdxArray pb{ nullptr, pool_b.data(), n_icons + 4, 0 };
+            FakePdxArray ab{ nullptr, all_b.data(), static_cast<int32_t>(all_b.size()), static_cast<int32_t>(all_b.size()) };
+            s_hide_counter = 0u;
+            for (int32_t i = ib.size - 1; i >= 0; --i) {
+                void* ic = ib.data[i];
+                if (fn_sr(ic)) {
+                    fn_hd(ic);
+                    fn_ins(&pb, pb.size, &ic);
+                    int32_t w = 0;
+                    for (int32_t k = 0; k < ab.size; ++k) {
+                        if (ab.data[k] != ic) ab.data[w++] = ab.data[k];
+                    }
+                    ab.size = w;
+                    ib.data[i] = ib.data[ib.size - 1];
+                    --ib.size;
+                }
+            }
+            CHECK(ret_a == ib.size && ia.size == ib.size && pa.size == pb.size && aa.size == ab.size,
+                  "MapIconPrune size mismatch n=%d mode=%d", n_icons, mode);
+            for (int32_t i = 0; i < ia.size; ++i) {
+                CHECK(static_cast<FakeMapIcon*>(ia.data[i])->id == static_cast<FakeMapIcon*>(ib.data[i])->id,
+                      "MapIconPrune icon_arr order mismatch");
+            }
+            for (int32_t i = 0; i < pa.size; ++i) {
+                CHECK(static_cast<FakeMapIcon*>(pa.data[i])->id == static_cast<FakeMapIcon*>(pb.data[i])->id,
+                      "MapIconPrune pool_arr order mismatch");
+            }
+            for (int32_t i = 0; i < aa.size; ++i) {
+                const bool is_sent = reinterpret_cast<uintptr_t>(aa.data[i]) >= 0x100000u &&
+                                     reinterpret_cast<uintptr_t>(aa.data[i]) < 0x200000u;
+                if (is_sent) {
+                    CHECK(aa.data[i] == ab.data[i], "MapIconPrune sentinel mismatch");
+                } else {
+                    CHECK(static_cast<FakeMapIcon*>(aa.data[i])->id == static_cast<FakeMapIcon*>(ab.data[i])->id,
+                          "MapIconPrune all_icons relative order mismatch");
+                }
+            }
+            for (int i = 0; i < n_icons; ++i) {
+                CHECK(icons_a[i].hide_seq == icons_b[i].hide_seq, "MapIconPrune Hide() order mismatch");
+            }
+        };
+        run_case(64, 0);
+        run_case(64, 1);
+        run_case(512, 2);
+        run_case(5000, 3); // Full 5,000-star solar-system-entry bulk prune parity!
+        std::printf("[PASS] MapIcon O(N^2)->O(N) batch prune compaction bit-exact parity (incl. 5,000-icon bulk prune)\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

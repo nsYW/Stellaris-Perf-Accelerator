@@ -25,7 +25,7 @@ constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
 constexpr uint32_t kCacheVersion = 3u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v103_0rva_body_contracts_rad_guard_20261211";
+    static constexpr char kTag[] = "stellaris_perf_accel_v106_0rva_mapicon_prune_dblclick_20261212";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -6940,8 +6940,72 @@ void ResolveRemoveAllDistrictsGuard(const sig_engine::PeView& pe, ResolvedSigs& 
     }
 }
 
-constexpr uint32_t kRvaCount = 717u;
-constexpr uint32_t kOffCount = 33u;
+void ResolveMapIconPruneClones(const sig_engine::PeView& pe, ResolvedSigs& out) {
+    // 100% Pure 0-RVA multi-clone scan for CMapIconManager::UpdateIconArray<T>:
+    // Matches the exact 32-byte prologue and structurally verifies the entire O(N^2) prune loop
+    // [fn+0x00..fn+0x123], dynamically decoding pool_arr->InsertAt (call rel32 at +0x79).
+    const size_t t_size = pe.text.SpanSize();
+    if (!pe.text.ptr || t_size < 0x140u) return;
+    static constexpr uint8_t kPrologue[32] = {
+        0x4Cu, 0x8Bu, 0xDCu, 0x53u, 0x55u, 0x56u, 0x48u, 0x83u,
+        0xECu, 0x60u, 0x8Bu, 0x41u, 0x14u, 0x33u, 0xF6u, 0x49u,
+        0x89u, 0x7Bu, 0x10u, 0x48u, 0x8Bu, 0xE9u, 0x4Du, 0x89u,
+        0x6Bu, 0x18u, 0x49u, 0x8Bu, 0xF8u, 0x4Du, 0x89u, 0x7Bu
+    };
+    const uint8_t* const base = pe.text.ptr;
+    const size_t limit = t_size - 0x130u;
+    uint32_t common_insert_fn = 0u;
+    uint32_t count = 0u;
+
+    for (size_t off = 0u; off < limit; ) {
+        const void* found = std::memchr(base + off, kPrologue[0], limit - off);
+        if (!found) break;
+        const size_t pos = static_cast<size_t>(static_cast<const uint8_t*>(found) - base);
+        off = pos + 1u;
+        if (pos + 0x130u > t_size) break;
+        const uint8_t* p = base + pos;
+        if (std::memcmp(p, kPrologue, sizeof(kPrologue)) != 0) continue;
+
+        // Verify exact prune-loop boundaries & virtual call invariants:
+        // +0x24: lea r15d,[rax-1] (44 8D 78 FF); test r15d,r15d (45 85 FF); js rel32 (0F 88 .. -> +0x123)
+        if (p[0x24u] != 0x44u || p[0x25u] != 0x8Du || p[0x26u] != 0x78u || p[0x27u] != 0xFFu ||
+            p[0x28u] != 0x45u || p[0x29u] != 0x85u || p[0x2Au] != 0xFFu ||
+            p[0x2Bu] != 0x0Fu || p[0x2Cu] != 0x88u) {
+            continue;
+        }
+        int32_t js_rel = 0;
+        std::memcpy(&js_rel, p + 0x2Du, 4u);
+        if (static_cast<int32_t>(0x31) + js_rel != 0x123) continue;
+
+        // +0x56: call [rax+0x20] (ShouldRemove); +0x67: call [rax+0x58] (Hide); +0x79: call rel32 (pool_insert)
+        if (p[0x56u] != 0xFFu || p[0x57u] != 0x50u || p[0x58u] != 0x20u ||
+            p[0x67u] != 0xFFu || p[0x68u] != 0x50u || p[0x69u] != 0x58u ||
+            p[0x79u] != 0xE8u) {
+            continue;
+        }
+        // +0x123: mov r8, [rip+disp32] (4C 8B 05) post-prune parallel dispatch header
+        if (p[0x123u] != 0x4Cu || p[0x124u] != 0x8Bu || p[0x125u] != 0x05u) continue;
+
+        const uint32_t fn_rva = pe.text.va + static_cast<uint32_t>(pos);
+        const uint32_t ins_fn = DecodeRel32Target(pe, fn_rva + 0x79u, 1u, 5u, true);
+        if (!ins_fn || !pe.IsExecRva(ins_fn)) continue;
+        if (common_insert_fn == 0u) {
+            common_insert_fn = ins_fn;
+        } else if (common_insert_fn != ins_fn) {
+            continue;
+        }
+        if (count < kMaxMapIconPruneSites) {
+            out.mapicon_prune_sites[count++] = fn_rva;
+        }
+    }
+    if (count > 0u && common_insert_fn != 0u) {
+        out.rva_mapicon_pool_insert_fn = common_insert_fn;
+        out.mapicon_prune_count        = count;
+    }
+}
+
+constexpr uint32_t kRvaCount = 719u;
+constexpr uint32_t kOffCount = 34u;
 constexpr uint32_t kNearLensBytes = 384u;
 constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
                                  sizeof(ParForWaitSite) * kMaxParForSites +
@@ -6950,6 +7014,7 @@ constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
                                  sizeof(uint32_t) * kMaxEconCaller2Sites +
                                  sizeof(uint32_t) * kMaxEconTwinAbSites +
                                  sizeof(uint32_t) * kMaxEconTwinCSites +
+                                 sizeof(uint32_t) * kMaxMapIconPruneSites +
                                  10u * sizeof(uint32_t) + kNearLensBytes;
 
 void PackToCache(const ResolvedSigs& s,
@@ -7213,7 +7278,8 @@ void PackToCache(const ResolvedSigs& s,
         s.rva_gui_update_pos_fn,
         s.rva_collect_valid_sys_fn, s.rva_any_system_trig_fn,
         s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn,
-        s.rva_remove_all_districts_fn, s.rva_district_db_ptr, s.rva_rad_get_target_fn
+        s.rva_remove_all_districts_fn, s.rva_district_db_ptr, s.rva_rad_get_target_fn,
+        s.iat_get_dblclick, s.rva_mapicon_pool_insert_fn
     };
     offs = {
         s.off_task_impl, s.off_task_state, s.off_worker_prio, s.off_lane_scouting,
@@ -7227,7 +7293,8 @@ void PackToCache(const ResolvedSigs& s,
         s.quad_mod_id0, s.quad_mod_id1, s.quad_mod_id2, s.quad_mod_id3,
         s.add_econ_invalid_id, s.hab_mod_id,
         s.off_country_hi_delta, s.off_ship_alive_vslot,
-        s.off_rad_flag, s.off_rad_data, s.off_rad_count
+        s.off_rad_flag, s.off_rad_data, s.off_rad_count,
+        s.mapicon_prune_count
     };
     uint32_t z[10] = {
         s.rva_zlib_deflate_init2, s.rva_zlib_deflate, s.rva_zlib_deflate_end,
@@ -7244,6 +7311,7 @@ void PackToCache(const ResolvedSigs& s,
     std::memcpy(extra.data() + eo, s.econ_caller2_sites, sizeof(s.econ_caller2_sites)); eo += sizeof(s.econ_caller2_sites);
     std::memcpy(extra.data() + eo, s.econ_twin_ab_sites, sizeof(s.econ_twin_ab_sites)); eo += sizeof(s.econ_twin_ab_sites);
     std::memcpy(extra.data() + eo, s.econ_twin_c_sites,  sizeof(s.econ_twin_c_sites));  eo += sizeof(s.econ_twin_c_sites);
+    std::memcpy(extra.data() + eo, s.mapicon_prune_sites, sizeof(s.mapicon_prune_sites)); eo += sizeof(s.mapicon_prune_sites);
     std::memcpy(extra.data() + eo, z,                    sizeof(z));                    eo += sizeof(z);
     uint8_t* nl = extra.data() + eo;
     nl[0]  = s.near_daily_update;
@@ -8337,6 +8405,8 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.rva_remove_all_districts_fn  = rvas[714];
     s.rva_district_db_ptr          = rvas[715];
     s.rva_rad_get_target_fn        = rvas[716];
+    s.iat_get_dblclick             = rvas[717];
+    s.rva_mapicon_pool_insert_fn   = rvas[718];
 
     s.off_task_impl       = offs[0];
     s.off_task_state      = offs[1];
@@ -8371,6 +8441,7 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.off_rad_flag         = offs[30];
     s.off_rad_data         = offs[31];
     s.off_rad_count        = offs[32];
+    s.mapicon_prune_count  = (offs[33] <= kMaxMapIconPruneSites) ? offs[33] : 0u;
 
     size_t eo = 0u;
     std::memcpy(s.dead_qpc_sites,     extra + eo, sizeof(s.dead_qpc_sites));     eo += sizeof(s.dead_qpc_sites);
@@ -8380,6 +8451,7 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     std::memcpy(s.econ_caller2_sites, extra + eo, sizeof(s.econ_caller2_sites)); eo += sizeof(s.econ_caller2_sites);
     std::memcpy(s.econ_twin_ab_sites, extra + eo, sizeof(s.econ_twin_ab_sites)); eo += sizeof(s.econ_twin_ab_sites);
     std::memcpy(s.econ_twin_c_sites,  extra + eo, sizeof(s.econ_twin_c_sites));  eo += sizeof(s.econ_twin_c_sites);
+    std::memcpy(s.mapicon_prune_sites, extra + eo, sizeof(s.mapicon_prune_sites)); eo += sizeof(s.mapicon_prune_sites);
     uint32_t z[10]{};
     std::memcpy(z, extra + eo, sizeof(z)); eo += sizeof(z);
     s.rva_zlib_deflate_init2 = z[0];
@@ -8787,6 +8859,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     out.iat_qpc              = pe.ResolveIatSlot("kernel32.dll", "QueryPerformanceCounter");
     out.iat_qpf              = pe.ResolveIatSlot("kernel32.dll", "QueryPerformanceFrequency");
     out.iat_d3d_compile      = pe.ResolveIatSlot("d3dcompiler_47.dll", "D3DCompile");
+    out.iat_get_dblclick     = pe.ResolveIatSlot("user32.dll", "GetDoubleClickTime");
 
     ResolveExportPrefix(pe, "PHYSFS_freezeConfig", out.rva_physfs_freeze_config);
     ResolveExportPrefix(pe, "PHYSFS_setBuffer",    out.rva_physfs_set_buffer);
@@ -8818,6 +8891,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
         ResolveExtendedLateCluster(pe, out, aob_cache, false);
     }
     ResolveRemoveAllDistrictsGuard(pe, out);
+    ResolveMapIconPruneClones(pe, out);
 
     uint32_t off_cnt = 0u;
     if (out.off_task_impl)       ++off_cnt;

@@ -11,6 +11,7 @@ constexpr size_t kMaxModDefOr20mSites = 8u;
 constexpr size_t kMaxEconCaller2Sites = 8u;
 constexpr size_t kMaxEconTwinAbSites  = 20u;
 constexpr size_t kMaxEconTwinCSites   = 12u;
+constexpr size_t kMaxMapIconPruneSites = 16u;
 
 struct DeadQpcSite {
     uint32_t fn_rva   = 0; // Root function RVA containing the dead-store QPC call
@@ -48,6 +49,7 @@ struct ResolvedSigs {
     uint32_t iat_qpc              = 0;
     uint32_t iat_qpf              = 0;
     uint32_t iat_d3d_compile      = 0;
+    uint32_t iat_get_dblclick     = 0;
 
     // Mangled PhysFS exports & platform wrappers (negative VFS cache)
     uint32_t rva_physfs_freeze_config = 0;
@@ -854,6 +856,8 @@ struct ResolvedSigs {
     uint32_t rva_remove_all_districts_fn  = 0; // 0x018A1E30 (CRemoveAllDistrictsEffect::Execute)
     uint32_t rva_district_db_ptr          = 0; // 0x0335A278 (g_DistrictDB)
     uint32_t rva_rad_get_target_fn        = 0; // 0x00B05120 (exact Scope target getter called by 0x18A1E30)
+    // CMapIconManager::UpdateIconArray<T> O(N^2)->O(N) batch prune compaction cluster
+    uint32_t rva_mapicon_pool_insert_fn   = 0; // 0x00298780 (CPdxArray<CMapIcon*>::InsertAt)
 
     // Legacy scalar zlib 1.2.8 cluster
     uint32_t rva_zlib_deflate_init2   = 0;
@@ -892,6 +896,10 @@ struct ResolvedSigs {
     uint32_t       econ_twin_ab_count = 0;
     uint32_t       econ_twin_c_sites[kMaxEconTwinCSites]{};
     uint32_t       econ_twin_c_count = 0;
+
+    // All 0-RVA CMapIconManager::UpdateIconArray<T> template instantiations (O(N^2)->O(N) prune)
+    uint32_t       mapicon_prune_sites[kMaxMapIconPruneSites]{};
+    uint32_t       mapicon_prune_count = 0;
 
     // Auto-extracted struct offsets & game constants (zero hardcoding!)
     uint32_t off_task_impl         = 0; // CTask::m_pImpl (0x10)

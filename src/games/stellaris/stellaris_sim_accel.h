@@ -26,6 +26,7 @@ struct SimAccelConfig {
     bool loc_dup_index          = true;
     bool parfor_wait_backoff    = true;
     bool fast_isqrt64_accel     = true;
+    bool mapicon_prune_o_n      = true;
 };
 
 struct SimAccelStats {
@@ -53,6 +54,7 @@ struct SimAccelStats {
     uint32_t loc_dup_hooks_count     = 0;
     uint32_t parfor_sites_patched    = 0;
     uint32_t isqrt_sites_patched     = 0;
+    uint32_t mapicon_prune_patched   = 0;
     uint64_t mod_getvalue_calls     = 0;
     uint64_t jzmc_zero_rejects      = 0;
     uint64_t kswi_bloom_rejects     = 0;
@@ -74,6 +76,8 @@ struct SimAccelStats {
     uint64_t deferred_ref_fast_skips = 0;
     uint64_t hyperlane_sssp_runs     = 0;
     uint64_t hyperlane_cache_hits    = 0;
+    uint64_t mapicon_prune_calls     = 0;
+    uint64_t mapicon_prune_removed   = 0;
     bool     jit_wx_dual_mapped      = false;
 };
 
@@ -95,6 +99,13 @@ void FindDualInt32KeySimd(const int32_t* keys,
                           int32_t key_b,
                           int32_t& out_idx_a,
                           int32_t& out_idx_b) noexcept;
+
+// Bit-exact O(N^2)->O(N) batch prune compaction for CMapIconManager::UpdateIconArray<T>
+using FnMapIconPoolInsert = void(__fastcall*)(void* pool_arr, int32_t idx, void** elem);
+int32_t PruneMapIconArrayFast(uint8_t* icon_arr,
+                              uint8_t* pool_arr,
+                              uint8_t* all_icons,
+                              FnMapIconPoolInsert pool_insert) noexcept;
 
 // Bit-exact CModifier::GetValue (0x02D3F00) SIMD kernel
 int64_t ModifierGetValueSimd(const int32_t* keys,

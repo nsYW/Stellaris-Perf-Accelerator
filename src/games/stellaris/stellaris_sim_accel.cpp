@@ -191,6 +191,10 @@ bool     g_hyperlane_allpairs_csr = false;
 uint32_t g_loc_dup_hooks_cnt      = 0u;
 uint32_t g_parfor_sites_patched   = 0u;
 uint32_t g_isqrt_sites_patched    = 0u;
+uint32_t g_mapicon_prune_patched  = 0u;
+FnMapIconPoolInsert g_fn_mapicon_pool_insert = nullptr;
+alignas(64) std::atomic<uint64_t> g_mapicon_prune_calls{0};
+alignas(64) std::atomic<uint64_t> g_mapicon_prune_removed{0};
 
 alignas(64) std::atomic<uint64_t> g_mod_getvalue_calls{0};
 alignas(64) std::atomic<uint64_t> g_jzmc_zero_rejects{0};
@@ -1981,10 +1985,10 @@ struct HlAllPairsJob {
 
 class HyperlaneAllPairsEngine {
 public:
-    static constexpr uint32_t kMaxBgWorkers  = 6u;
+    static constexpr uint32_t kMaxBgWorkers  = 15u; // Up to 16 threads total (15 bg + main) for 5000-star galaxies
     static constexpr uint32_t kTotalSlots    = kMaxBgWorkers + 1u;
     static constexpr int32_t  kChunkRows     = 16;
-    static constexpr size_t   kCacheMaxBytes = 32u * 1024u * 1024u;
+    static constexpr size_t   kCacheMaxBytes = 192u * 1024u * 1024u; // Covers 5000-6000 star reload cache
 
     struct WorkerStartParam {
         HyperlaneAllPairsEngine* self;
@@ -3532,6 +3536,47 @@ bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
     if (!EmitRel32Jmp(p, loop_exit)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_Hyperlane_AllPairsCsr", loop_entry, orig, sizeof(orig), stub);
+}
+
+int32_t __fastcall HelperPruneMapIconArrayFast(uint8_t* icon_arr,
+                                               uint8_t* pool_arr,
+                                               uint8_t* all_icons) noexcept {
+    return PruneMapIconArrayFast(icon_arr, pool_arr, all_icons, g_fn_mapicon_pool_insert);
+}
+
+bool InstallMapIconPruneStub(uintptr_t fn_base) {
+    // Patch at fn_base + 0x24 (`lea r15d,[rax-1]; test r15d,r15d` = 7B clean boundary)
+    // and jump directly to fn_base + 0x123 (post-prune parallel update header) with eax = new size.
+    const uintptr_t patch_addr  = fn_base + 0x24u;
+    const uintptr_t resume_addr = fn_base + 0x123u;
+    uint8_t orig[7]{};
+    if (!perf_hook::SafeReadBytes(patch_addr, orig, sizeof(orig))) return false;
+    if (orig[0] != 0x44u || orig[1] != 0x8Du || orig[2] != 0x78u || orig[3] != 0xFFu ||
+        orig[4] != 0x45u || orig[5] != 0x85u || orig[6] != 0xFFu) {
+        return false;
+    }
+
+    bool is_near = false;
+    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(patch_addr, 64u, &is_near));
+    if (!stub || !is_near) return false;
+
+    uint8_t* p = stub;
+    *p++ = 0x53u;                                           // push rbx
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;               // mov rcx, rbp (icon_arr)
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;               // mov rdx, r13 (pool_arr)
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF8u;               // mov r8,  rdi (all_icons)
+    *p++ = 0x48u; *p++ = 0xB8u;                             // mov rax, HelperPruneMapIconArrayFast
+    const uint64_t fn = reinterpret_cast<uint64_t>(&HelperPruneMapIconArrayFast);
+    std::memcpy(p, &fn, 8u); p += 8u;
+    *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax -> eax = new icon_arr->size
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
+    *p++ = 0x5Bu;                                           // pop rbx
+    if (!EmitRel32Jmp(p, resume_addr)) return false;
+
+    return perf_hook::InstallRawNear5Jump("STELLARIS_MapIcon_PruneO_N", patch_addr, orig, sizeof(orig), stub);
 }
 
 uint8_t __fastcall DetourModReadMember(void* self, void* reader, int32_t token_id) {
@@ -7072,6 +7117,20 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (sc > 0u) any_ok = true;
     }
 
+    // 22. CMapIconManager::UpdateIconArray<T> O(N^2)->O(N) Batch Prune Compaction (all 11 icon arrays)
+    if (cfg.mapicon_prune_o_n && s.mapicon_prune_count > 0u && s.rva_mapicon_pool_insert_fn != 0u) {
+        g_fn_mapicon_pool_insert = reinterpret_cast<FnMapIconPoolInsert>(host_base + s.rva_mapicon_pool_insert_fn);
+        uint32_t mc = 0u;
+        for (uint32_t i = 0u; i < s.mapicon_prune_count; ++i) {
+            const uint32_t rva = s.mapicon_prune_sites[i];
+            if (rva && InstallMapIconPruneStub(host_base + rva)) {
+                ++mc;
+            }
+        }
+        g_mapicon_prune_patched = mc;
+        if (mc > 0u) any_ok = true;
+    }
+
     return any_ok;
 }
 
@@ -7339,6 +7398,7 @@ SimAccelStats GetSimAccelStats() noexcept {
     st.loc_dup_hooks_count    = g_loc_dup_hooks_cnt;
     st.parfor_sites_patched   = g_parfor_sites_patched;
     st.isqrt_sites_patched    = g_isqrt_sites_patched;
+    st.mapicon_prune_patched  = g_mapicon_prune_patched;
     st.mod_getvalue_calls     = g_mod_getvalue_calls.load(std::memory_order_relaxed);
     st.jzmc_zero_rejects      = g_jzmc_zero_rejects.load(std::memory_order_relaxed);
     st.kswi_bloom_rejects     = g_kswi_bloom_rejects.load(std::memory_order_relaxed);
@@ -7360,8 +7420,104 @@ SimAccelStats GetSimAccelStats() noexcept {
     st.deferred_ref_fast_skips = g_deferred_ref_fast_skips.load(std::memory_order_relaxed);
     st.hyperlane_sssp_runs     = g_hyperlane_sssp_runs.load(std::memory_order_relaxed);
     st.hyperlane_cache_hits    = g_hyperlane_cache_hits.load(std::memory_order_relaxed);
+    st.mapicon_prune_calls     = g_mapicon_prune_calls.load(std::memory_order_relaxed);
+    st.mapicon_prune_removed   = g_mapicon_prune_removed.load(std::memory_order_relaxed);
     st.jit_wx_dual_mapped      = g_st_jit_wx_dual.load(std::memory_order_acquire) || ckit::jit::IsJitWxDualMapped();
     return st;
+}
+
+int32_t PruneMapIconArrayFast(uint8_t* icon_arr,
+                              uint8_t* pool_arr,
+                              uint8_t* all_icons,
+                              FnMapIconPoolInsert pool_insert) noexcept {
+    if (!icon_arr) return 0;
+    const int32_t init_sz = *reinterpret_cast<const int32_t*>(icon_arr + 0x14u);
+    if (init_sz <= 0) return init_sz;
+
+    g_mapicon_prune_calls.fetch_add(1u, std::memory_order_relaxed);
+
+    thread_local std::vector<void*> t_removed;
+    t_removed.clear();
+
+    using FnShouldRemove = uint8_t(__fastcall*)(void*);
+    using FnHide         = void(__fastcall*)(void*);
+
+    for (int32_t i = init_sz - 1; i >= 0; --i) {
+        void** const data = *reinterpret_cast<void***>(icon_arr + 8u);
+        if (!data) break;
+        void* icon = data[i];
+        if (!icon) continue;
+        const uintptr_t* const vt = *reinterpret_cast<const uintptr_t* const*>(icon);
+        if (reinterpret_cast<FnShouldRemove>(vt[0x20u / 8u])(icon) == 0u) {
+            continue;
+        }
+        reinterpret_cast<FnHide>(vt[0x58u / 8u])(icon);
+        if (pool_arr && pool_insert) {
+            const int32_t pool_sz = *reinterpret_cast<const int32_t*>(pool_arr + 0x14u);
+            pool_insert(pool_arr, pool_sz, &icon);
+        }
+        try {
+            t_removed.push_back(icon);
+        } catch (...) {
+            // OOM fallback: perform immediate in-place linear remove matching vanilla
+            if (all_icons) {
+                const int32_t ac = *reinterpret_cast<const int32_t*>(all_icons + 0x14u);
+                void** const ad = *reinterpret_cast<void***>(all_icons + 8u);
+                if (ac > 0 && ad) {
+                    int32_t w = 0;
+                    for (int32_t k = 0; k < ac; ++k) {
+                        if (ad[k] != icon) ad[w++] = ad[k];
+                    }
+                    if (w < ac) *reinterpret_cast<int32_t*>(all_icons + 0x14u) = w;
+                }
+            }
+        }
+        // Exact vanilla swap-remove from icon_arr (0x177FDD0..0x177FDEA)
+        const int32_t cur_sz = *reinterpret_cast<const int32_t*>(icon_arr + 0x14u);
+        if (cur_sz > 0) {
+            void** const cur_data = *reinterpret_cast<void***>(icon_arr + 8u);
+            cur_data[i] = cur_data[cur_sz - 1];
+            *reinterpret_cast<int32_t*>(icon_arr + 0x14u) = cur_sz - 1;
+        }
+    }
+
+    const size_t rem_n = t_removed.size();
+    if (rem_n > 0u) {
+        g_mapicon_prune_removed.fetch_add(static_cast<uint64_t>(rem_n), std::memory_order_relaxed);
+        if (all_icons) {
+            const int32_t all_cnt = *reinterpret_cast<const int32_t*>(all_icons + 0x14u);
+            void** const all_data = *reinterpret_cast<void***>(all_icons + 8u);
+            if (all_cnt > 0 && all_data) {
+                int32_t w = 0;
+                if (rem_n == 1u) {
+                    void* const target = t_removed[0];
+                    for (int32_t k = 0; k < all_cnt; ++k) {
+                        void* const cur = all_data[k];
+                        if (cur != target) {
+                            all_data[w++] = cur;
+                        }
+                    }
+                } else {
+                    std::sort(t_removed.begin(), t_removed.end());
+                    const auto uniq_end = std::unique(t_removed.begin(), t_removed.end());
+                    void* const lo = t_removed.front();
+                    void* const hi = *(uniq_end - 1);
+                    for (int32_t k = 0; k < all_cnt; ++k) {
+                        void* const cur = all_data[k];
+                        if (cur >= lo && cur <= hi &&
+                            std::binary_search(t_removed.begin(), uniq_end, cur)) {
+                            continue;
+                        }
+                        all_data[w++] = cur;
+                    }
+                }
+                if (w < all_cnt) {
+                    *reinterpret_cast<int32_t*>(all_icons + 0x14u) = w;
+                }
+            }
+        }
+    }
+    return *reinterpret_cast<const int32_t*>(icon_arr + 0x14u);
 }
 
 bool IsScriptProfilerOffExport() noexcept {
