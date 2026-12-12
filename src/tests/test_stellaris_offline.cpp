@@ -4556,6 +4556,55 @@ int main(int argc, char** argv) {
         run_case(5000, 3); // Full 5,000-star solar-system-entry bulk prune parity!
         std::printf("[PASS] MapIcon O(N^2)->O(N) batch prune compaction bit-exact parity (incl. 5,000-icon bulk prune)\n");
     }
+    // CasusBelli O(1) dedup ABA heap-address-reuse regression test
+    {
+        std::vector<stellaris_deep::CbPairKeyTest> buf(64);
+        auto mk_ptr = [](uintptr_t v) noexcept -> const void* { return reinterpret_cast<const void*>(v); };
+
+        // Country 1: 32 existing CBs at buffer address `buf.data()`
+        stellaris_deep::NotifyCbLoop2EnterForTest();
+        for (int32_t i = 0; i < 32; ++i) {
+            buf[static_cast<size_t>(i)] = { mk_ptr(0x100000u + static_cast<uintptr_t>(i) * 16u),
+                                            mk_ptr(0x200000u + static_cast<uintptr_t>(i) * 32u) };
+        }
+        for (int32_t i = 0; i < 32; ++i) {
+            CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 32, buf[static_cast<size_t>(i)].cb, buf[static_cast<size_t>(i)].target) == 1u,
+                  "CbDedup Country 1 hit missing");
+        }
+        CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 32, mk_ptr(0x900000u), mk_ptr(0x900020u)) == 0u,
+              "CbDedup Country 1 false positive");
+
+        // Country 2: EXACT SAME buffer pointer `buf.data()` with LARGER count (40 >= 32) and disjoint keys!
+        // Previously triggered ABA cache poisoning (stale Country 1 keys falsely suppressed Country 2 CBs).
+        stellaris_deep::NotifyCbLoop2EnterForTest();
+        for (int32_t i = 0; i < 40; ++i) {
+            buf[static_cast<size_t>(i)] = { mk_ptr(0x300000u + static_cast<uintptr_t>(i) * 16u),
+                                            mk_ptr(0x400000u + static_cast<uintptr_t>(i) * 32u) };
+        }
+        for (int32_t i = 0; i < 32; ++i) {
+            CHECK(stellaris_deep::ExistingCbContainsForTest(
+                      buf.data(), 40,
+                      mk_ptr(0x100000u + static_cast<uintptr_t>(i) * 16u),
+                      mk_ptr(0x200000u + static_cast<uintptr_t>(i) * 32u)) == 0u,
+                  "CbDedup ABA regression: stale Country 1 key leaked into Country 2");
+        }
+        for (int32_t i = 0; i < 40; ++i) {
+            CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 40, buf[static_cast<size_t>(i)].cb, buf[static_cast<size_t>(i)].target) == 1u,
+                  "CbDedup Country 2 hit missing");
+        }
+
+        // Country 3: EXACT SAME buffer pointer & EXACT SAME count (40 == 40) with disjoint keys
+        stellaris_deep::NotifyCbLoop2EnterForTest();
+        for (int32_t i = 0; i < 40; ++i) {
+            buf[static_cast<size_t>(i)] = { mk_ptr(0x500000u + static_cast<uintptr_t>(i) * 16u),
+                                            mk_ptr(0x600000u + static_cast<uintptr_t>(i) * 32u) };
+        }
+        CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 40, mk_ptr(0x300000u), mk_ptr(0x400000u)) == 0u,
+              "CbDedup ABA regression: same-cnt Country 2 key leaked into Country 3");
+        CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 40, mk_ptr(0x500000u), mk_ptr(0x600000u)) == 1u,
+              "CbDedup Country 3 hit missing");
+        std::printf("[PASS] CasusBelli O(1) dedup ABA heap-address-reuse regression test (0 stale hits across countries)\n");
+    }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;
         if (!LoadMappedPeFromDisk(argv[2], dimg)) {

@@ -436,11 +436,14 @@ struct BilinearPlan {
     uint8_t     pure_b_cnt = 0u;
     uint8_t     pure_owner_cnt = 0u;
     uint8_t     mixed_cnt = 0u;
+    uint8_t     pure_a_prefix_cnt = 0u;
     uint8_t     pure_a_idx[kMaxBilinearChildren]{};
     uint8_t     pure_b_idx[kMaxBilinearChildren]{};
     uint8_t     pure_owner_idx[kMaxBilinearChildren]{};
     uint8_t     mixed_idx[kMaxBilinearChildren]{};
+    uint8_t     pure_b_pos_of_child[kMaxBilinearChildren]{};
     uint64_t    pure_b_wrap_mask = 0ULL; // bit k == 1 => pure_b_idx[k] needs a wrapper scope with from = sc_b
+    uint64_t    pure_b_child_mask = 0ULL; // bit ci == 1 => child ci is in pure_b
     mutable std::atomic<uint32_t>                    residual_hits{0u};
     mutable std::atomic<ckit::jit::JitBoolTriggerFn> residual_jit{nullptr};
     mutable std::atomic<uint64_t>                    residual_scope_bit{0ULL};
@@ -461,11 +464,14 @@ struct BilinearPlan {
             pure_b_cnt     = o.pure_b_cnt;
             pure_owner_cnt = o.pure_owner_cnt;
             mixed_cnt      = o.mixed_cnt;
+            pure_a_prefix_cnt = o.pure_a_prefix_cnt;
             std::memcpy(pure_a_idx, o.pure_a_idx, sizeof(pure_a_idx));
             std::memcpy(pure_b_idx, o.pure_b_idx, sizeof(pure_b_idx));
             std::memcpy(pure_owner_idx, o.pure_owner_idx, sizeof(pure_owner_idx));
             std::memcpy(mixed_idx, o.mixed_idx, sizeof(mixed_idx));
-            pure_b_wrap_mask = o.pure_b_wrap_mask;
+            std::memcpy(pure_b_pos_of_child, o.pure_b_pos_of_child, sizeof(pure_b_pos_of_child));
+            pure_b_wrap_mask  = o.pure_b_wrap_mask;
+            pure_b_child_mask = o.pure_b_child_mask;
             residual_hits.store(0u, std::memory_order_relaxed);
             residual_jit.store(nullptr, std::memory_order_relaxed);
             residual_scope_bit.store(0ULL, std::memory_order_relaxed);
@@ -620,9 +626,11 @@ bool BuildBilinearPlanInto(const uint8_t* root_trig, uint32_t reset_gen, Bilinea
     p.reset_gen    = reset_gen;
     p.valid        = 1u;
 
+    bool in_a_prefix = true;
     for (int32_t i = 0; i < cnt; ++i) {
         const uint8_t* c = children[i];
         if (!c) {
+            in_a_prefix = false;
             p.mixed_idx[p.mixed_cnt++] = static_cast<uint8_t>(i);
             continue;
         }
@@ -644,28 +652,45 @@ bool BuildBilinearPlanInto(const uint8_t* root_trig, uint32_t reset_gen, Bilinea
                         if (!IsSubtreeScopeLocalPure(ich[j], 1)) all_inner_pure = false;
                     }
                     if (all_inner_pure) {
-                        if (tok == g_rt_tok_from) p.pure_b_idx[p.pure_b_cnt++] = static_cast<uint8_t>(i);
-                        else                      p.pure_owner_idx[p.pure_owner_cnt++] = static_cast<uint8_t>(i);
+                        in_a_prefix = false;
+                        if (tok == g_rt_tok_from) {
+                            const uint8_t bpos = p.pure_b_cnt++;
+                            p.pure_b_idx[bpos] = static_cast<uint8_t>(i);
+                            p.pure_b_child_mask |= (1ULL << static_cast<uint32_t>(i));
+                            p.pure_b_pos_of_child[i] = bpos;
+                        } else {
+                            p.pure_owner_idx[p.pure_owner_cnt++] = static_cast<uint8_t>(i);
+                        }
                         continue;
                     }
                 }
             }
             if (IsSubtreeScopeLocalPure(c, 0)) {
                 p.pure_a_idx[p.pure_a_cnt++] = static_cast<uint8_t>(i);
+                if (in_a_prefix) ++p.pure_a_prefix_cnt;
             } else if (IsSubtreePureFrom(c, 0)) {
+                in_a_prefix = false;
                 const uint8_t bpos = p.pure_b_cnt++;
                 p.pure_b_idx[bpos] = static_cast<uint8_t>(i);
                 p.pure_b_wrap_mask |= (1ULL << bpos);
+                p.pure_b_child_mask |= (1ULL << static_cast<uint32_t>(i));
+                p.pure_b_pos_of_child[i] = bpos;
             } else {
+                in_a_prefix = false;
                 p.mixed_idx[p.mixed_cnt++] = static_cast<uint8_t>(i);
             }
         } else if (IsSubtreeScopeLocalPure(c, 0)) {
             p.pure_a_idx[p.pure_a_cnt++] = static_cast<uint8_t>(i);
+            if (in_a_prefix) ++p.pure_a_prefix_cnt;
         } else if (IsSubtreePureFrom(c, 0)) {
+            in_a_prefix = false;
             const uint8_t bpos = p.pure_b_cnt++;
             p.pure_b_idx[bpos] = static_cast<uint8_t>(i);
             p.pure_b_wrap_mask |= (1ULL << bpos);
+            p.pure_b_child_mask |= (1ULL << static_cast<uint32_t>(i));
+            p.pure_b_pos_of_child[i] = bpos;
         } else {
+            in_a_prefix = false;
             p.mixed_idx[p.mixed_cnt++] = static_cast<uint8_t>(i);
         }
     }
@@ -755,6 +780,7 @@ static inline void InitCountryScopePod(LightEventScope& out, uint32_t country_id
     *reinterpret_cast<uintptr_t*>(b + 0x00u) = g_addr_scope_vtbl_a;
     *reinterpret_cast<uint64_t*>(b + 0x08u)  = 4ull;
     *reinterpret_cast<uint32_t*>(b + 0x10u)  = country_id;
+    *reinterpret_cast<uint32_t*>(b + 0x24u)  = 0xFFFFFFFFu;
     *reinterpret_cast<void**>(b + 0x30u)     = b;
     *reinterpret_cast<void**>(b + 0x38u)     = b;
     *reinterpret_cast<void**>(b + 0x40u)     = b;
@@ -2382,49 +2408,89 @@ struct CbOuterTls {
     const void* cb         = nullptr;
     uint32_t    country_id = 0xFFFFFFFFu;
     uint32_t    epoch      = 0u;
+    uint8_t     pot_prefix = 0u; // leading contiguous pure_a children of potential already verified
     uint8_t     pot_all_a  = 0u;
+    uint8_t     val_prefix = 0u; // leading contiguous pure_a children of is_valid (ONLY when pot_all_a == 1)
     uint8_t     val_all_a  = 0u;
     uint8_t     valid      = 0u;
 };
 thread_local CbOuterTls t_cb_outer{};
 
-// Per-epoch TLS pure_B cache for Casus Belli (keyed by (cb, country_b_id, is_val))
+// Per-epoch TLS single-clause pure_B cache for Casus Belli (keyed by (cb, country_b_id, is_val, child_idx))
 struct CbPureBSlot {
     const void* cb;
     uint32_t    country_b_id;
     uint32_t    epoch;
     uint8_t     is_val;
+    uint8_t     child_idx;
     uint8_t     res;
 };
-thread_local CbPureBSlot t_cb_pure_b[512u]{};
+thread_local CbPureBSlot t_cb_pure_b[1024u]{};
 
-static inline bool EvalCbPureBCached(const uint8_t* cb,
-                                     uint8_t is_val,
-                                     const uint8_t* trig,
-                                     const BilinearPlan* plan,
-                                     const uint8_t* scope) noexcept {
-    if (!plan || plan->pure_b_cnt == 0u) return true;
+static inline bool EvalCbSinglePureBCached(const uint8_t* cb,
+                                           uint8_t is_val,
+                                           uint8_t child_idx,
+                                           void* child_ptr,
+                                           const BilinearPlan* plan,
+                                           const uint8_t* scope) noexcept {
     const uint8_t* from_sc = *reinterpret_cast<const uint8_t* const*>(scope + 0x38u);
     if (!from_sc || from_sc == scope || *reinterpret_cast<const uint64_t*>(from_sc + 0x08u) != 4ull) {
-        return EvalChildIndices(trig, plan->pure_b_idx, plan->pure_b_cnt, const_cast<uint8_t*>(scope));
+        return stellaris_sim::FastEvalChildDirect(child_ptr, const_cast<uint8_t*>(scope)) != 0u;
     }
     const uint32_t bid = *reinterpret_cast<const uint32_t*>(from_sc + 0x10u);
     const uint32_t ep  = stellaris_deep::GetDeepEpoch();
-    const uint32_t h   = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cb) >> 5) ^ (bid * 2654435761u) ^ (static_cast<uint32_t>(is_val) << 8)) & 511u;
+    const uint32_t h   = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cb) >> 5) ^
+                          (bid * 2654435761u) ^
+                          (static_cast<uint32_t>(is_val) << 9) ^
+                          (static_cast<uint32_t>(child_idx) * 40503u)) & 1023u;
     CbPureBSlot& sl = t_cb_pure_b[h];
-    if (sl.epoch == ep && sl.cb == cb && sl.country_b_id == bid && sl.is_val == is_val) {
+    if (sl.epoch == ep && sl.cb == cb && sl.country_b_id == bid &&
+        sl.is_val == is_val && sl.child_idx == child_idx) {
         return sl.res != 0u;
     }
     LightEventScope sc_b;
     InitCountryScopePod(sc_b, bid);
-    const bool r = EvalPureBIndices(trig, plan, sc_b.bytes());
+    const uint8_t bpos = plan->pure_b_pos_of_child[child_idx];
+    bool r = false;
+    if ((plan->pure_b_wrap_mask & (1ULL << bpos)) == 0ULL) {
+        r = (stellaris_sim::FastEvalAndDirect(child_ptr, sc_b.bytes()) != 0u);
+    } else {
+        LightEventScope sc_wrap;
+        InitCountryScopePod(sc_wrap, bid);
+        *reinterpret_cast<void**>(sc_wrap.bytes() + 0x38u) = sc_b.bytes();
+        r = (stellaris_sim::FastEvalChildDirect(child_ptr, sc_wrap.bytes()) != 0u);
+        TeardownLightScope(sc_wrap);
+    }
     TeardownLightScope(sc_b);
     sl.cb           = cb;
     sl.country_b_id = bid;
     sl.epoch        = ep;
     sl.is_val       = is_val;
+    sl.child_idx    = child_idx;
     sl.res          = r ? 1u : 0u;
     return r;
+}
+
+static inline bool EvalCbTriggerRemainingOrdered(const uint8_t* cb,
+                                                 uint8_t is_val,
+                                                 const uint8_t* trig,
+                                                 const BilinearPlan* plan,
+                                                 uint8_t start_prefix,
+                                                 void* scope) noexcept {
+    void* const* ch = *reinterpret_cast<void* const* const*>(trig + 0x80u);
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
+    if (!ch || cnt <= 0) return true;
+    const uint8_t* sc = static_cast<const uint8_t*>(scope);
+    const int32_t start_i = (static_cast<int32_t>(start_prefix) <= cnt) ? static_cast<int32_t>(start_prefix) : 0;
+    for (int32_t ci = start_i; ci < cnt; ++ci) {
+        void* child = ch[ci];
+        if (ci < kMaxBilinearChildren && (plan->pure_b_child_mask & (1ULL << static_cast<uint32_t>(ci))) != 0ULL) {
+            if (!EvalCbSinglePureBCached(cb, is_val, static_cast<uint8_t>(ci), child, plan, sc)) return false;
+        } else {
+            if (stellaris_sim::FastEvalChildDirect(child, scope) == 0u) return false;
+        }
+    }
+    return true;
 }
 
 uint8_t __fastcall HelperCheckCbPureA(const uint8_t* cb, const uint8_t* country_a, void* scope) noexcept {
@@ -2435,35 +2501,45 @@ uint8_t __fastcall HelperCheckCbPureA(const uint8_t* cb, const uint8_t* country_
 
     const uint8_t* pot_trig = cb + 0x80u;
     const uint8_t* val_trig = cb + 0x158u;
-    uint8_t pot_all_a = 0u;
-    uint8_t val_all_a = 0u;
+    uint8_t pot_prefix = 0u;
+    uint8_t pot_all_a  = 0u;
+    uint8_t val_prefix = 0u;
+    uint8_t val_all_a  = 0u;
 
+    // Strictly evaluate only the leading contiguous pure_a prefix of `potential` in exact vanilla order.
     if (*reinterpret_cast<const int32_t*>(cb + 0x10Cu) == 0) {
         pot_all_a = 1u;
     } else if (const BilinearPlan* p_pot = GetOrBuildBilinearPlan(pot_trig)) {
-        if (p_pot->pure_a_cnt > 0u) {
-            if (!EvalChildIndices(pot_trig, p_pot->pure_a_idx, p_pot->pure_a_cnt, scope)) return 0u;
+        if (p_pot->pure_a_prefix_cnt > 0u) {
+            if (!EvalChildIndices(pot_trig, p_pot->pure_a_idx, p_pot->pure_a_prefix_cnt, scope)) return 0u;
+            pot_prefix = p_pot->pure_a_prefix_cnt;
         }
-        if (p_pot->pure_b_cnt == 0u && p_pot->pure_owner_cnt == 0u && p_pot->mixed_cnt == 0u) {
+        if (static_cast<int32_t>(pot_prefix) == p_pot->child_count) {
             pot_all_a = 1u;
         }
     }
 
-    if (*reinterpret_cast<const int32_t*>(cb + 0x1E4u) == 0) {
-        val_all_a = 1u;
-    } else if (const BilinearPlan* p_val = GetOrBuildBilinearPlan(val_trig)) {
-        if (p_val->pure_a_cnt > 0u) {
-            if (!EvalChildIndices(val_trig, p_val->pure_a_idx, p_val->pure_a_cnt, scope)) return 0u;
-        }
-        if (p_val->pure_b_cnt == 0u && p_val->pure_owner_cnt == 0u && p_val->mixed_cnt == 0u) {
+    // Only touch `is_valid` when `potential` is 100% satisfied for all targets (prevents premature script errors).
+    if (pot_all_a != 0u) {
+        if (*reinterpret_cast<const int32_t*>(cb + 0x1E4u) == 0) {
             val_all_a = 1u;
+        } else if (const BilinearPlan* p_val = GetOrBuildBilinearPlan(val_trig)) {
+            if (p_val->pure_a_prefix_cnt > 0u) {
+                if (!EvalChildIndices(val_trig, p_val->pure_a_idx, p_val->pure_a_prefix_cnt, scope)) return 0u;
+                val_prefix = p_val->pure_a_prefix_cnt;
+            }
+            if (static_cast<int32_t>(val_prefix) == p_val->child_count) {
+                val_all_a = 1u;
+            }
         }
     }
 
     t_cb_outer.cb         = cb;
     t_cb_outer.country_id = *reinterpret_cast<const uint32_t*>(country_a + 0x20u);
     t_cb_outer.epoch      = stellaris_deep::GetDeepEpoch();
+    t_cb_outer.pot_prefix = pot_prefix;
     t_cb_outer.pot_all_a  = pot_all_a;
+    t_cb_outer.val_prefix = val_prefix;
     t_cb_outer.val_all_a  = val_all_a;
     t_cb_outer.valid      = 1u;
     return 1u;
@@ -2486,11 +2562,7 @@ uint8_t __fastcall DetourCbPotential(const uint8_t* cb, void* scope) noexcept {
     const uint8_t* trig = cb + 0x80u;
     if (outer_hit && stellaris_deep::IsInReadOnlyParForContext()) {
         if (const BilinearPlan* plan = GetOrBuildBilinearPlan(trig)) {
-            // pure_A already passed in HelperCheckCbPureA!
-            if (!EvalCbPureBCached(cb, 0u, trig, plan, sc)) return 0u;
-            if (plan->pure_owner_cnt > 0u && !EvalChildIndices(trig, plan->pure_owner_idx, plan->pure_owner_cnt, scope)) return 0u;
-            if (plan->mixed_cnt > 0u && !EvalChildIndices(trig, plan->mixed_idx, plan->mixed_cnt, scope)) return 0u;
-            return 1u;
+            return EvalCbTriggerRemainingOrdered(cb, 0u, trig, plan, t_cb_outer.pot_prefix, scope) ? 1u : 0u;
         }
     }
     return stellaris_sim::FastEvalChildDirect(const_cast<uint8_t*>(trig), scope);
@@ -2512,10 +2584,7 @@ uint8_t __fastcall DetourCbIsValid(const uint8_t* cb, void* scope) noexcept {
     const uint8_t* trig = cb + 0x158u;
     if (outer_hit && stellaris_deep::IsInReadOnlyParForContext()) {
         if (const BilinearPlan* plan = GetOrBuildBilinearPlan(trig)) {
-            if (!EvalCbPureBCached(cb, 1u, trig, plan, sc)) return 0u;
-            if (plan->pure_owner_cnt > 0u && !EvalChildIndices(trig, plan->pure_owner_idx, plan->pure_owner_cnt, scope)) return 0u;
-            if (plan->mixed_cnt > 0u && !EvalChildIndices(trig, plan->mixed_idx, plan->mixed_cnt, scope)) return 0u;
-            return 1u;
+            return EvalCbTriggerRemainingOrdered(cb, 1u, trig, plan, t_cb_outer.val_prefix, scope) ? 1u : 0u;
         }
     }
     return stellaris_sim::FastEvalChildDirect(const_cast<uint8_t*>(trig), scope);

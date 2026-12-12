@@ -71,4 +71,11 @@ void     GetStormForceVisIds(const uint32_t*& out_ptr, size_t& out_count) noexce
 int64_t  SinTaylorFastExact(int64_t x) noexcept;
 uint32_t MurmurHash3OneShotFast(uint32_t seed, const void* data, int32_t len) noexcept;
 
+struct CbPairKeyTest {
+    const void* cb;
+    const void* target;
+};
+void    NotifyCbLoop2EnterForTest() noexcept;
+uint8_t ExistingCbContainsForTest(const CbPairKeyTest* arr, int32_t cnt, const void* cb, const void* target) noexcept;
+
 } // namespace stellaris_deep

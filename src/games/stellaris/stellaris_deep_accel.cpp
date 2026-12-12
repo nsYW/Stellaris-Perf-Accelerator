@@ -2688,13 +2688,24 @@ struct CbPairKey {
 struct CbDedupTls {
     static constexpr uint32_t kSlots = 2048u;
     static constexpr uint32_t kMask  = kSlots - 1u;
-    const void* last_arr = nullptr;
-    int32_t     last_cnt = 0;
-    uint32_t    cur_gen  = 1u;
+    const void* last_arr    = nullptr;
+    int32_t     last_cnt    = 0;
+    uint32_t    cur_gen     = 1u;
+    uint64_t    loop2_gen   = 0ULL;
+    uint64_t    built_loop2 = 0ULL;
     uint32_t    gen[kSlots]{};
     CbPairKey   keys[kSlots]{};
 };
 thread_local CbDedupTls t_cb_dedup;
+
+uint8_t __fastcall HelperCbLoop2Enter(const uint8_t* country_a) noexcept {
+    // Bump per-call dedup generation on every UpdateCasusBelli Loop-2 entry (prevents allocator ABA reuse).
+    ++t_cb_dedup.loop2_gen;
+    if (!country_a) return 0u;
+    const uint8_t* ctype = *reinterpret_cast<const uint8_t* const*>(country_a + 0x2EE8u + g_country_hi_delta);
+    if (!ctype) return 0u;
+    return ((*reinterpret_cast<const uint32_t*>(ctype + 0x80u) & 0x08000000u) != 0u) ? 1u : 0u;
+}
 
 uint8_t __fastcall HelperExistingCbContains(const CbPairKey* arr, int32_t cnt, const void* cb, const void* target) noexcept {
     if (!arr || cnt <= 0) return 0u;
@@ -2705,31 +2716,29 @@ uint8_t __fastcall HelperExistingCbContains(const CbPairKey* arr, int32_t cnt, c
         return 0u;
     }
     auto& tls = t_cb_dedup;
-    int32_t start = 0;
-    if (arr != tls.last_arr || cnt < tls.last_cnt) {
+    if (tls.built_loop2 != tls.loop2_gen || tls.loop2_gen == 0ULL || arr != tls.last_arr || cnt != tls.last_cnt) {
         if (++tls.cur_gen == 0u) {
             std::memset(tls.gen, 0, sizeof(tls.gen));
             tls.cur_gen = 1u;
         }
-        tls.last_arr = arr;
-        tls.last_cnt = 0;
-    } else {
-        start = tls.last_cnt;
-    }
-    const uint32_t g = tls.cur_gen;
-    for (int32_t i = start; i < cnt; ++i) {
-        const auto& k = arr[i];
-        uint32_t sl = static_cast<uint32_t>(
-            ((reinterpret_cast<uintptr_t>(k.cb) >> 4u) * 0x9E3779B1u) ^
-            ((reinterpret_cast<uintptr_t>(k.target) >> 5u) * 0x85EBCA77u)) & CbDedupTls::kMask;
-        while (tls.gen[sl] == g && !(tls.keys[sl].cb == k.cb && tls.keys[sl].target == k.target)) {
-            sl = (sl + 1u) & CbDedupTls::kMask;
+        const uint32_t g = tls.cur_gen;
+        for (int32_t i = 0; i < cnt; ++i) {
+            const auto& k = arr[i];
+            uint32_t sl = static_cast<uint32_t>(
+                ((reinterpret_cast<uintptr_t>(k.cb) >> 4u) * 0x9E3779B1u) ^
+                ((reinterpret_cast<uintptr_t>(k.target) >> 5u) * 0x85EBCA77u)) & CbDedupTls::kMask;
+            while (tls.gen[sl] == g && !(tls.keys[sl].cb == k.cb && tls.keys[sl].target == k.target)) {
+                sl = (sl + 1u) & CbDedupTls::kMask;
+            }
+            tls.gen[sl]  = g;
+            tls.keys[sl] = k;
         }
-        tls.gen[sl]  = g;
-        tls.keys[sl] = k;
+        tls.last_arr    = arr;
+        tls.last_cnt    = cnt;
+        tls.built_loop2 = tls.loop2_gen;
     }
-    tls.last_cnt = cnt;
 
+    const uint32_t g = tls.cur_gen;
     uint32_t sl = static_cast<uint32_t>(
         ((reinterpret_cast<uintptr_t>(cb) >> 4u) * 0x9E3779B1u) ^
         ((reinterpret_cast<uintptr_t>(target) >> 5u) * 0x85EBCA77u)) & CbDedupTls::kMask;
@@ -2742,7 +2751,7 @@ uint8_t __fastcall HelperExistingCbContains(const CbPairKey* arr, int32_t cnt, c
 
 bool InstallCbLoopHoistStub(uintptr_t site_addr, uintptr_t exit_tgt) {
     bool is_near = false;
-    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 64u, &is_near));
+    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 96u, &is_near));
     if (!stub || !is_near) return false;
     static constexpr uint8_t kExpected[8] = {0x48u, 0x8Bu, 0x42u, 0x58u, 0x48u, 0x8Bu, 0x3Cu, 0x01u};
     uint8_t orig[8]{};
@@ -2750,13 +2759,35 @@ bool InstallCbLoopHoistStub(uintptr_t site_addr, uintptr_t exit_tgt) {
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Check loop-invariant `([r12+0x2ee8+delta]->+0x80 & (1 << 27)) == 0 -> jmp exit_tgt`
-    const uint32_t off_ctype = 0x2EE8u + g_country_hi_delta;
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0x84u; *p++ = 0x24u; // mov rax, [r12+disp32]
-    std::memcpy(p, &off_ctype, 4u); p += 4u;
-    *p++ = 0xF7u; *p++ = 0x80u; *p++ = 0x80u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
-    *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x08u; // test dword ptr [rax+0x80], 0x08000000
-    if (!EmitRel32Jcc(p, 0x84u, exit_tgt)) return false;    // jz exit_tgt
+    // On r13d == 0 (first CB of each UpdateCasusBelli call), bump dedup gen & check war capability once.
+    *p++ = 0x45u; *p++ = 0x85u; *p++ = 0xEDu; // test r13d, r13d
+    *p++ = 0x75u; uint8_t* jnz_rel = p++;     // jnz .fast_orig
+    *p++ = 0x51u;                             // push rcx
+    *p++ = 0x52u;                             // push rdx
+    *p++ = 0x41u; *p++ = 0x50u;               // push r8
+    *p++ = 0x41u; *p++ = 0x51u;               // push r9
+    *p++ = 0x41u; *p++ = 0x52u;               // push r10
+    *p++ = 0x41u; *p++ = 0x53u;               // push r11
+    *p++ = 0x56u;                             // push rsi
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u; // mov rsi, rsp
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE1u; // mov rcx, r12
+    *p++ = 0x48u; *p++ = 0xB8u;               // mov rax, &HelperCbLoop2Enter
+    const uint64_t fn = reinterpret_cast<uint64_t>(&HelperCbLoop2Enter);
+    std::memcpy(p, &fn, 8u); p += 8u;
+    *p++ = 0xFFu; *p++ = 0xD0u;               // call rax
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u; // mov rsp, rsi
+    *p++ = 0x5Eu;                             // pop rsi
+    *p++ = 0x41u; *p++ = 0x5Bu;               // pop r11
+    *p++ = 0x41u; *p++ = 0x5Au;               // pop r10
+    *p++ = 0x41u; *p++ = 0x59u;               // pop r9
+    *p++ = 0x41u; *p++ = 0x58u;               // pop r8
+    *p++ = 0x5Au;                             // pop rdx
+    *p++ = 0x59u;                             // pop rcx
+    *p++ = 0x84u; *p++ = 0xC0u;               // test al, al
+    if (!EmitRel32Jcc(p, 0x84u, exit_tgt)) return false; // jz exit_tgt
+    *jnz_rel = static_cast<uint8_t>(p - (jnz_rel + 1));
     std::memcpy(p, orig, sizeof(orig)); p += sizeof(orig);
     if (!EmitRel32Jmp(p, site_addr + sizeof(orig))) return false;
 
@@ -4747,11 +4778,14 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
     // CCountry::UpdateCasusBelli loop-invariant hoist + O(1) dedup
     if (cfg.casus_belli_fast) {
         uint32_t cnt = 0u;
+        bool hoist_ok = false;
         if (s.rva_cb_loop_entry_site && s.rva_cb_loop_exit_tgt &&
             InstallCbLoopHoistStub(host_base + s.rva_cb_loop_entry_site, host_base + s.rva_cb_loop_exit_tgt)) {
+            hoist_ok = true;
             ++cnt;
         }
-        if (s.rva_cb_dedup_site && s.rva_cb_dedup_dup_tgt && s.rva_cb_dedup_new_tgt &&
+        // Only install O(1) dedup when loop-entry generation bumper is active (guarantees 0 ABA staleness).
+        if (hoist_ok && s.rva_cb_dedup_site && s.rva_cb_dedup_dup_tgt && s.rva_cb_dedup_new_tgt &&
             InstallCbDedupStub(host_base + s.rva_cb_dedup_site,
                                host_base + s.rva_cb_dedup_dup_tgt,
                                host_base + s.rva_cb_dedup_new_tgt)) {
@@ -5044,6 +5078,15 @@ void GetStormForceVisIds(const uint32_t*& out_ptr, size_t& out_count) noexcept {
     HelperPopulateForceVisibleStorms(nullptr);
     out_ptr   = g_storm_sys_ids.empty() ? nullptr : g_storm_sys_ids.data();
     out_count = g_storm_sys_ids.size();
+}
+
+void NotifyCbLoop2EnterForTest() noexcept {
+    ++t_cb_dedup.loop2_gen;
+}
+
+uint8_t ExistingCbContainsForTest(const CbPairKeyTest* arr, int32_t cnt, const void* cb, const void* target) noexcept {
+    static_assert(sizeof(CbPairKeyTest) == sizeof(CbPairKey), "CbPairKey layout mismatch");
+    return HelperExistingCbContains(reinterpret_cast<const CbPairKey*>(arr), cnt, cb, target);
 }
 
 } // namespace stellaris_deep
