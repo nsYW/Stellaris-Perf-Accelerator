@@ -4195,11 +4195,12 @@ void* __fastcall DetourCountryRelLookup(const uint8_t* self, const uint8_t* othe
     const int32_t len = *reinterpret_cast<const int32_t*>(self + 0x6Cu);
     if (len <= 0) return null_ret;
     const uint32_t* keys = *reinterpret_cast<const uint32_t* const*>(self + 0x60u);
+    if (!keys) return null_ret;
     const uint32_t id = *reinterpret_cast<const uint32_t*>(other + 0x20u);
     const int32_t idx = CountryRelLookupFastForTest(keys, len, id);
     if (idx < 0) return null_ret;
     void* const* vals = *reinterpret_cast<void* const* const*>(self + 0x18u);
-    return vals[static_cast<size_t>(idx)];
+    return vals ? vals[static_cast<size_t>(idx)] : null_ret;
 }
 
 } // namespace

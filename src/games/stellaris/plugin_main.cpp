@@ -380,7 +380,7 @@ void InitPlugin(HMODULE hMod) {
     lg_cfg.smooth_rot_fast_div     = GetPrivateProfileIntA("lategame_accel", "smooth_rot_fast_div", 1, ini) != 0;
     lg_cfg.dirty_hashset_fast      = GetPrivateProfileIntA("lategame_accel", "dirty_hashset_fast", 0, ini) != 0;
     lg_cfg.ship_alive_and_swap     = GetPrivateProfileIntA("lategame_accel", "ship_alive_and_swap", 1, ini) != 0;
-    lg_cfg.country_rel_spec_idx    = GetPrivateProfileIntA("lategame_accel", "country_rel_spec_idx", 0, ini) != 0;
+    lg_cfg.country_rel_spec_idx    = GetPrivateProfileIntA("lategame_accel", "country_rel_spec_idx", 1, ini) != 0;
     lg_cfg.shipsize_mod_simd       = GetPrivateProfileIntA("lategame_accel", "shipsize_mod_simd", 0, ini) != 0;
     lg_cfg.cloak_shared_invert     = GetPrivateProfileIntA("lategame_accel", "cloak_shared_invert", 0, ini) != 0;
     lg_cfg.aura_check_fast_hash    = GetPrivateProfileIntA("lategame_accel", "aura_check_fast_hash", 0, ini) != 0;
@@ -430,7 +430,7 @@ void InitPlugin(HMODULE hMod) {
     dp_cfg.ship_wep_hangar_fast     = GetPrivateProfileIntA("deep_accel", "ship_wep_hangar_fast", 0, ini) != 0;
     dp_cfg.aura_sources_dedup_o1    = GetPrivateProfileIntA("deep_accel", "aura_sources_dedup_o1", 0, ini) != 0;
     dp_cfg.cmod_copy_scaled_fast    = GetPrivateProfileIntA("deep_accel", "cmod_copy_scaled_fast", 0, ini) != 0;
-    dp_cfg.opinion_worker_cache     = GetPrivateProfileIntA("deep_accel", "opinion_worker_cache", 0, ini) != 0;
+    dp_cfg.opinion_worker_cache     = GetPrivateProfileIntA("deep_accel", "opinion_worker_cache", 1, ini) != 0;
     dp_cfg.casus_belli_fast         = GetPrivateProfileIntA("deep_accel", "casus_belli_fast", 0, ini) != 0;
     dp_cfg.murmur3_dirty_hash_fast  = GetPrivateProfileIntA("deep_accel", "murmur3_dirty_hash_fast", 1, ini) != 0;
     dp_cfg.sin_taylor_fast          = GetPrivateProfileIntA("deep_accel", "sin_taylor_fast", 1, ini) != 0;
