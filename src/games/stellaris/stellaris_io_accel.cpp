@@ -828,7 +828,12 @@ void __fastcall DetourWriteKeywordTok(uint8_t* writer, int32_t tok_id) {
     }
     // Binary mode: skip whitespace tokens 0x10, 0x11, 0x12
     if (tok_id >= 0x10 && tok_id <= 0x12) return;
-    if (g_fn_get_toktable) {
+    // Payload-bearing binary tags (e.g. 0x0C used as ship-count key in CAddDesignToFleetTemplateCommand)
+    // must delegate to vanilla CWriter::WriteToken so their binary payload bytes are emitted intact.
+    const bool is_payload_tag =
+        (tok_id == 0x0C || tok_id == 0x0D || tok_id == 0x0E || tok_id == 0x0F ||
+         tok_id == 0x14 || tok_id == 0x167 || tok_id == 0x29C || tok_id == 0x414);
+    if (!is_payload_tag && tok_id > 0 && tok_id <= 0xFFFF && g_fn_get_toktable) {
         const uint8_t* tt = g_fn_get_toktable();
         if (tt) {
             const int32_t dyn_lo = *reinterpret_cast<const int32_t*>(tt + 0x84u);
@@ -1941,21 +1946,20 @@ void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
 
     if (ttype >= 0x10u && ttype <= 0x12u) return; // skip whitespace in binary mode
 
-    if (ttype == 0x14u) { // int32
-        int64_t v = 0LL;
-        if (ParseInt64Fast(s, &v) == 1) {
+    if (ttype == 0x0Cu) { // int32 (%d)
+        int32_t v = 0;
+        if (ParseInt32Fast(s, &v) == 1) {
             uint8_t buf[6];
-            buf[0] = 0x14u; buf[1] = 0x00u;
-            const int32_t v32 = static_cast<int32_t>(v);
-            std::memcpy(buf + 2, &v32, 4u);
+            buf[0] = 0x0Cu; buf[1] = 0x00u;
+            std::memcpy(buf + 2, &v, 4u);
             StreamWriteBytes(stream, buf, 6);
             return;
         }
-    } else if (ttype == 0x0Cu) { // uint32
+    } else if (ttype == 0x14u) { // uint32 (%u)
         uint32_t v = 0u;
         if (ParseUInt32Fast(s, &v) == 1) {
             uint8_t buf[6];
-            buf[0] = 0x0Cu; buf[1] = 0x00u;
+            buf[0] = 0x14u; buf[1] = 0x00u;
             std::memcpy(buf + 2, &v, 4u);
             StreamWriteBytes(stream, buf, 6);
             return;
