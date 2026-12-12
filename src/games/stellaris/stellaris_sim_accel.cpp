@@ -15,6 +15,7 @@
 #include "hook_util.h"
 #include "jit_x64.h"
 #include "kswi_bitset.h"
+#include "sorted_table_search.h"
 #include "virtual_arena.h"
 #include "waitpkg_wait.h"
 #include "x64_len_dec.h"
@@ -1985,10 +1986,10 @@ struct HlAllPairsJob {
 
 class HyperlaneAllPairsEngine {
 public:
-    static constexpr uint32_t kMaxBgWorkers  = 15u; // Up to 16 threads total (15 bg + main) for 5000-star galaxies
+    static constexpr uint32_t kMaxBgWorkers  = 15u;
     static constexpr uint32_t kTotalSlots    = kMaxBgWorkers + 1u;
     static constexpr int32_t  kChunkRows     = 16;
-    static constexpr size_t   kCacheMaxBytes = 192u * 1024u * 1024u; // Covers 5000-6000 star reload cache
+    static constexpr size_t   kCacheMaxBytes = 192u * 1024u * 1024u;
 
     struct WorkerStartParam {
         HyperlaneAllPairsEngine* self;
@@ -3545,8 +3546,6 @@ int32_t __fastcall HelperPruneMapIconArrayFast(uint8_t* icon_arr,
 }
 
 bool InstallMapIconPruneStub(uintptr_t fn_base) {
-    // Patch at fn_base + 0x24 (`lea r15d,[rax-1]; test r15d,r15d` = 7B clean boundary)
-    // and jump directly to fn_base + 0x123 (post-prune parallel update header) with eax = new size.
     const uintptr_t patch_addr  = fn_base + 0x24u;
     const uintptr_t resume_addr = fn_base + 0x123u;
     uint8_t orig[7]{};
@@ -3561,19 +3560,19 @@ bool InstallMapIconPruneStub(uintptr_t fn_base) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    *p++ = 0x53u;                                           // push rbx
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;               // mov rcx, rbp (icon_arr)
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;               // mov rdx, r13 (pool_arr)
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF8u;               // mov r8,  rdi (all_icons)
-    *p++ = 0x48u; *p++ = 0xB8u;                             // mov rax, HelperPruneMapIconArrayFast
+    *p++ = 0x53u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF8u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperPruneMapIconArrayFast);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax -> eax = new icon_arr->size
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
-    *p++ = 0x5Bu;                                           // pop rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
+    *p++ = 0x5Bu;
     if (!EmitRel32Jmp(p, resume_addr)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_MapIcon_PruneO_N", patch_addr, orig, sizeof(orig), stub);
@@ -7117,7 +7116,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (sc > 0u) any_ok = true;
     }
 
-    // 22. CMapIconManager::UpdateIconArray<T> O(N^2)->O(N) Batch Prune Compaction (all 11 icon arrays)
     if (cfg.mapicon_prune_o_n && s.mapicon_prune_count > 0u && s.rva_mapicon_pool_insert_fn != 0u) {
         g_fn_mapicon_pool_insert = reinterpret_cast<FnMapIconPoolInsert>(host_base + s.rva_mapicon_pool_insert_fn);
         uint32_t mc = 0u;
@@ -7459,20 +7457,16 @@ int32_t PruneMapIconArrayFast(uint8_t* icon_arr,
         try {
             t_removed.push_back(icon);
         } catch (...) {
-            // OOM fallback: perform immediate in-place linear remove matching vanilla
             if (all_icons) {
                 const int32_t ac = *reinterpret_cast<const int32_t*>(all_icons + 0x14u);
                 void** const ad = *reinterpret_cast<void***>(all_icons + 8u);
                 if (ac > 0 && ad) {
-                    int32_t w = 0;
-                    for (int32_t k = 0; k < ac; ++k) {
-                        if (ad[k] != icon) ad[w++] = ad[k];
-                    }
+                    void* single = icon;
+                    const int32_t w = eng::algo::CompactPtrArrayExcluding(ad, ac, &single, 1u);
                     if (w < ac) *reinterpret_cast<int32_t*>(all_icons + 0x14u) = w;
                 }
             }
         }
-        // Exact vanilla swap-remove from icon_arr (0x177FDD0..0x177FDEA)
         const int32_t cur_sz = *reinterpret_cast<const int32_t*>(icon_arr + 0x14u);
         if (cur_sz > 0) {
             void** const cur_data = *reinterpret_cast<void***>(icon_arr + 8u);
@@ -7488,29 +7482,7 @@ int32_t PruneMapIconArrayFast(uint8_t* icon_arr,
             const int32_t all_cnt = *reinterpret_cast<const int32_t*>(all_icons + 0x14u);
             void** const all_data = *reinterpret_cast<void***>(all_icons + 8u);
             if (all_cnt > 0 && all_data) {
-                int32_t w = 0;
-                if (rem_n == 1u) {
-                    void* const target = t_removed[0];
-                    for (int32_t k = 0; k < all_cnt; ++k) {
-                        void* const cur = all_data[k];
-                        if (cur != target) {
-                            all_data[w++] = cur;
-                        }
-                    }
-                } else {
-                    std::sort(t_removed.begin(), t_removed.end());
-                    const auto uniq_end = std::unique(t_removed.begin(), t_removed.end());
-                    void* const lo = t_removed.front();
-                    void* const hi = *(uniq_end - 1);
-                    for (int32_t k = 0; k < all_cnt; ++k) {
-                        void* const cur = all_data[k];
-                        if (cur >= lo && cur <= hi &&
-                            std::binary_search(t_removed.begin(), uniq_end, cur)) {
-                            continue;
-                        }
-                        all_data[w++] = cur;
-                    }
-                }
+                const int32_t w = eng::algo::CompactPtrArrayExcluding(all_data, all_cnt, t_removed.data(), rem_n);
                 if (w < all_cnt) {
                     *reinterpret_cast<int32_t*>(all_icons + 0x14u) = w;
                 }

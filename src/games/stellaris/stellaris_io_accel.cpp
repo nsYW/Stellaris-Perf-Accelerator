@@ -826,10 +826,7 @@ void __fastcall DetourWriteKeywordTok(uint8_t* writer, int32_t tok_id) {
         g_orig_w_kw_tok(writer, tok_id);
         return;
     }
-    // Binary mode: skip whitespace tokens 0x10, 0x11, 0x12
     if (tok_id >= 0x10 && tok_id <= 0x12) return;
-    // Payload-bearing binary tags (e.g. 0x0C used as ship-count key in CAddDesignToFleetTemplateCommand)
-    // must delegate to vanilla CWriter::WriteToken so their binary payload bytes are emitted intact.
     const bool is_payload_tag =
         (tok_id == 0x0C || tok_id == 0x0D || tok_id == 0x0E || tok_id == 0x0F ||
          tok_id == 0x14 || tok_id == 0x167 || tok_id == 0x29C || tok_id == 0x414);

@@ -855,9 +855,8 @@ struct ResolvedSigs {
     // Vanilla Crash Guard Cluster (remove_all_districts empty-array guard)
     uint32_t rva_remove_all_districts_fn  = 0; // 0x018A1E30 (CRemoveAllDistrictsEffect::Execute)
     uint32_t rva_district_db_ptr          = 0; // 0x0335A278 (g_DistrictDB)
-    uint32_t rva_rad_get_target_fn        = 0; // 0x00B05120 (exact Scope target getter called by 0x18A1E30)
-    // CMapIconManager::UpdateIconArray<T> O(N^2)->O(N) batch prune compaction cluster
-    uint32_t rva_mapicon_pool_insert_fn   = 0; // 0x00298780 (CPdxArray<CMapIcon*>::InsertAt)
+    uint32_t rva_rad_get_target_fn        = 0;
+    uint32_t rva_mapicon_pool_insert_fn   = 0;
 
     // Legacy scalar zlib 1.2.8 cluster
     uint32_t rva_zlib_deflate_init2   = 0;
@@ -897,7 +896,6 @@ struct ResolvedSigs {
     uint32_t       econ_twin_c_sites[kMaxEconTwinCSites]{};
     uint32_t       econ_twin_c_count = 0;
 
-    // All 0-RVA CMapIconManager::UpdateIconArray<T> template instantiations (O(N^2)->O(N) prune)
     uint32_t       mapicon_prune_sites[kMaxMapIconPruneSites]{};
     uint32_t       mapicon_prune_count = 0;
 

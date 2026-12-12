@@ -6941,9 +6941,6 @@ void ResolveRemoveAllDistrictsGuard(const sig_engine::PeView& pe, ResolvedSigs& 
 }
 
 void ResolveMapIconPruneClones(const sig_engine::PeView& pe, ResolvedSigs& out) {
-    // 100% Pure 0-RVA multi-clone scan for CMapIconManager::UpdateIconArray<T>:
-    // Matches the exact 32-byte prologue and structurally verifies the entire O(N^2) prune loop
-    // [fn+0x00..fn+0x123], dynamically decoding pool_arr->InsertAt (call rel32 at +0x79).
     const size_t t_size = pe.text.SpanSize();
     if (!pe.text.ptr || t_size < 0x140u) return;
     static constexpr uint8_t kPrologue[32] = {
@@ -6966,8 +6963,6 @@ void ResolveMapIconPruneClones(const sig_engine::PeView& pe, ResolvedSigs& out) 
         const uint8_t* p = base + pos;
         if (std::memcmp(p, kPrologue, sizeof(kPrologue)) != 0) continue;
 
-        // Verify exact prune-loop boundaries & virtual call invariants:
-        // +0x24: lea r15d,[rax-1] (44 8D 78 FF); test r15d,r15d (45 85 FF); js rel32 (0F 88 .. -> +0x123)
         if (p[0x24u] != 0x44u || p[0x25u] != 0x8Du || p[0x26u] != 0x78u || p[0x27u] != 0xFFu ||
             p[0x28u] != 0x45u || p[0x29u] != 0x85u || p[0x2Au] != 0xFFu ||
             p[0x2Bu] != 0x0Fu || p[0x2Cu] != 0x88u) {
@@ -6977,13 +6972,11 @@ void ResolveMapIconPruneClones(const sig_engine::PeView& pe, ResolvedSigs& out) 
         std::memcpy(&js_rel, p + 0x2Du, 4u);
         if (static_cast<int32_t>(0x31) + js_rel != 0x123) continue;
 
-        // +0x56: call [rax+0x20] (ShouldRemove); +0x67: call [rax+0x58] (Hide); +0x79: call rel32 (pool_insert)
         if (p[0x56u] != 0xFFu || p[0x57u] != 0x50u || p[0x58u] != 0x20u ||
             p[0x67u] != 0xFFu || p[0x68u] != 0x50u || p[0x69u] != 0x58u ||
             p[0x79u] != 0xE8u) {
             continue;
         }
-        // +0x123: mov r8, [rip+disp32] (4C 8B 05) post-prune parallel dispatch header
         if (p[0x123u] != 0x4Cu || p[0x124u] != 0x8Bu || p[0x125u] != 0x05u) continue;
 
         const uint32_t fn_rva = pe.text.va + static_cast<uint32_t>(pos);
