@@ -11,6 +11,7 @@ Verifies:
   4. Asserts exact SHA-256 parity across build/, release/, and inside the zip archive.
 """
 
+import argparse
 import hashlib
 import pathlib
 import shutil
@@ -91,9 +92,18 @@ def assert_ini_no_bom(path: pathlib.Path) -> None:
 
 
 def main() -> int:
-    if not BUILD_DLL.is_file():
-        print(f"[FAIL] Build output missing: {BUILD_DLL}", file=sys.stderr)
-        return 1
+    parser = argparse.ArgumentParser(description="Package Stellaris-Perf-Accelerator release archive.")
+    parser.add_argument("--dll", type=pathlib.Path, default=None, help="Path to built stellaris_perf_accel.dll")
+    args = parser.parse_args()
+
+    build_dll = args.dll.resolve() if args.dll is not None else BUILD_DLL
+    if not build_dll.is_file():
+        alt_dll = ROOT / "src" / "build" / "Release" / "stellaris_perf_accel.dll"
+        if args.dll is None and alt_dll.is_file():
+            build_dll = alt_dll
+        else:
+            print(f"[FAIL] Build output missing: {build_dll}", file=sys.stderr)
+            return 1
     if not CONFIG_INI.is_file():
         print(f"[FAIL] Config INI missing: {CONFIG_INI}", file=sys.stderr)
         return 1
@@ -102,7 +112,7 @@ def main() -> int:
     assert_version_dll_whitelist(VERSION_DLL)
     assert_ini_no_bom(CONFIG_INI)
 
-    shutil.copy2(BUILD_DLL, RELEASE_DLL)
+    shutil.copy2(build_dll, RELEASE_DLL)
     shutil.copy2(CONFIG_INI, RELEASE_INI)
     INSTALL_TXT.write_text(INSTALL_GUIDE, encoding="utf-8", newline="\r\n")
 
@@ -113,7 +123,7 @@ def main() -> int:
         zf.write(INSTALL_TXT, arcname="安装方法.txt")
 
     # SHA-256 consistency assertions across build/, release/, and zip!
-    h_build_dll = sha256_file(BUILD_DLL)
+    h_build_dll = sha256_file(build_dll)
     h_rel_dll = sha256_file(RELEASE_DLL)
     h_cfg_ini = sha256_file(CONFIG_INI)
     h_rel_ini = sha256_file(RELEASE_INI)
