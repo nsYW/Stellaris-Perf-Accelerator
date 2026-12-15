@@ -3677,7 +3677,10 @@ void LeaveParForMtScope() noexcept {
     if (main_tid == 0u || GetCurrentThreadId() != main_tid) return;
     if (t_parfor_local_depth == 0u) return;
     g_parfor_mt_active.fetch_sub(1, std::memory_order_acq_rel);
-    --t_parfor_local_depth;
+    if (--t_parfor_local_depth == 0u) {
+        stellaris_lategame::NotifyParForBarrierDone();
+        stellaris_deep::NotifyParForBarrierDone();
+    }
 }
 
 uintptr_t GetEventScopeIsValidDetourAddr() noexcept {

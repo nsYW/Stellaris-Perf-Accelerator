@@ -2514,7 +2514,6 @@ struct OpinionTls {
 thread_local OpinionTls t_opinion_tls;
 thread_local uint32_t   t_parfor_mt_depth = 0u;
 thread_local uint32_t   t_opinion_main_ro_depth = 0u;
-thread_local uint32_t   t_focus_mutated_cnt = 0u;
 
 struct OpinionL2Entry {
     std::atomic<uint32_t> seq{0u};
@@ -2596,7 +2595,6 @@ uint64_t __fastcall DetourAiStratWar(void* a1, uint64_t a2, uint64_t a3, uint64_
 }
 
 uint64_t __fastcall DetourFocusFinishCard(void* a1, void* a2, uint64_t a3, uint64_t a4) {
-    ++t_focus_mutated_cnt;
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     const uint64_t r = g_orig_focus_finish_card(a1, a2, a3, a4);
@@ -2606,7 +2604,6 @@ uint64_t __fastcall DetourFocusFinishCard(void* a1, void* a2, uint64_t a3, uint6
 }
 
 uint64_t __fastcall DetourFocusRefreshCards(void* a1, void* a2, uint64_t a3, uint64_t a4) {
-    ++t_focus_mutated_cnt;
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     const uint64_t r = g_orig_focus_refresh_cards(a1, a2, a3, a4);

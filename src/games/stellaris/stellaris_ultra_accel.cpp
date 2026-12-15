@@ -6193,6 +6193,13 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         DetourModNodeEnsureUpToDate(src);
     }
 
+    const int32_t dst_id = *reinterpret_cast<const int32_t*>(dst + 8u);
+    auto bump_dst_gen = [dst_id]() noexcept {
+        if (dst_id != -1) {
+            g_modnode_content_gen[static_cast<uint32_t>(dst_id) & 65535u].fetch_add(1u, std::memory_order_release);
+        }
+    };
+
     const uint8_t* modmgr = *reinterpret_cast<const uint8_t* const*>(g_u9_modmgr_slot);
     const uint8_t* db     = *reinterpret_cast<const uint8_t* const*>(g_u9_mod_def_db_slot);
     // Fallback only when invalidation tracking is active or src is still dirty (breakdown > 0 now supported!)
@@ -6200,6 +6207,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         *reinterpret_cast<const uint8_t*>(modmgr + 0x988u) != 0u ||
         *reinterpret_cast<const uint8_t*>(src + 0x108u) != 0u) {
         g_orig_modnode_add_node(dst, src, scale, allow_mask);
+        bump_dst_gen();
         return;
     }
 
@@ -6220,14 +6228,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         return;
     }
 
-    const int32_t dst_id = *reinterpret_cast<const int32_t*>(dst + 8u);
-    auto bump_dst_gen = [dst_id]() noexcept {
-        if (dst_id != -1) {
-            g_modnode_content_gen[static_cast<uint32_t>(dst_id) & 65535u].fetch_add(1u, std::memory_order_release);
-        }
-    };
-
-    if (!stellaris_deep::IsInReadOnlyParForContext()) {
+    if (src_id == -1 || !stellaris_deep::IsInReadOnlyParForContext()) {
         g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
         g_u9_fn_add_dep(dst, src);
         bump_dst_gen();

@@ -7372,6 +7372,7 @@ void ResolveParForGrainSites(const sig_engine::PeView& pe, ResolvedSigs& out) {
                                 dt_p[j + 10u] == 0x24u && dt_p[j + 11u] == 0x38u) {
                                 uint32_t disp = 0u;
                                 std::memcpy(&disp, dt_p + j + 3u, 4u);
+                                if (j < 10u) break;
                                 const uint32_t mov_lo = (j > 0x40u) ? (j - 0x40u) : 0u;
                                 for (uint32_t m = j - 10u; m >= mov_lo; --m) {
                                     uint32_t mdisp = 0u;

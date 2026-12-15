@@ -429,28 +429,32 @@ uint8_t __fastcall DetourTechCanResearch(const uint8_t* country, const uint8_t* 
         }
     }
 
-    uint32_t gen = 0u;
+    uint32_t tag = 0u;
     if (is_main) {
         if (t_tech_memo.depth == 0u) {
-            if (++t_tech_memo.local_gen == 0u) {
+            uint32_t next_gen = (t_tech_memo.local_gen + 1u) & 0x7FFFFFFFu;
+            if (next_gen == 0u) {
                 std::memset(t_tech_memo.slots, 0, sizeof(t_tech_memo.slots));
-                t_tech_memo.local_gen = 1u;
+                next_gen = 1u;
             }
+            t_tech_memo.local_gen = next_gen;
         }
-        gen = t_tech_memo.local_gen;
+        tag = 0x80000000u | (t_tech_memo.local_gen & 0x7FFFFFFFu);
     } else {
-        gen = g_tech_memo_epoch.load(std::memory_order_acquire);
+        uint32_t raw_ep = g_tech_memo_epoch.load(std::memory_order_acquire) & 0x7FFFFFFFu;
+        if (raw_ep == 0u) raw_ep = 1u;
+        tag = raw_ep;
     }
 
     const uint64_t cu = reinterpret_cast<uintptr_t>(country);
     const uint64_t tu = reinterpret_cast<uintptr_t>(tech);
     const uint32_t h  = static_cast<uint32_t>(((cu >> 5u) * 0x9E3779B97F4A7C15ULL) ^ ((tu >> 4u) * 0xBF58476D1CE4E5B9ULL));
     TechMemoSlot& s0  = t_tech_memo.slots[h & TechMemoTls::kMask];
-    if (s0.gen == gen && s0.country == cu && s0.tech == tu) {
+    if (s0.gen == tag && s0.country == cu && s0.tech == tu) {
         return s0.res;
     }
     TechMemoSlot& s1  = t_tech_memo.slots[(h + 1u) & TechMemoTls::kMask];
-    if (s1.gen == gen && s1.country == cu && s1.tech == tu) {
+    if (s1.gen == tag && s1.country == cu && s1.tech == tu) {
         return s1.res;
     }
 
@@ -458,10 +462,10 @@ uint8_t __fastcall DetourTechCanResearch(const uint8_t* country, const uint8_t* 
     const uint8_t r = EvalTechCanResearchInline(country, tech, nullptr);
     if (is_main) --t_tech_memo.depth;
 
-    if (s0.gen != gen) {
-        s0.country = cu; s0.tech = tu; s0.res = r; s0.gen = gen;
+    if (s0.gen != tag) {
+        s0.country = cu; s0.tech = tu; s0.res = r; s0.gen = tag;
     } else {
-        s1.country = cu; s1.tech = tu; s1.res = r; s1.gen = gen;
+        s1.country = cu; s1.tech = tu; s1.res = r; s1.gen = tag;
     }
     return r;
 }

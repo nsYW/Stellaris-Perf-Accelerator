@@ -29,7 +29,6 @@ namespace stellaris_lgext {
 namespace {
 
 alignas(64) std::atomic<uint32_t> g_local_epoch{1u};
-alignas(64) std::atomic<uint32_t> g_ship_daily_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_any_ship_cache_populated{0u};
 alignas(64) std::atomic<uint32_t> g_hooks_installed{0u};
 
@@ -4491,7 +4490,6 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
     if (begin == end) return;
     if (g_any_ship_cache_populated.load(std::memory_order_relaxed) != 0u) {
         g_any_ship_cache_populated.store(0u, std::memory_order_relaxed);
-        g_ship_daily_epoch.fetch_add(1u, std::memory_order_release);
     }
 
     const uint8_t* const ships_wrap = *reinterpret_cast<const uint8_t* const*>(ctx + 0x00u);
@@ -5756,13 +5754,11 @@ void InstallLateGameExtAccel(uintptr_t host_base, const LateGameExtConfig& cfg) 
 
 void NotifyDailyTick() {
     g_local_epoch.fetch_add(1u, std::memory_order_acq_rel);
-    g_ship_daily_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_any_ship_cache_populated.store(0u, std::memory_order_relaxed);
 }
 
 void NotifySessionReset() {
     g_local_epoch.fetch_add(1u, std::memory_order_acq_rel);
-    g_ship_daily_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_any_ship_cache_populated.store(0u, std::memory_order_relaxed);
     g_country_tech_pot_tbl.ResetAll();
     for (uint32_t i = 0u; i < kTechBitsetMaxTechs; ++i) {

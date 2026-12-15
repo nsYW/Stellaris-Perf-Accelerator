@@ -426,8 +426,8 @@ void __fastcall DetourGuiUpdatePosition(uint8_t* obj, uint64_t parent_pos_packed
     GuiUpdatePositionSubtree(first_child, new_bits, stamp);
 }
 
-// LTCG ABI (0x01DE8840): callers keep r9..r11 & xmm3..xmm5 live across the call;
-// unchanged-node fast-path clobbers only {rax, xmm0, xmm1} before saving them.
+// LTCG ABI (0x01DE8840): callers keep rcx, rdx, r8..r11 & xmm3..xmm5 live across the call;
+// unchanged-node fast-path clobbers only {rax, xmm0, xmm1} before saving them on the slow path.
 void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
     if (!anchor_addr) return nullptr;
     bool is_near = false;
