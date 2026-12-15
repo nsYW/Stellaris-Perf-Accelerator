@@ -12,6 +12,7 @@
 #include "async_log.h"
 #include "compat_shield.h"
 #include "correlated_predicate_opt.h"
+#include "cpu_features.h"
 #include "csr_dijkstra.h"
 #include "fast_primitives.h"
 #include "hook_util.h"
@@ -377,13 +378,15 @@ alignas(64) std::atomic<uint32_t> g_jzmc_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_session_reset_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_cmod_barrier_gen{1u};
 
+bool g_sim_has_avx2 = false;
+
 struct alignas(64) CModMutStripe {
     std::atomic<uint32_t> ver{1u};
 };
-CModMutStripe g_cmod_mut_stripes[64]{};
+CModMutStripe g_cmod_mut_stripes[1024]{};
 
 __forceinline uint32_t CModStripeIndex(const void* mod_owner) noexcept {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mod_owner) >> 6u) & 63u;
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mod_owner) >> 6u) & 1023u;
 }
 
 alignas(64) JzmcShadowSlot        g_jzmc_slots[kJzmcSlots]{};
@@ -677,7 +680,7 @@ __forceinline int32_t FindModKeyWithTlsSparse(const uint8_t* self,
             st.prev_ver   = ver;
         }
     }
-    if (g_jzmc_enabled && count >= 256 && !JzmcMayContainKey(self, keys, count, mod_id)) {
+    if (g_jzmc_enabled && count >= 64 && !JzmcMayContainKey(self, keys, count, mod_id)) {
         return -1;
     }
     return FindInt32KeySimd(keys, count, mod_id);
@@ -4827,16 +4830,104 @@ JitBoolTriggerFn CompileStellarisIfBranchToX64(uintptr_t limit_ptr,
 }
 
 // L2 Seqlock Cache (65536 x 4 = 262,144 slots, VirtualAlloc-backed) &
-// 2048 x 4 (8,192 slots, 128KB) Move-to-Front LRU TLS L1 + 4096 x 4 Warmup Table
+// 2048 x 4 (8,192 slots, 128KB) Read-Only-Hit TLS L1 + 4096 x 4 Warmup Table
 struct TriggerJitSlot {
     std::atomic<uint32_t>            seq{0u};
     uint32_t                         epoch        = 0u;
     uintptr_t                        trig_ptr     = 0u;
     uintptr_t                        children_ptr = 0u;
+    uint64_t                         child_fp     = 0ULL;
     JitBoolTriggerFn                 jit_fn       = nullptr;
     uint32_t                         cnt_mode     = 0u;
     uint32_t                         pad0         = 0u;
 };
+
+__forceinline uint64_t FingerprintStellarisBoolChildren(const uint8_t* self,
+                                                        uintptr_t ch_ptr,
+                                                        int32_t count,
+                                                        uint8_t mode_u8) noexcept {
+    if (!self) return 0ULL;
+    uint64_t h = 0xCBF29CE484222325ULL ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(count)) << 8u) ^
+                 static_cast<uint64_t>(mode_u8);
+    h = stellaris_common::MixHash64(h ^ *reinterpret_cast<const uintptr_t*>(self));
+    if (count > 0) {
+        if (ch_ptr < 0x10000ULL) return 0ULL;
+        const auto* arr = reinterpret_cast<const uint8_t* const*>(ch_ptr);
+        for (int32_t i = 0; i < count; ++i) {
+            const uint8_t* ch = arr[i];
+            const uintptr_t cp = reinterpret_cast<uintptr_t>(ch);
+            if (cp < 0x10000ULL) return 0ULL;
+            h = stellaris_common::MixHash64(h ^ cp);
+            h = stellaris_common::MixHash64(h ^ *reinterpret_cast<const uintptr_t*>(ch));
+        }
+    }
+    if (mode_u8 == kTrigModeIf) {
+        const uint8_t* limit_node = self + 0xC0u;
+        const uintptr_t lim_ch  = *reinterpret_cast<const uintptr_t*>(limit_node + 0x80u);
+        const int32_t   lim_cnt = *reinterpret_cast<const int32_t*>(limit_node + 0x8Cu);
+        const uint8_t*  else_nd = *reinterpret_cast<const uint8_t* const*>(self + 0x180u);
+        h = stellaris_common::MixHash64(h ^ *reinterpret_cast<const uintptr_t*>(limit_node));
+        h = stellaris_common::MixHash64(h ^ lim_ch ^ static_cast<uint64_t>(static_cast<uint32_t>(lim_cnt)));
+        h = stellaris_common::MixHash64(h ^ reinterpret_cast<uintptr_t>(else_nd));
+        if (reinterpret_cast<uintptr_t>(else_nd) >= 0x10000ULL) {
+            h = stellaris_common::MixHash64(h ^ *reinterpret_cast<const uintptr_t*>(else_nd));
+        }
+    }
+    return h ? h : 1ULL;
+}
+
+bool FingerprintStellarisBoolChildrenSafe(uintptr_t trig_ptr,
+                                          uintptr_t ch_ptr,
+                                          int32_t count,
+                                          uint8_t mode_u8,
+                                          uint64_t& out_fp) noexcept {
+    uintptr_t self_vt = 0u;
+    if (trig_ptr < 0x10000ULL || count < 0 || count > 64 ||
+        !perf_hook::SafeReadBytes(trig_ptr, &self_vt, sizeof(self_vt))) {
+        return false;
+    }
+    uint64_t h = 0xCBF29CE484222325ULL ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(count)) << 8u) ^
+                 static_cast<uint64_t>(mode_u8);
+    h = stellaris_common::MixHash64(h ^ self_vt);
+    if (count > 0) {
+        if (ch_ptr < 0x10000ULL) return false;
+        uintptr_t child_ptrs[64]{};
+        if (!perf_hook::SafeReadBytes(ch_ptr, child_ptrs, static_cast<size_t>(count) * sizeof(uintptr_t))) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; ++i) {
+            const uintptr_t cp = child_ptrs[i];
+            uintptr_t cvt = 0u;
+            if (cp < 0x10000ULL || !perf_hook::SafeReadBytes(cp, &cvt, sizeof(cvt))) {
+                return false;
+            }
+            h = stellaris_common::MixHash64(h ^ cp);
+            h = stellaris_common::MixHash64(h ^ cvt);
+        }
+    }
+    if (mode_u8 == kTrigModeIf) {
+        uintptr_t lim_vt = 0u, lim_ch = 0u, else_ptr = 0u;
+        int32_t lim_cnt = 0;
+        if (!perf_hook::SafeReadBytes(trig_ptr + 0xC0u, &lim_vt, sizeof(lim_vt)) ||
+            !perf_hook::SafeReadBytes(trig_ptr + 0x140u, &lim_ch, sizeof(lim_ch)) ||
+            !perf_hook::SafeReadBytes(trig_ptr + 0x14Cu, &lim_cnt, sizeof(lim_cnt)) ||
+            !perf_hook::SafeReadBytes(trig_ptr + 0x180u, &else_ptr, sizeof(else_ptr))) {
+            return false;
+        }
+        h = stellaris_common::MixHash64(h ^ lim_vt);
+        h = stellaris_common::MixHash64(h ^ lim_ch ^ static_cast<uint64_t>(static_cast<uint32_t>(lim_cnt)));
+        h = stellaris_common::MixHash64(h ^ else_ptr);
+        if (else_ptr >= 0x10000ULL) {
+            uintptr_t evt = 0u;
+            if (!perf_hook::SafeReadBytes(else_ptr, &evt, sizeof(evt))) return false;
+            h = stellaris_common::MixHash64(h ^ evt);
+        }
+    }
+    out_fp = h ? h : 1ULL;
+    return true;
+}
 
 struct alignas(64) TriggerJitSet {
     TriggerJitSlot ways[kTrigJitWays]{};
@@ -4981,8 +5072,12 @@ void ResetTrigJitForSession() noexcept {
                     if (perf_hook::SafeReadBytes(sl.trig_ptr + 0x80u, &live_ch, sizeof(live_ch)) &&
                         perf_hook::SafeReadBytes(sl.trig_ptr + 0x8Cu, &live_cnt, sizeof(live_cnt))) {
                         const uint8_t mode_u8 = static_cast<uint8_t>(sl.cnt_mode & 3u);
+                        uint64_t live_fp = 0ULL;
                         if (live_ch == sl.children_ptr &&
-                            PackTrigCountMode(live_cnt, mode_u8) == sl.cnt_mode) {
+                            PackTrigCountMode(live_cnt, mode_u8) == sl.cnt_mode &&
+                            sl.child_fp != 0ULL &&
+                            FingerprintStellarisBoolChildrenSafe(sl.trig_ptr, live_ch, live_cnt, mode_u8, live_fp) &&
+                            live_fp == sl.child_fp) {
                             keep = true;
                         }
                     }
@@ -4996,6 +5091,7 @@ void ResetTrigJitForSession() noexcept {
                 } else {
                     sl.trig_ptr     = 0u;
                     sl.children_ptr = 0u;
+                    sl.child_fp     = 0ULL;
                     sl.cnt_mode     = 0u;
                     sl.epoch        = 0u;
                     sl.jit_fn       = nullptr;
@@ -5045,12 +5141,14 @@ __forceinline void StoreTrigJitL1(TrigJitL1Set& set,
 JitBoolTriggerFn FindInCacheLocked(TriggerJitSet* sets,
                                    uintptr_t t_ptr,
                                    uintptr_t ch_ptr,
+                                   uint64_t child_fp,
                                    uint32_t cnt_mode,
                                    uint32_t epoch) noexcept {
     const auto& set = sets[TrigJitSetIndex(t_ptr)];
     for (uint32_t w = 0u; w < kTrigJitWays; ++w) {
         const auto& sl = set.ways[w];
         if (sl.trig_ptr == t_ptr && sl.children_ptr == ch_ptr &&
+            sl.child_fp == child_fp && child_fp != 0ULL &&
             sl.cnt_mode == cnt_mode && sl.epoch == epoch && sl.jit_fn != nullptr) {
             return sl.jit_fn;
         }
@@ -5062,6 +5160,7 @@ JitBoolTriggerFn FindInCacheLocked(TriggerJitSet* sets,
 void PublishCompiledToCacheLocked(TriggerJitSet* sets,
                                   uintptr_t t_ptr,
                                   uintptr_t ch_ptr,
+                                  uint64_t child_fp,
                                   uint32_t cnt_mode,
                                   uint32_t epoch,
                                   JitBoolTriggerFn fn) noexcept {
@@ -5070,7 +5169,7 @@ void PublishCompiledToCacheLocked(TriggerJitSet* sets,
     for (uint32_t w = 0u; w < kTrigJitWays; ++w) {
         const auto& sl = set.ways[w];
         if (sl.trig_ptr == t_ptr && sl.children_ptr == ch_ptr &&
-            sl.cnt_mode == cnt_mode && sl.epoch == epoch) {
+            sl.child_fp == child_fp && sl.cnt_mode == cnt_mode && sl.epoch == epoch) {
             target_w = static_cast<int32_t>(w);
             break;
         }
@@ -5095,6 +5194,7 @@ void PublishCompiledToCacheLocked(TriggerJitSet* sets,
     std::atomic_thread_fence(std::memory_order_acq_rel);
     sl.trig_ptr     = t_ptr;
     sl.children_ptr = ch_ptr;
+    sl.child_fp     = child_fp;
     sl.cnt_mode     = cnt_mode;
     sl.epoch        = epoch;
     sl.jit_fn       = fn;
@@ -5428,10 +5528,11 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
                     const int32_t   sub_cnt = *reinterpret_cast<const int32_t*>(cb + 0x8Cu);
                     if (sub_cnt >= 0 && sub_cnt <= 64) {
                         const uint32_t sub_cm = PackTrigCountMode(sub_cnt, static_cast<uint8_t>(sub_mode));
-                        const auto cached = FindInCacheLocked(sets, sub_ptr, sub_ch, sub_cm, epoch);
+                        const uint64_t sub_fp = FingerprintStellarisBoolChildren(cb, sub_ch, sub_cnt, static_cast<uint8_t>(sub_mode));
+                        const auto cached = FindInCacheLocked(sets, sub_ptr, sub_ch, sub_fp, sub_cm, epoch);
                         if (IsValidTrigJitFn(cached)) {
                             sub_jit = cached;
-                        } else if (cached == nullptr && recurse_depth < 4u &&
+                        } else if (cached == nullptr && sub_fp != 0ULL && recurse_depth < 4u &&
                                    g_trig_jit_count.load(std::memory_order_relaxed) < kTrigJitMaxCompile) {
                             // Eagerly compile sub-composite under a hot parent (eliminates permanent bridge!)
                             sub_jit = CompileCompositeTriggerJit(sets, cb, sub_mode, recurse_depth + 1u);
@@ -5442,10 +5543,11 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
                     const uintptr_t sub_ch  = *reinterpret_cast<const uintptr_t*>(cb + 0x80u);
                     const int32_t   sub_cnt = *reinterpret_cast<const int32_t*>(cb + 0x8Cu);
                     const uint32_t  sub_cm  = PackTrigCountMode(sub_cnt, kTrigModeIf);
-                    const auto cached = FindInCacheLocked(sets, sub_ptr, sub_ch, sub_cm, epoch);
+                    const uint64_t  sub_fp  = FingerprintStellarisBoolChildren(cb, sub_ch, sub_cnt, kTrigModeIf);
+                    const auto cached = FindInCacheLocked(sets, sub_ptr, sub_ch, sub_fp, sub_cm, epoch);
                     if (IsValidTrigJitFn(cached)) {
                         sub_jit = cached;
-                    } else if (cached == nullptr && recurse_depth < 4u &&
+                    } else if (cached == nullptr && sub_fp != 0ULL && recurse_depth < 4u &&
                                g_trig_jit_count.load(std::memory_order_relaxed) < kTrigJitMaxCompile) {
                         sub_jit = CompileIfTriggerJit(sets, cb, recurse_depth + 1u);
                     }
@@ -5545,8 +5647,10 @@ JitBoolTriggerFn CompileIfTriggerJit(TriggerJitSet* sets,
     const int32_t   count    = *reinterpret_cast<const int32_t*>(if_node + 0x8Cu);
     const uint32_t  epoch    = g_trig_jit_epoch.load(std::memory_order_relaxed);
     const uint32_t  cnt_mode = PackTrigCountMode(count, kTrigModeIf);
+    const uint64_t  child_fp = FingerprintStellarisBoolChildren(if_node, ch_ptr, count, kTrigModeIf);
+    if (child_fp == 0ULL) return nullptr;
 
-    const auto existing = FindInCacheLocked(sets, t_ptr, ch_ptr, cnt_mode, epoch);
+    const auto existing = FindInCacheLocked(sets, t_ptr, ch_ptr, child_fp, cnt_mode, epoch);
     if (IsValidTrigJitFn(existing)) return existing;
     if (existing == TrigJitNonCompilableSentinel()) return nullptr;
     if (g_trig_jit_count.load(std::memory_order_relaxed) >= kTrigJitMaxCompile) return nullptr;
@@ -5612,7 +5716,7 @@ JitBoolTriggerFn CompileIfTriggerJit(TriggerJitSet* sets,
     if (fn) {
         g_trig_jit_count.fetch_add(1u, std::memory_order_relaxed);
         if (recurse_depth > 0u) {
-            PublishCompiledToCacheLocked(sets, t_ptr, ch_ptr, cnt_mode, epoch, fn);
+            PublishCompiledToCacheLocked(sets, t_ptr, ch_ptr, child_fp, cnt_mode, epoch, fn);
         }
     }
     return fn;
@@ -5629,8 +5733,10 @@ JitBoolTriggerFn CompileCompositeTriggerJit(TriggerJitSet* sets,
     const uint32_t  epoch    = g_trig_jit_epoch.load(std::memory_order_relaxed);
     const uint8_t   mode_u8  = static_cast<uint8_t>(mode);
     const uint32_t  cnt_mode = PackTrigCountMode(count, mode_u8);
+    const uint64_t  child_fp = FingerprintStellarisBoolChildren(root, ch_ptr, count, mode_u8);
+    if (child_fp == 0ULL) return nullptr;
 
-    const auto existing = FindInCacheLocked(sets, t_ptr, ch_ptr, cnt_mode, epoch);
+    const auto existing = FindInCacheLocked(sets, t_ptr, ch_ptr, child_fp, cnt_mode, epoch);
     if (IsValidTrigJitFn(existing)) return existing;
     if (existing == TrigJitNonCompilableSentinel()) return nullptr;
     if (g_trig_jit_count.load(std::memory_order_relaxed) >= kTrigJitMaxCompile) return nullptr;
@@ -5716,7 +5822,7 @@ JitBoolTriggerFn CompileCompositeTriggerJit(TriggerJitSet* sets,
     if (fn) {
         g_trig_jit_count.fetch_add(1u, std::memory_order_relaxed);
         if (recurse_depth > 0u) {
-            PublishCompiledToCacheLocked(sets, t_ptr, ch_ptr, cnt_mode, epoch, fn);
+            PublishCompiledToCacheLocked(sets, t_ptr, ch_ptr, child_fp, cnt_mode, epoch, fn);
         }
     }
     return fn;
@@ -5741,6 +5847,8 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     const uintptr_t packed_key = (t_ptr & ~uintptr_t(3u)) | static_cast<uintptr_t>(mode_u8 & 3u);
     const uintptr_t ch_ptr     = *reinterpret_cast<const uintptr_t*>(self + 0x80u);
     const uint32_t  cnt_mode   = PackTrigCountMode(count, mode_u8);
+    const uint64_t  child_fp   = FingerprintStellarisBoolChildren(self, ch_ptr, count, mode_u8);
+    if (child_fp == 0ULL) return nullptr;
     const uint32_t  l2_idx     = TrigJitSetIndex(t_ptr);
     const uint32_t  l1_idx     = TrigJitL1SetIndex(t_ptr);
     auto& l1_set = l1.sets[l1_idx];
@@ -5754,13 +5862,14 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
             std::atomic_thread_fence(std::memory_order_acquire);
             const uintptr_t stp = slot.trig_ptr;
             const uintptr_t scp = slot.children_ptr;
+            const uint64_t  sfp = slot.child_fp;
             const uint32_t  se  = slot.epoch;
             const uint32_t  scm = slot.cnt_mode;
             const auto      fn  = slot.jit_fn;
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
             if (s1 == s2 && se == epoch && fn != nullptr) {
-                if (stp == t_ptr && scp == ch_ptr && scm == cnt_mode) {
+                if (stp == t_ptr && scp == ch_ptr && sfp == child_fp && scm == cnt_mode) {
                     StoreTrigJitL1(l1_set, packed_key, fn);
                     if (fn == TrigJitNonCompilableSentinel()) {
                         return nullptr;
@@ -5834,7 +5943,8 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     for (uint32_t w = 0u; w < kTrigJitWays; ++w) {
         const auto& sl = set.ways[w];
         if (sl.trig_ptr == t_ptr && sl.children_ptr == ch_ptr &&
-            sl.cnt_mode == cnt_mode && sl.epoch == epoch && sl.jit_fn != nullptr) {
+            sl.child_fp == child_fp && sl.cnt_mode == cnt_mode &&
+            sl.epoch == epoch && sl.jit_fn != nullptr) {
             match_w = static_cast<int32_t>(w);
             break;
         }
@@ -5870,6 +5980,7 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
         std::atomic_thread_fence(std::memory_order_acq_rel);
         slot.trig_ptr     = t_ptr;
         slot.children_ptr = ch_ptr;
+        slot.child_fp     = child_fp;
         slot.cnt_mode     = cnt_mode;
         slot.epoch        = epoch;
         slot.jit_fn       = pub_fn;
@@ -5891,33 +6002,18 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     return nullptr;
 }
 
-// Pure-leaf L1 lookup with move-to-front LRU swap into way 0 (zero calls -> enables tail-jump!)
+// Pure-leaf read-only L1 lookup (zero writes on hit keeps cache lines clean & enables tail-jump!)
 __forceinline JitBoolTriggerFn LookupCompositeJitL1Only(uint8_t* self, uint8_t mode_u8) noexcept {
     const uint32_t epoch = g_trig_jit_epoch.load(std::memory_order_relaxed);
-    auto& l1 = t_trig_jit_l1;
+    const auto& l1 = t_trig_jit_l1;
     if (l1.tls_epoch == epoch) [[likely]] {
         const uintptr_t t_ptr      = reinterpret_cast<uintptr_t>(self);
         const uintptr_t packed_key = (t_ptr & ~uintptr_t(3u)) | static_cast<uintptr_t>(mode_u8 & 3u);
-        auto& set = l1.sets[TrigJitL1SetIndex(t_ptr)];
+        const auto& set = l1.sets[TrigJitL1SetIndex(t_ptr)];
         if (set.ways[0].key_with_mode == packed_key) [[likely]] return set.ways[0].fn;
-        if (set.ways[1].key_with_mode == packed_key) {
-            const TrigJitL1Way hit = set.ways[1];
-            set.ways[1] = set.ways[0];
-            set.ways[0] = hit;
-            return hit.fn;
-        }
-        if (set.ways[2].key_with_mode == packed_key) {
-            const TrigJitL1Way hit = set.ways[2];
-            set.ways[2] = set.ways[0];
-            set.ways[0] = hit;
-            return hit.fn;
-        }
-        if (set.ways[3].key_with_mode == packed_key) {
-            const TrigJitL1Way hit = set.ways[3];
-            set.ways[3] = set.ways[0];
-            set.ways[0] = hit;
-            return hit.fn;
-        }
+        if (set.ways[1].key_with_mode == packed_key) return set.ways[1].fn;
+        if (set.ways[2].key_with_mode == packed_key) return set.ways[2].fn;
+        if (set.ways[3].key_with_mode == packed_key) return set.ways[3].fn;
     }
     return nullptr;
 }
@@ -6486,10 +6582,55 @@ uint8_t __fastcall DetourNorTrigEval(void* self, void* scope) {
     return FastEvalNorDirectSlow(sb, scope, count, true);
 }
 
+__declspec(noinline) int32_t FindInt32KeySimdAvx2(const int32_t* keys, int32_t count, int32_t target) noexcept {
+    const __m256i vtarget = _mm256_set1_epi32(target);
+    int32_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        const __m256i v0   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i));
+        const __m256i v1   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i + 8));
+        const __m256i c0   = _mm256_cmpeq_epi32(v0, vtarget);
+        const __m256i c1   = _mm256_cmpeq_epi32(v1, vtarget);
+        const __m256i both = _mm256_or_si256(c0, c1);
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(both)) != 0) {
+            const int m0 = _mm256_movemask_ps(_mm256_castsi256_ps(c0));
+            if (m0 != 0) {
+                unsigned long bit = 0;
+                _BitScanForward(&bit, static_cast<unsigned long>(m0));
+                _mm256_zeroupper();
+                return i + static_cast<int32_t>(bit);
+            }
+            const int m1 = _mm256_movemask_ps(_mm256_castsi256_ps(c1));
+            unsigned long bit = 0;
+            _BitScanForward(&bit, static_cast<unsigned long>(m1));
+            _mm256_zeroupper();
+            return i + 8 + static_cast<int32_t>(bit);
+        }
+    }
+    for (; i + 8 <= count; i += 8) {
+        const __m256i v   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i));
+        const __m256i cmp = _mm256_cmpeq_epi32(v, vtarget);
+        const int mask    = _mm256_movemask_ps(_mm256_castsi256_ps(cmp));
+        if (mask != 0) {
+            unsigned long bit = 0;
+            _BitScanForward(&bit, static_cast<unsigned long>(mask));
+            _mm256_zeroupper();
+            return i + static_cast<int32_t>(bit);
+        }
+    }
+    _mm256_zeroupper();
+    for (; i < count; ++i) {
+        if (keys[i] == target) return i;
+    }
+    return -1;
+}
+
 } // namespace
 
 int32_t FindInt32KeySimd(const int32_t* keys, int32_t count, int32_t target) noexcept {
     if (!keys || count <= 0) return -1;
+    if (count >= 32 && g_sim_has_avx2) {
+        return FindInt32KeySimdAvx2(keys, count, target);
+    }
     const __m128i vtarget = _mm_set1_epi32(target);
     int32_t i = 0;
     for (; i + 8 <= count; i += 8) {
@@ -6825,6 +6966,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     if (s.off_task_impl)              g_parfor_off_task_impl    = s.off_task_impl;
     if (s.off_task_state)             g_parfor_off_task_state   = s.off_task_state;
     g_parfor_has_waitpkg = eng::waitpkg::HasWaitpkg();
+    g_sim_has_avx2       = eng::cpu::HasFullAvx2();
     {
         LARGE_INTEGER freq{}, q0{}, q1{};
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {

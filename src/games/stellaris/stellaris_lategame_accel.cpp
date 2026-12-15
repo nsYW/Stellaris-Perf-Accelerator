@@ -1184,7 +1184,7 @@ static __forceinline bool CModifierMergeMatchedArr(uint8_t* dst,
     return CModifierMergeSparseArrSlow(dst, db, src_entries, matched_idx, matched_cnt, scale, dst_cnt);
 }
 
-// Out-of-line medium path (9 <= src_cnt <= 256): ZERO std::vector, ZERO C++ EH!
+// Out-of-line medium path (9 <= src_cnt <= 512): ZERO std::vector, ZERO C++ EH!
 __declspec(noinline) static void CModifierAddModifierMedium(uint8_t* dst,
                                                             const uint8_t* src,
                                                             const void* arg3,
@@ -1199,7 +1199,7 @@ __declspec(noinline) static void CModifierAddModifierMedium(uint8_t* dst,
                                                             const uint8_t* db,
                                                             const uint8_t* src_entries) noexcept {
     const ModCatLutSnap* cat_lut = g_mod_cat_snap.load(std::memory_order_acquire);
-    uint16_t matched_stack[256];
+    uint16_t matched_stack[512];
     int32_t  matched_cnt = 0;
 
     for (int32_t i = 0; i < src_cnt; ++i) {
@@ -1234,7 +1234,7 @@ __declspec(noinline) static void CModifierAddModifierMedium(uint8_t* dst,
     BumpCModMutGen(dst);
 }
 
-// Out-of-line large path (src_cnt > 256): isolates std::vector / C++ EH completely off hot entry!
+// Out-of-line large path (src_cnt > 512): reuses TLS buffer to eliminate per-call heap alloc/free!
 __declspec(noinline) static void CModifierAddModifierLargeSlow(uint8_t* dst,
                                                                const uint8_t* src,
                                                                const void* arg3,
@@ -1249,8 +1249,11 @@ __declspec(noinline) static void CModifierAddModifierLargeSlow(uint8_t* dst,
                                                                const uint8_t* db,
                                                                const uint8_t* src_entries) {
     const ModCatLutSnap* cat_lut = g_mod_cat_snap.load(std::memory_order_acquire);
-    std::vector<int32_t> matched_heap;
-    matched_heap.reserve(static_cast<size_t>(src_cnt));
+    thread_local std::vector<int32_t> t_cmod_large_matched;
+    t_cmod_large_matched.clear();
+    if (t_cmod_large_matched.capacity() < static_cast<size_t>(src_cnt)) {
+        t_cmod_large_matched.reserve(static_cast<size_t>(src_cnt));
+    }
 
     for (int32_t i = 0; i < src_cnt; ++i) {
         const uint8_t* se  = src_entries + static_cast<size_t>(i) * 16u;
@@ -1266,13 +1269,13 @@ __declspec(noinline) static void CModifierAddModifierLargeSlow(uint8_t* dst,
                            : *reinterpret_cast<const uint32_t*>(db + static_cast<size_t>(uid) * 0xB0u + 0x9Cu);
         }
         if ((cat_mask & eff_allow) == 0u || (cat_mask & excl_mask) != 0u) continue;
-        matched_heap.push_back(i);
+        t_cmod_large_matched.push_back(i);
     }
 
-    const int32_t matched_cnt = static_cast<int32_t>(matched_heap.size());
+    const int32_t matched_cnt = static_cast<int32_t>(t_cmod_large_matched.size());
     if (matched_cnt == 0) return;
 
-    if (!CModifierMergeMatchedArr(dst, src, db, src_entries, src_cnt, matched_heap.data(), matched_cnt, scale)) {
+    if (!CModifierMergeMatchedArr(dst, src, db, src_entries, src_cnt, t_cmod_large_matched.data(), matched_cnt, scale)) {
         g_orig_cmod_add_modifier(dst, src, arg3, scale, allow_mask, excl_mask, arg7);
         BumpCModMutGen(dst);
         return;
@@ -1322,9 +1325,9 @@ void __fastcall DetourCModifierAddModifier(uint8_t* dst,
         return;
     }
 
-    // Dispatch medium (9..256) and large (>256) out-of-line so hot src_cnt <= 8 has ZERO stack array & ZERO EH!
+    // Dispatch medium (9..512) and large (>512) out-of-line so hot src_cnt <= 8 has ZERO stack array & ZERO EH!
     if (src_cnt > 8) {
-        if (src_cnt <= 256) {
+        if (src_cnt <= 512) {
             CModifierAddModifierMedium(dst, src, arg3, scale, allow_mask, excl_mask, arg7,
                                          has_breakdown, svt, src_cnt, eff_allow, db, src_entries);
         } else {

@@ -338,7 +338,7 @@ void InitPlugin(HMODULE hMod) {
     tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
     tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
     tp_cfg.worker_wake_gate    = GetPrivateProfileIntA("threadpool", "worker_wake_gate", 1, ini) != 0;
-    tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 20, ini));
+    tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 120, ini));
     tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
     tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
     tp_cfg.pin_hybrid_cores    = pin_hybrid;
@@ -349,6 +349,7 @@ void InitPlugin(HMODULE hMod) {
     fg_cfg.fg_invasive_scene_skip       = GetPrivateProfileIntA("frame_governor", "fg_invasive_scene_skip", 0, ini) != 0;
     fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
     fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 16, ini));
+    fg_cfg.fg_speed5_midtick_render_ms  = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_midtick_render_ms", 50, ini));
     fg_cfg.fg_input_grace_ms            = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_input_grace_ms", 250, ini));
     fg_cfg.bg_render_interval_ms        = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
     fg_cfg.startup_skip_vsync             = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;

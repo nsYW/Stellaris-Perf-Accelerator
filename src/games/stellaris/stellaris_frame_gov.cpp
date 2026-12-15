@@ -269,10 +269,10 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     }
     const double base_ms = EffectiveRenderIntervalMs(now_ms);
     if (base_ms <= 0.0) return false;
-    // Honor smooth 30-60+ FPS targets during mid-tick rendering too; only widen to 1000ms+
-    // when backgrounded or when user explicitly configures a low-FPS late-game throttle (>33ms).
+    // Decouple mid-tick renders via fg_speed5_midtick_render_ms (default 50ms) while keeping
+    // between-tick DoRender smooth at 60 FPS (fg_speed5_render_ms = 16ms) and waking on input.
     const double midtick_ms = (base_ms <= 33.0)
-        ? base_ms
+        ? ((g_cfg.fg_speed5_midtick_render_ms > base_ms) ? g_cfg.fg_speed5_midtick_render_ms : base_ms)
         : ((base_ms * 4.0 > 1000.0) ? (base_ms * 4.0) : 1000.0);
     const double elapsed_ms = now_ms - g_last_render_start_ms;
     if (elapsed_ms < midtick_ms) {
@@ -319,7 +319,9 @@ uint8_t __fastcall DetourIsTimeToRenderFrame(void* app, double bias) {
             const uint64_t from = g_midtick_skip_from_tsc.load(std::memory_order_relaxed);
             if ((__rdtsc() - from) < delta) {
                 if ((++t_midtick_blocked_local & 4095u) == 0u) {
-                    g_midtick_blocked.fetch_add(4096u, std::memory_order_relaxed);
+                    g_midtick_blocked.store(
+                        g_midtick_blocked.load(std::memory_order_relaxed) + 4096u,
+                        std::memory_order_relaxed);
                 }
                 return 0u;
             }
@@ -328,26 +330,36 @@ uint8_t __fastcall DetourIsTimeToRenderFrame(void* app, double bias) {
         MaybeCalibrateTsc(now_ms);
         const double eff_ms = EffectiveRenderIntervalMs(now_ms);
         if (eff_ms <= 20.0) {
-            // Smooth foreground 60+ FPS pacing: disable blind TSC suppression and poll input at 250 Hz
-            ClearMidTickTscFastPath();
+            // Poll input at 250 Hz while allowing a short 2 ms zero-QPC TSC fast-path window below
             if ((now_ms - g_last_mouse_poll_ms) >= 4.0) {
                 g_last_mouse_poll_ms = now_ms;
                 if (PollUserMouseActivity(now_ms)) {
                     g_skip_visual_this_frame = false;
+                    ClearMidTickTscFastPath();
                 }
             }
         }
         double rem_ms = 0.0;
         if (ShouldSkipMidTickVisualFrame(now_ms, &rem_ms)) {
-            if (g_tsc_per_ms > 0.0 && eff_ms > 20.0 && rem_ms > 10.0) {
-                // Conservative 85% window capped at 100ms so input/FG/speed changes are re-checked >= 10 Hz
-                const double cap_ms = (rem_ms * 0.85 < 100.0) ? (rem_ms * 0.85) : 100.0;
-                const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
-                g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
-                g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
-                g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
+            if (g_tsc_per_ms > 0.0) {
+                if (eff_ms <= 20.0 && rem_ms > 2.5) {
+                    const double cap_ms = (rem_ms * 0.5 < 2.0) ? (rem_ms * 0.5) : 2.0;
+                    const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
+                    g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
+                    g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
+                    g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
+                } else if (eff_ms > 20.0 && rem_ms > 10.0) {
+                    // Conservative 85% window capped at 100ms so input/FG/speed changes are re-checked >= 10 Hz
+                    const double cap_ms = (rem_ms * 0.85 < 100.0) ? (rem_ms * 0.85) : 100.0;
+                    const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
+                    g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
+                    g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
+                    g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
+                } else {
+                    ClearMidTickTscFastPath();
+                }
             }
-            g_midtick_blocked.fetch_add(1u, std::memory_order_relaxed);
+            IncMainCounter(g_midtick_blocked);
             return 0u;
         }
         ClearMidTickTscFastPath();
@@ -360,7 +372,7 @@ void __fastcall DetourPumpMidTickFrame(void* a1, void* a2) {
         const double now_ms = g_gov.NowMs();
         MaybeCalibrateTsc(now_ms);
         if (ShouldSkipMidTickVisualFrame(now_ms)) {
-            g_midtick_blocked.fetch_add(1u, std::memory_order_relaxed);
+            IncMainCounter(g_midtick_blocked);
             return;
         }
     }
@@ -551,6 +563,11 @@ bool HookFrameRva(const char* name, uintptr_t host_base, uint32_t rva, uint8_t n
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg                   = cfg;
+    if (g_cfg.fg_speed5_midtick_render_ms < 16.0) {
+        g_cfg.fg_speed5_midtick_render_ms = 16.0;
+    } else if (g_cfg.fg_speed5_midtick_render_ms > 250.0) {
+        g_cfg.fg_speed5_midtick_render_ms = 250.0;
+    }
     g_decouple_hooks        = 0u;
     g_fastfwd_render_hooked = false;
     ResolveUser32Helpers();

@@ -29,6 +29,8 @@ using FnPhysfsOpenRead    = void*(__fastcall*)(const char* fname);
 using FnPhysfsDelete      = int(__fastcall*)(const char* fname);
 using FnPhysfsStat        = int(__fastcall*)(const char* fname, void* st);
 using FnPhysfsExists      = int(__fastcall*)(const char* fname);
+using FnPhysfsDeinit      = int(__fastcall*)();
+using FnExitProcess       = void(WINAPI*)(UINT);
 
 struct SpoolWriteHandle {
     std::wstring         target_path;
@@ -63,6 +65,8 @@ FnPhysfsOpenRead    g_orig_open_read   = nullptr;
 FnPhysfsDelete      g_orig_delete      = nullptr;
 FnPhysfsStat        g_orig_stat        = nullptr;
 FnPhysfsExists      g_orig_exists      = nullptr;
+FnPhysfsDeinit      g_orig_deinit      = nullptr;
+std::atomic<FnExitProcess> g_orig_exit_process{nullptr};
 
 inline char ToLowerAscii(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
@@ -252,6 +256,25 @@ int __fastcall DetourExists(const char* fname) {
     return g_orig_exists(fname);
 }
 
+int __fastcall DetourDeinit() {
+    if (g_pending_commits.load(std::memory_order_acquire) != 0u) {
+        FlushSaveBarrier();
+    }
+    return g_orig_deinit ? g_orig_deinit() : 1;
+}
+
+void WINAPI DetourExitProcess(UINT uExitCode) {
+    if (g_pending_commits.load(std::memory_order_acquire) != 0u) {
+        FlushSaveBarrier();
+    }
+    const FnExitProcess orig = g_orig_exit_process.load(std::memory_order_acquire);
+    if (orig) {
+        orig(uExitCode);
+    } else {
+        ::ExitProcess(uExitCode);
+    }
+}
+
 template <typename FnT>
 bool HookExport(void* target, const char* name, void* detour, FnT& out_orig) {
     if (!target || !detour) return false;
@@ -343,6 +366,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     void* p_delete      = resolve_exp("PHYSFS_delete");
     void* p_stat        = resolve_exp("PHYSFS_stat");
     void* p_exists      = resolve_exp("PHYSFS_exists");
+    void* p_deinit      = resolve_exp("PHYSFS_deinit");
 
     if (!p_open_write || !p_write_bytes || !p_close || !p_get_wdir ||
         !p_tell || !p_seek || !p_file_length || !p_flush) {
@@ -371,6 +395,24 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     if (HookExport(p_delete,    "STELLARIS_PHYSFS_delete_bar",   reinterpret_cast<void*>(&DetourDelete),   g_orig_delete))    ++hooked;
     if (HookExport(p_stat,      "STELLARIS_PHYSFS_stat_bar",     reinterpret_cast<void*>(&DetourStat),     g_orig_stat))      ++hooked;
     if (HookExport(p_exists,    "STELLARIS_PHYSFS_exists_bar",   reinterpret_cast<void*>(&DetourExists),   g_orig_exists))    ++hooked;
+    if (HookExport(p_deinit,    "STELLARIS_PHYSFS_deinit_bar",   reinterpret_cast<void*>(&DetourDeinit),   g_orig_deinit))    ++hooked;
+
+    // ExitProcess IAT barrier so quitting immediately after saving never drops queued commits
+    {
+        const uintptr_t slot = perf_hook::ResolveIatSlotSafe(host_base, "kernel32.dll", "ExitProcess");
+        void* pre = nullptr;
+        if (slot && perf_hook::SafeReadBytes(slot, &pre, sizeof(pre)) && pre) {
+            g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(pre), std::memory_order_release);
+            void* iat_orig = pre;
+            if (perf_hook::InstallIatHook("STELLARIS_IAT_ExitProcess_bar", host_base, "kernel32.dll", "ExitProcess",
+                                          reinterpret_cast<void*>(&DetourExitProcess), &iat_orig, true)) {
+                if (iat_orig) {
+                    g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(iat_orig), std::memory_order_release);
+                }
+                ++hooked;
+            }
+        }
+    }
 
     ckit::vfs::SetSaveGamesBarrierCallback([]() noexcept { FlushSaveBarrier(); });
     g_hooks_installed.store(hooked, std::memory_order_release);

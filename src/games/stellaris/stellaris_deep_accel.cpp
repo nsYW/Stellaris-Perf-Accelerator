@@ -105,8 +105,6 @@ const void* const* g_comp_db_null_tmpl_slot = nullptr;
 bool               g_comp_db_hash_is_mmh3   = false;
 FnPickBestWep      g_orig_pick_best_wep     = nullptr;
 FnPickBestUtil     g_orig_pick_best_util    = nullptr;
-FnShipSetDesign    g_orig_ship_set_design   = nullptr;
-FnCompSetClear     g_orig_compset_clear     = nullptr;
 FnTokGetOrCreate   g_orig_tok_get_or_create = nullptr;
 FnCompEvalAiWeight g_orig_comp_eval_weight  = nullptr;
 FnCompHasPrereqs   g_orig_comp_has_prereqs  = nullptr;
@@ -1201,6 +1199,9 @@ uint8_t __fastcall DetourCanSeeSystem(const uint8_t* country, const uint8_t* sys
         level_ge_3 = true;
     } else {
         const uint8_t* ctype = *reinterpret_cast<const uint8_t* const*>(country + 0x2EE8u + g_country_hi_delta);
+        if (!ctype) {
+            return g_orig_cansee_sys(country, sys, check_vis);
+        }
         if (((*reinterpret_cast<const uint32_t*>(ctype + 0x80u) >> 22u) & 1u) != 0u) {
             level_ge_3 = true;
         } else {
@@ -1213,6 +1214,10 @@ uint8_t __fastcall DetourCanSeeSystem(const uint8_t* country, const uint8_t* sys
             }
             if (!level_ge_3) return 0u;
             if (check_vis != 0u) {
+                const int32_t vis_cap = *reinterpret_cast<const int32_t*>(country + 0x1714u);
+                if (static_cast<int32_t>(sidx) >= vis_cap) {
+                    return g_orig_cansee_sys(country, sys, check_vis);
+                }
                 const uint8_t* vis_arr = *reinterpret_cast<const uint8_t* const*>(country + 0x1708u);
                 return (vis_arr && (vis_arr[sidx] & 2u) != 0u) ? 1u : 0u;
             }
@@ -1223,6 +1228,10 @@ uint8_t __fastcall DetourCanSeeSystem(const uint8_t* country, const uint8_t* sys
     if (!is_sys_valid(sys)) return 0u;
     if (check_vis != 0u) {
         const uint32_t sidx = *reinterpret_cast<const uint32_t*>(sys + 0x08u) & 0xFFFFFFu;
+        const int32_t vis_cap = *reinterpret_cast<const int32_t*>(country + 0x1714u);
+        if (static_cast<int32_t>(sidx) >= vis_cap) {
+            return g_orig_cansee_sys(country, sys, check_vis);
+        }
         const uint8_t* vis_arr = *reinterpret_cast<const uint8_t* const*>(country + 0x1708u);
         return (vis_arr && (vis_arr[sidx] & 2u) != 0u) ? 1u : 0u;
     }
@@ -1245,7 +1254,7 @@ uint8_t __fastcall DetourGetSystemIntelLevel(const uint8_t* country, const uint8
             lvl = 4u;
         } else {
             const uint8_t* ctype = *reinterpret_cast<const uint8_t* const*>(country + 0x2EE8u + g_country_hi_delta);
-            if (((*reinterpret_cast<const uint32_t*>(ctype + 0x80u) >> 22u) & 1u) != 0u) {
+            if (ctype && (((*reinterpret_cast<const uint32_t*>(ctype + 0x80u) >> 22u) & 1u) != 0u)) {
                 lvl = 4u;
             } else {
                 const uintptr_t svt = *reinterpret_cast<const uintptr_t*>(sys);
@@ -1263,6 +1272,7 @@ uint8_t __fastcall DetourGetSystemIntelLevel(const uint8_t* country, const uint8
     }
 
     const uint8_t* ctype = *reinterpret_cast<const uint8_t* const*>(country + 0x2EE8u + g_country_hi_delta);
+    if (!ctype) return lvl;
     if (((*reinterpret_cast<const uint32_t*>(ctype + 0x80u) >> 21u) & 1u) == 0u) {
         return (lvl < 2u) ? 2u : lvl;
     }
@@ -1717,44 +1727,6 @@ __forceinline void UpdateSingleHangarFast(uint8_t* comp,
     if (final_cd != cur_cd) *comp_cd = final_cd;
 }
 
-// Compact 64 KB L1/L2-resident 1-bit-per-ship zero-hangar bitset (524,288 ships)
-constexpr uint32_t kZeroHangarWords    = 8192u;
-constexpr uint32_t kZeroHangarMaxShips = kZeroHangarWords * 64u;
-alignas(64) uint64_t            g_zero_hangar_bits[kZeroHangarWords]{};
-alignas(64) std::atomic<bool>   g_zero_hangar_ready{false};
-
-__forceinline void InvalidateZeroHangarShipId(uint32_t ship_id) noexcept {
-    const uint32_t idx = ship_id & 0xFFFFFFu;
-    if (idx < kZeroHangarMaxShips) {
-        const uint32_t w    = idx >> 6u;
-        const uint64_t mask = 1ULL << (idx & 63u);
-        if ((g_zero_hangar_bits[w] & mask) != 0ULL) {
-            _InterlockedAnd64(reinterpret_cast<volatile long long*>(&g_zero_hangar_bits[w]),
-                              ~static_cast<long long>(mask));
-        }
-    }
-}
-
-void __fastcall DetourShipSetDesign(uint8_t* ship, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
-    if (ship) {
-        InvalidateZeroHangarShipId(*reinterpret_cast<const uint32_t*>(ship + 0x18u));
-    }
-    g_orig_ship_set_design(ship, a2, a3, a4, a5, a6);
-    if (ship) {
-        InvalidateZeroHangarShipId(*reinterpret_cast<const uint32_t*>(ship + 0x18u));
-    }
-}
-
-void __fastcall DetourCompSetClear(uint8_t* comp_set) {
-    if (comp_set) {
-        const uint32_t sid = *reinterpret_cast<const uint32_t*>(comp_set + 0x80u);
-        if (sid != 0xFFFFFFFFu) {
-            InvalidateZeroHangarShipId(sid);
-        }
-    }
-    g_orig_compset_clear(comp_set);
-}
-
 using FnLoop4MidTickCheck = uint8_t(__fastcall*)(void* gamestate, uint8_t force);
 using FnLoop4MidTickDo    = void(__fastcall*)();
 
@@ -1773,14 +1745,8 @@ __declspec(noinline) void RunShipWepHangarSlow(uint8_t* ship,
     const int32_t num_sets = *reinterpret_cast<const int32_t*>(ship + 0xA7Cu);
     if (num_sets <= 0) return;
 
-    const uint32_t ship_id  = *reinterpret_cast<const uint32_t*>(ship + 0x18u);
-    const uint32_t ship_idx = ship_id & 0xFFFFFFu;
-    const bool     use_zh   = g_zero_hangar_ready.load(std::memory_order_relaxed) && (ship_idx < kZeroHangarMaxShips);
-    if (use_zh && (g_zero_hangar_bits[ship_idx >> 6u] & (1ULL << (ship_idx & 63u))) != 0ULL) {
-        return;
-    }
-
-    uint8_t* const* sets = *reinterpret_cast<uint8_t* const* const*>(ship + 0xA70u);
+    const uint32_t ship_id = *reinterpret_cast<const uint32_t*>(ship + 0x18u);
+    uint8_t* const* sets   = *reinterpret_cast<uint8_t* const* const*>(ship + 0xA70u);
     if (!sets) return;
 
     StrikeCraftUpdateCtx ctx{ship, fleet, 0u, {}};
@@ -1788,7 +1754,6 @@ __declspec(noinline) void RunShipWepHangarSlow(uint8_t* ship,
     const uint8_t* const null_sh = g_null_ship_slot ? *g_null_ship_slot : nullptr;
 
     bool           mods_loaded = false;
-    bool           any_hangar  = false;
     ShipHangarMods mods{};
 
     for (int32_t i = 0; i < num_sets; ++i) {
@@ -1799,7 +1764,6 @@ __declspec(noinline) void RunShipWepHangarSlow(uint8_t* ship,
         if (!set) continue;
         const int32_t nh = *reinterpret_cast<const int32_t*>(set + 0x7Cu);
         if (nh <= 0) continue;
-        any_hangar = true;
         uint8_t* const* hangars = *reinterpret_cast<uint8_t* const* const*>(set + 0x70u);
         if (!hangars) continue;
 
@@ -1820,13 +1784,6 @@ __declspec(noinline) void RunShipWepHangarSlow(uint8_t* ship,
             }
         }
     }
-
-    if (!any_hangar && use_zh) {
-        const uint64_t mask = 1ULL << (ship_idx & 63u);
-        _InterlockedOr64(
-            reinterpret_cast<volatile long long*>(&g_zero_hangar_bits[ship_idx >> 6u]),
-            static_cast<long long>(mask));
-    }
 }
 
 __forceinline void RunShipWepHangarWithFleet(uint8_t* ship,
@@ -1835,12 +1792,6 @@ __forceinline void RunShipWepHangarWithFleet(uint8_t* ship,
                                              ShipWepFlatTls& wtls) noexcept {
     if (in_combat) [[unlikely]] {
         RunShipWepHangarSlow(ship, fleet, true, wtls);
-        return;
-    }
-    // Check L1/L2 0-hangar bitset via ship+0x18 (shared cache line with ship+0x20!) BEFORE touching ship+0xA7C
-    const uint32_t ship_idx = (*reinterpret_cast<const uint32_t*>(ship + 0x18u)) & 0xFFFFFFu;
-    if (g_zero_hangar_ready.load(std::memory_order_relaxed) && ship_idx < kZeroHangarMaxShips &&
-        (g_zero_hangar_bits[ship_idx >> 6u] & (1ULL << (ship_idx & 63u))) != 0ULL) [[likely]] {
         return;
     }
     if (*reinterpret_cast<const int32_t*>(ship + 0xA7Cu) > 0) {
@@ -1927,7 +1878,15 @@ void __fastcall DetourShipWepHangar(uint8_t* ship) {
         g_orig_ship_wep_hangar(ship);
         return;
     }
+    if (!valid) return;
+    // Read in_combat live so mid-day combat entry/exit is never stale in wtls
+    const uint8_t* f_810 = *reinterpret_cast<const uint8_t* const*>(fleet + 0x810u);
+    in_combat = (f_810 && *reinterpret_cast<const int32_t*>(f_810 + 0x32Cu) != 0 &&
+                 *reinterpret_cast<const int32_t*>(fleet + 0x7B4u) != 0);
     RunShipWepHangarWithFleet(ship, fleet, in_combat, wtls);
+    if (in_combat) {
+        wtls.last_fleet_id = 0xFFFFFFFFu;
+    }
 }
 
 // Fused 0x002EEA90 Loop 4 single-step fallback (tiny frame: 0 XMM saves, 0 /GS cookie)
@@ -1993,14 +1952,12 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
 
     auto& wtls = t_ship_wep_tls;
     const uint32_t dep_ep       = g_deep_epoch.load(std::memory_order_relaxed);
-    const bool     use_zh       = g_zero_hangar_ready.load(std::memory_order_relaxed);
     const uintptr_t icf_true    = g_icf_ret_true_va;
-    const uint64_t* const zh_bs = g_zero_hangar_bits;
 
-    uint32_t       last_fid       = (wtls.last_fleet_ep == dep_ep) ? wtls.last_fleet_id : 0xFFFFFFFFu;
-    const uint8_t* last_fleet     = (wtls.last_fleet_ep == dep_ep) ? wtls.last_fleet_ptr : nullptr;
-    bool           last_valid     = (wtls.last_fleet_valid != 0u);
-    bool           last_in_combat = (wtls.last_in_combat != 0u);
+    uint32_t       last_fid       = 0xFFFFFFFFu;
+    const uint8_t* last_fleet     = nullptr;
+    bool           last_valid     = false;
+    bool           last_in_combat = false;
 
     int32_t render_countdown = 1; // Fires at idx = 0, 1000, 2000, ...
     int32_t combat_work_cnt  = 0;
@@ -2053,13 +2010,8 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
                             last_fleet = nullptr;
                             ++combat_work_cnt;
                         } else {
-                            // Check 0-hangar bitset via ship+0x18 (same cache line as ship+0x20!) BEFORE ship+0xA7C
-                            const uint32_t ship_idx = (*reinterpret_cast<const uint32_t*>(ship + 0x18u)) & 0xFFFFFFu;
-                            if (!use_zh || ship_idx >= kZeroHangarMaxShips ||
-                                (zh_bs[ship_idx >> 6u] & (1ULL << (ship_idx & 63u))) == 0ULL) [[unlikely]] {
-                                if (*reinterpret_cast<const int32_t*>(ship + 0xA7Cu) > 0) {
-                                    RunShipWepHangarSlow(ship, fleet, false, wtls);
-                                }
+                            if (*reinterpret_cast<const int32_t*>(ship + 0xA7Cu) > 0) {
+                                RunShipWepHangarSlow(ship, fleet, false, wtls);
                             }
                         }
                     }
@@ -2276,6 +2228,8 @@ struct AuraDedupTls {
     static constexpr uint32_t kMask  = kSlots - 1u;
     const void*     last_arr = nullptr;
     int32_t         last_cnt = 0;
+    uint32_t        last_ep  = 0u;
+    uint32_t        last_k0  = 0u;
     uint32_t        cur_gen  = 1u;
     uint32_t        gen[kSlots]{};
     uint32_t        keys[kSlots]{};
@@ -2283,30 +2237,46 @@ struct AuraDedupTls {
 thread_local AuraDedupTls t_aura_dedup;
 
 uint8_t __fastcall HelperAuraArray30Contains(const uint8_t* out_struct, uint32_t ship_id) noexcept {
+    auto& tls = t_aura_dedup;
     const int32_t cnt = *reinterpret_cast<const int32_t*>(out_struct + 0x44u);
-    if (cnt <= 0) return 0u;
+    if (cnt <= 0) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
+        return 0u;
+    }
     const uint32_t* arr = *reinterpret_cast<const uint32_t* const*>(out_struct + 0x38u);
-    if (!arr) return 0u;
+    if (!arr) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
+        return 0u;
+    }
     if (cnt <= 8) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
         for (int32_t i = 0; i < cnt; ++i) {
             if (arr[i] == ship_id) return 1u;
         }
         return 0u;
     }
     if (cnt >= 1024) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
         for (int32_t i = 0; i < cnt; ++i) {
             if (arr[i] == ship_id) return 1u;
         }
         return 0u;
     }
-    auto& tls = t_aura_dedup;
+    const uint32_t cur_ep = g_deep_epoch.load(std::memory_order_relaxed);
+    const uint32_t k0     = arr[0];
     int32_t start = 0;
-    if (arr != tls.last_arr || cnt < tls.last_cnt) {
+    if (cur_ep != tls.last_ep || arr != tls.last_arr || cnt < tls.last_cnt || k0 != tls.last_k0) {
         if (++tls.cur_gen == 0u) {
             std::memset(tls.gen, 0, sizeof(tls.gen));
             tls.cur_gen = 1u;
         }
+        tls.last_ep  = cur_ep;
         tls.last_arr = arr;
+        tls.last_k0  = k0;
         tls.last_cnt = 0;
     } else {
         start = tls.last_cnt;
@@ -2404,7 +2374,7 @@ const Mod9cBitsetSnap* EnsureModField9CBitset(const uint8_t* db, int32_t db_cnt)
 void __fastcall DetourCModCopyScaled(uint8_t* dst, const uint8_t* src, int64_t scale) {
     const uint8_t* db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     const int32_t db_cnt = g_mod_def_cnt_slot ? *g_mod_def_cnt_slot : 0;
-    if (!dst || !src || !db || db_cnt <= 0 || !g_fn_cmod_res_keys || !g_fn_cmod_res_vals) {
+    if (!dst || !src || dst == src || !db || db_cnt <= 0 || !g_fn_cmod_res_keys || !g_fn_cmod_res_vals) {
         g_orig_cmod_copy_scaled(dst, src, scale);
         if (dst) stellaris_lategame::BumpCModMutGen(dst);
         return;
@@ -3622,6 +3592,7 @@ struct SurveyedTls {
     static constexpr uint32_t kMask  = kSlots - 1u;
     const void* last_arr = nullptr;
     int32_t     last_cnt = 0;
+    uint32_t    last_ep  = 0u;
     uint32_t    cur_gen  = 1u;
     uint32_t    gen[kSlots]{};
     uint32_t    keys[kSlots]{};
@@ -3632,40 +3603,49 @@ uint8_t __fastcall HelperSurveyedContains(const uint8_t* country, uint32_t sys_i
     if (!country) return 0u;
     const uint8_t* intel = *reinterpret_cast<const uint8_t* const*>(country + 0x2C88u + g_country_hi_delta);
     if (!intel) return 0u;
+    auto& tls = t_surveyed_tls;
     const int32_t cnt = *reinterpret_cast<const int32_t*>(intel + 0x5Cu);
-    if (cnt <= 0) return 0u;
+    if (cnt <= 0) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
+        return 0u;
+    }
     const uint32_t* arr = *reinterpret_cast<const uint32_t* const*>(intel + 0x50u);
-    if (!arr) return 0u;
+    if (!arr) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
+        return 0u;
+    }
     if (cnt <= 8 || cnt >= 2048) {
+        tls.last_arr = nullptr;
+        tls.last_cnt = 0;
         for (int32_t i = 0; i < cnt; ++i) {
             if (arr[i] == sys_id) return 1u;
         }
         return 0u;
     }
-    auto& tls = t_surveyed_tls;
-    int32_t start = 0;
-    if (arr != tls.last_arr || cnt < tls.last_cnt) {
+    const uint32_t cur_ep = g_deep_epoch.load(std::memory_order_relaxed);
+    if (cur_ep != tls.last_ep || arr != tls.last_arr || cnt != tls.last_cnt) {
         if (++tls.cur_gen == 0u) {
             std::memset(tls.gen, 0, sizeof(tls.gen));
             tls.cur_gen = 1u;
         }
-        tls.last_arr = arr;
-        tls.last_cnt = 0;
-    } else {
-        start = tls.last_cnt;
-    }
-    const uint32_t g = tls.cur_gen;
-    for (int32_t i = start; i < cnt; ++i) {
-        const uint32_t k = arr[i];
-        uint32_t sl = (k * 0x9E3779B1u) & SurveyedTls::kMask;
-        while (tls.gen[sl] == g && tls.keys[sl] != k) {
-            sl = (sl + 1u) & SurveyedTls::kMask;
+        const uint32_t g = tls.cur_gen;
+        for (int32_t i = 0; i < cnt; ++i) {
+            const uint32_t k = arr[i];
+            uint32_t sl = (k * 0x9E3779B1u) & SurveyedTls::kMask;
+            while (tls.gen[sl] == g && tls.keys[sl] != k) {
+                sl = (sl + 1u) & SurveyedTls::kMask;
+            }
+            tls.gen[sl]  = g;
+            tls.keys[sl] = k;
         }
-        tls.gen[sl]  = g;
-        tls.keys[sl] = k;
+        tls.last_ep  = cur_ep;
+        tls.last_arr = arr;
+        tls.last_cnt = cnt;
     }
-    tls.last_cnt = cnt;
 
+    const uint32_t g = tls.cur_gen;
     uint32_t sl = (sys_id * 0x9E3779B1u) & SurveyedTls::kMask;
     while (tls.gen[sl] == g) {
         if (tls.keys[sl] == sys_id) return 1u;
@@ -4654,7 +4634,7 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CShip::UpdateWeaponAndHangarComponents fast-path + 0-hangar table + Loop 2 ship update prefetch
+    // CShip::UpdateWeaponAndHangarComponents stateless fast-path + Loop 2 ship update prefetch
     if (cfg.ship_wep_hangar_fast && g_fleet_pool_slot && g_null_fleet_slot && g_fn_strike_craft_upd) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_ShipWepHangar_Fast", s.rva_ship_wep_hangar_fn, s.near_ship_wep_hangar_fn,
@@ -4662,25 +4642,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
             g_orig_ship_wep_hangar = reinterpret_cast<FnShipWepHangar>(orig);
             g_stats.ship_wep_hooked = true;
             any_ok = true;
-
-            // Install 0-hangar invalidators FIRST before enabling 0-hangar fast-skip table
-            if (s.rva_ship_set_design_fn && s.near_ship_set_design_fn >= 5u &&
-                s.rva_compset_clear_fn && s.near_compset_clear_fn >= 5u) {
-                void* orig_sd = nullptr;
-                void* orig_cc = nullptr;
-                const bool ok_sd = hook_fn("STELLARIS_ShipWepHangar_InvalSetDesign",
-                                           s.rva_ship_set_design_fn, s.near_ship_set_design_fn,
-                                           reinterpret_cast<void*>(&DetourShipSetDesign), &orig_sd);
-                const bool ok_cc = hook_fn("STELLARIS_ShipWepHangar_InvalCompSetClear",
-                                           s.rva_compset_clear_fn, s.near_compset_clear_fn,
-                                           reinterpret_cast<void*>(&DetourCompSetClear), &orig_cc);
-                if (ok_sd) g_orig_ship_set_design = reinterpret_cast<FnShipSetDesign>(orig_sd);
-                if (ok_cc) g_orig_compset_clear   = reinterpret_cast<FnCompSetClear>(orig_cc);
-                if (ok_sd && ok_cc) {
-                    std::memset(g_zero_hangar_bits, 0, sizeof(g_zero_hangar_bits));
-                    g_zero_hangar_ready.store(true, std::memory_order_release);
-                }
-            }
         }
     }
     if (cfg.loop2_ship_prefetch && s.rva_loop2_ship_upd_site && s.rva_loop2_ships_arr_ptr) {
@@ -5014,7 +4975,6 @@ void NotifySessionReset() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_session_reset_gen.fetch_add(1u, std::memory_order_release);
-    std::memset(g_zero_hangar_bits, 0, sizeof(g_zero_hangar_bits));
 
     // Safely reclaim retired snapshot buffers at session teardown (main thread, zero active workers)
     while (g_mod9c_lock.exchange(1u, std::memory_order_acquire) != 0u) _mm_pause();

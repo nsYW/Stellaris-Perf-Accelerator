@@ -7,7 +7,7 @@ struct ThreadPoolConfig {
     bool     task_wait_backoff   = true;
     bool     worker_scout_yield  = true;
     bool     worker_wake_gate    = true;
-    uint32_t worker_spin_hold_us = 20;
+    uint32_t worker_spin_hold_us = 120;
     int32_t  normal_worker_cap   = 0;  // 0 = auto, -1 = disable
     int32_t  low_worker_cap      = 0;  // 0 = auto, -1 = disable
     bool     pin_hybrid_cores    = true;

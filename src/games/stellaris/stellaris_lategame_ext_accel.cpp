@@ -8,6 +8,7 @@
 #include "stellaris_common.h"
 #include "stellaris_deep_accel.h"
 #include "stellaris_engine_accel.h"
+#include "stellaris_lategame_accel.h"
 #include "stellaris_sigs.h"
 #include "stellaris_sim_accel.h"
 
@@ -76,12 +77,6 @@ __forceinline uint64_t GetTechStableEpoch() noexcept {
     const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetDeepEpoch());
     const uint64_t ep = ((e1 & 0x1FFFFFFFULL) << 32u) | e2;
     return ep ? ep : 1ULL;
-}
-
-__forceinline uint64_t GetShipDailyEpoch() noexcept {
-    const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
-    const uint64_t e2 = static_cast<uint64_t>(g_ship_daily_epoch.load(std::memory_order_acquire));
-    return (1ULL << 62u) | ((e1 & 0x3FFFFFFFULL) << 32u) | e2;
 }
 
 uintptr_t g_host_base            = 0u;
@@ -2312,9 +2307,7 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
                 const int32_t     fcnt  = *reinterpret_cast<const int32_t*>(resolved_country + 0x3144u + g_country_hi_delta);
                 const void* const fents = *reinterpret_cast<const void* const*>(resolved_country + 0x3138u + g_country_hi_delta);
                 ship_cache_key = AnyOwnedShipKey{self, fents, cid, fcnt};
-                ship_cache_ep  = fast_const_mod_val
-                    ? GetShipDailyEpoch()
-                    : (GetHostileCacheEpoch() & 0x3FFFFFFFFFFFFFFFULL);
+                ship_cache_ep  = (GetHostileCacheEpoch() & 0x3FFFFFFFFFFFFFFFULL);
                 if (ship_cache_ep == 0ULL) ship_cache_ep = 1ULL;
                 ship_cache_h = SplitMix64(
                     reinterpret_cast<uintptr_t>(self) ^
@@ -3207,10 +3200,16 @@ __forceinline int32_t FindPtr64Sse2Impl(const uint64_t* arr, int32_t count, uint
         const __m128i eq1 = _mm_cmpeq_epi32(v1, v_tgt);
         const int m0 = _mm_movemask_ps(_mm_castsi128_ps(eq0));
         const int m1 = _mm_movemask_ps(_mm_castsi128_ps(eq1));
-        if ((m0 & 0x03) == 0x03) return i;
-        if ((m0 & 0x0C) == 0x0C) return i + 1;
-        if ((m1 & 0x03) == 0x03) return i + 2;
-        if ((m1 & 0x0C) == 0x0C) return i + 3;
+        if ((m0 | m1) != 0) {
+            const int hit0 = m0 & (m0 >> 1) & 0x05;
+            const int hit1 = m1 & (m1 >> 1) & 0x05;
+            if ((hit0 | hit1) != 0) [[unlikely]] {
+                if (hit0 & 0x01) return i;
+                if (hit0 & 0x04) return i + 1;
+                if (hit1 & 0x01) return i + 2;
+                return i + 3;
+            }
+        }
     }
     for (; i + 2 <= count; i += 2) {
         const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
@@ -3880,6 +3879,7 @@ void __fastcall DetourAddModScaled2(uint8_t* dst_mod, const uint8_t* src_mod, in
             }
         }
     }
+    stellaris_lategame::BumpCModMutGen(dst_mod);
 }
 
 int64_t* __fastcall DetourCalcSpeed(const uint8_t* ship_size,

@@ -444,6 +444,7 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool);
 __forceinline void ReleasePooledChildWithDec(uint8_t* ch, uint8_t* pool, LONG dec) noexcept {
     const LONG prev = _InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(ch + 0xB8u), -dec);
     if (prev == dec) {
+        *reinterpret_cast<uint64_t*>(ch + 0xC0u) = 0ULL;
         auto** head = reinterpret_cast<uint8_t**>(pool);
         auto** tail = reinterpret_cast<uint8_t**>(pool + 8u);
         if (*head != nullptr) {
@@ -491,6 +492,7 @@ __declspec(noinline) void FlushAllModClearSlots(ModClearBatchTable& tbl) noexcep
 // a hit increments pending_dec immediately with ZERO dereference of *ch.
 __forceinline bool ProbeModClearBatchHit(ModClearBatchTable& tbl,
                                          uint8_t* ch,
+                                         uint8_t* pool,
                                          uint32_t& out_primary,
                                          int32_t& out_empty_idx) noexcept {
     const uint32_t h = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ch) >> 6u) * 2654435761u);
@@ -500,7 +502,7 @@ __forceinline bool ProbeModClearBatchHit(ModClearBatchTable& tbl,
     for (uint32_t p = 0u; p < ModClearBatchTable::kProbes; ++p) {
         const uint32_t idx = (primary + p) & ModClearBatchTable::kMask;
         auto& sl = tbl.slots[idx];
-        if (sl.ch == ch) {
+        if (sl.ch == ch && sl.pool == pool) {
             ++sl.pending_dec;
             return true;
         }
@@ -535,7 +537,7 @@ __forceinline void InsertModClearBatchMiss(ModClearBatchTable& tbl,
         sl.pending_dec = 1;
         sl.dirty_pos   = tbl.dirty_cnt;
         tbl.dirty[tbl.dirty_cnt++] = static_cast<uint16_t>(primary);
-    } else if (sl.ch == ch) {
+    } else if (sl.ch == ch && sl.pool == pool) {
         ++sl.pending_dec;
     } else {
         ReleasePooledChildWithDec(ch, pool, 1);
@@ -590,7 +592,7 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool) {
             uint8_t* ch = data[i].child;
             uint32_t primary   = 0u;
             int32_t  empty_idx = -1;
-            if (!ProbeModClearBatchHit(*batch_tbl, ch, primary, empty_idx)) {
+            if (!ProbeModClearBatchHit(*batch_tbl, ch, pool, primary, empty_idx)) {
                 const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
                 if (vt == pooled_vt) {
                     InsertModClearBatchMiss(*batch_tbl, ch, pool, primary, empty_idx);
@@ -1906,7 +1908,8 @@ uint8_t __fastcall DetourEventScopeIsValid(const uint8_t* scope) {
         const uint8_t*     memo_ptr  = ptr;
         uint32_t           deep_ep   = 0u;
         uint32_t           mt_ep     = 0u;
-        if (stellaris_deep::IsInReadOnlyParForContext()) {
+        if (stellaris_deep::IsInReadOnlyParForContext() &&
+            g_parfor_mt_epoch.load(std::memory_order_relaxed) != 0u) {
             if (stype == 0x8000000ULL) {
                 memo_ptr = *reinterpret_cast<const uint8_t* const*>(scope + 0x24u);
             }
@@ -3109,7 +3112,7 @@ void __fastcall DetourAddEconScaledMod(void* a1, void* a2, uint32_t mod_id, cons
     if (mod_id == g_add_econ_inv_id) return;
     const int64_t val = GetModValClampedFast(mod_obj, static_cast<int32_t>(mod_id));
     if (val != 0 && scale != 0) {
-        *out_accum += MulDiv1e5Exact(val, scale);
+        *out_accum += stellaris_sim::Mul1e5Exact(val, scale);
     }
     if (tooltip != nullptr && *reinterpret_cast<const uint8_t*>(tooltip + 0x23u) != 0u) {
         g_fn_record_econ_tip(a1, a2, mod_id, mod_obj, scale, val, tooltip);

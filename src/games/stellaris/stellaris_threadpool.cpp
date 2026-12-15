@@ -231,12 +231,20 @@ void __fastcall DetourTaskWait(const void* task) {
         BatchIncCounter(t_wait_fast_hits_acc, 1u, g_wait_fast_hits);
         return;
     }
+    bool in_active_tick = (g_in_daily_tick.load(std::memory_order_relaxed) != 0u);
+    if (!in_active_tick) {
+        const uint64_t now_tsc = __rdtsc();
+        const uint64_t last_w  = g_last_work_tsc.load(std::memory_order_relaxed);
+        if (last_w != 0ULL && now_tsc >= last_w && (now_tsc - last_w) <= g_recent_work_window_tsc) {
+            in_active_tick = true;
+        }
+    }
     eng::waitpkg::WaitByteRangeV2(
         state_ptr,
         2u,
         1u,
         g_tsc_per_us,
-        g_in_daily_tick.load(std::memory_order_relaxed) != 0u,
+        in_active_tick,
         g_has_waitpkg,
         nullptr,
         nullptr,
@@ -289,7 +297,6 @@ void __fastcall DetourTaskGroupWaitAll(uint8_t* group) {
         return;
     }
 
-    const uint64_t help_slice_tsc = g_tsc_per_us * 25ULL; // 25 us slice before re-scanning for newly-unlocked DAG tasks
     for (int32_t i = 0; i < cnt; ++i) {
         uint8_t* const node = nodes[i];
         uint8_t* const task = *reinterpret_cast<uint8_t* const volatile*>(node + 0x70u);
@@ -341,7 +348,10 @@ void __fastcall DetourTaskGroupWaitAll(uint8_t* group) {
                             continue;
                         }
                         ++empty_scans;
-                        const uint64_t deadline = __rdtsc() + help_slice_tsc;
+                        const uint64_t slice_us = (empty_scans <= 1u) ? 25ULL
+                                                : (empty_scans == 2u) ? 100ULL
+                                                                      : 250ULL;
+                        const uint64_t deadline = __rdtsc() + g_tsc_per_us * slice_us;
                         while (static_cast<uint8_t>(*state_ptr - 2u) > 1u && __rdtsc() < deadline) {
                             if (g_has_waitpkg) {
                                 _umonitor(const_cast<uint8_t*>(state_ptr));
@@ -464,7 +474,8 @@ __forceinline bool TryFastPopOnce(uint8_t* lane,
         int32_t other_scouts = *reinterpret_cast<const volatile int32_t*>(lane + g_off_lane_scouting) - (in_hold ? 1 : 0);
         if (other_scouts < 0) other_scouts = 0;
         if (rem > other_scouts && HasSleepingWorker(lane)) {
-            g_fn_worker_wake(lane, 0);
+            const int32_t wake_all = (rem >= 2 && other_scouts == 0) ? 1 : 0;
+            g_fn_worker_wake(lane, wake_all);
         }
     }
     return true;
@@ -504,22 +515,33 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         return 1u;
     }
 
-    // Cap concurrent scouts per lane to 1 and mirror in [lane + g_off_lane_scouting]
-    // so peers enter OS sleep instead of spin-burning on [lane+0xC0].
+    // On non-WAITPKG CPUs cap scouts to 1 to avoid PAUSE burn; on WAITPKG CPUs keep up to 4
+    // (or min(norm_clamped, 6) on the normal lane during active ticks) warm in low-power C0.2.
     const auto* lane_active_ptr = reinterpret_cast<const volatile int32_t*>(lane + 0x80u);
     if (g_cfg.worker_spin_hold_us > 0u && global_q && *stop_flag != 2u) {
         const uint64_t enter_tsc = __rdtsc();
         auto is_hot = [&](uint64_t ts) noexcept -> bool {
-            return (g_in_daily_tick.load(std::memory_order_relaxed) != 0u) ||
-                   (ts >= t_last_work_tsc && (ts - t_last_work_tsc) <= g_recent_work_window_tsc);
+            if (g_in_daily_tick.load(std::memory_order_relaxed) != 0u) return true;
+            if (ts >= t_last_work_tsc && (ts - t_last_work_tsc) <= g_recent_work_window_tsc) return true;
+            const uint64_t gw = g_last_work_tsc.load(std::memory_order_relaxed);
+            return gw != 0ULL && ts >= gw && (ts - gw) <= g_recent_work_window_tsc;
         };
         int32_t lane_active = *lane_active_ptr;
         bool    hot         = is_hot(enter_tsc);
+        int32_t max_scouts  = kMaxLaneScouts;
+        if (g_has_waitpkg) {
+            if (hot && idx == 1u) {
+                const int32_t norm = g_norm_clamped.load(std::memory_order_relaxed);
+                max_scouts = (norm > 0) ? std::min<int32_t>(norm, 6) : 4;
+            } else {
+                max_scouts = 4;
+            }
+        }
         if ((hot || lane_active > 0) &&
-            g_lane_holding[idx].count.load(std::memory_order_relaxed) < kMaxLaneScouts) {
+            g_lane_holding[idx].count.load(std::memory_order_relaxed) < max_scouts) {
             auto* lane_scouting = reinterpret_cast<volatile long*>(lane + g_off_lane_scouting);
             LaneHoldGuard guard;
-            if (guard.TryAcquire(g_lane_holding[idx].count, lane_scouting, kMaxLaneScouts)) {
+            if (guard.TryAcquire(g_lane_holding[idx].count, lane_scouting, max_scouts)) {
                 thread_local algo_core::AdaptiveSpinController t_spin_ctrl{};
                 const uint64_t hard_cap_tsc    = (g_spin_hold_perf_tsc > 0ULL)
                                                      ? g_spin_hold_perf_tsc
@@ -574,9 +596,12 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                                 continue;
                             }
                             const uint64_t next_dl = now_tsc + chunk25_tsc;
-                            const uint64_t dl = (static_cast<int64_t>(next_dl - fast_phase_end) > 0)
-                                                    ? fast_phase_end
-                                                    : next_dl;
+                            uint64_t dl = (static_cast<int64_t>(next_dl - fast_phase_end) > 0)
+                                              ? fast_phase_end
+                                              : next_dl;
+                            if (static_cast<int64_t>(dl - spin_deadline) > 0) {
+                                dl = spin_deadline;
+                            }
                             (void)_umwait(0u /* C0.2 */, dl);
                         } else {
                             for (int p = 0; p < 8; ++p) {
@@ -590,7 +615,11 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                             if (HasQueuedItems(local_head, local_tail) || HasQueuedItems(glob_head, glob_tail)) {
                                 continue;
                             }
-                            (void)_umwait(0u /* C0.2 */, now_tsc + chunk100_tsc);
+                            const uint64_t next_dl = now_tsc + chunk100_tsc;
+                            const uint64_t dl = (static_cast<int64_t>(next_dl - spin_deadline) > 0)
+                                                    ? spin_deadline
+                                                    : next_dl;
+                            (void)_umwait(0u /* C0.2 */, dl);
                         } else {
                             for (int p = 0; p < 16; ++p) {
                                 _mm_pause();
@@ -713,7 +742,7 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     g_spin_hold_perf_tsc          = (cfg.worker_spin_hold_us > 0u)
                                         ? (static_cast<uint64_t>(cfg.worker_spin_hold_us) * g_tsc_per_us)
                                         : 0ULL;
-    g_recent_work_window_tsc      = 2000ULL * g_tsc_per_us;
+    g_recent_work_window_tsc      = 5000ULL * g_tsc_per_us;
     g_last_work_update_stride_tsc = 250ULL * g_tsc_per_us;
 
     bool any_ok = false;
@@ -810,6 +839,9 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
 
 void SetDailyTickActive(bool active) noexcept {
     g_in_daily_tick.store(active ? 1u : 0u, std::memory_order_release);
+    if (!active) {
+        g_last_work_tsc.store(__rdtsc(), std::memory_order_relaxed);
+    }
 }
 
 bool IsCurrentThreadECoreWorker() noexcept {

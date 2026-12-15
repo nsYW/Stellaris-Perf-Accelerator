@@ -2556,11 +2556,12 @@ uint8_t __fastcall DetourCbPotential(const uint8_t* cb, void* scope) noexcept {
                          ? *reinterpret_cast<const uint32_t*>(sc + 0x10u) : 0xFFFFFFFFu;
     const bool outer_hit = (t_cb_outer.valid != 0u && t_cb_outer.cb == cb &&
                             t_cb_outer.country_id == cid &&
-                            t_cb_outer.epoch == stellaris_deep::GetDeepEpoch());
+                            t_cb_outer.epoch == stellaris_deep::GetDeepEpoch() &&
+                            stellaris_deep::IsInReadOnlyParForContext());
     if (outer_hit && t_cb_outer.pot_all_a != 0u) return 1u;
 
     const uint8_t* trig = cb + 0x80u;
-    if (outer_hit && stellaris_deep::IsInReadOnlyParForContext()) {
+    if (outer_hit) {
         if (const BilinearPlan* plan = GetOrBuildBilinearPlan(trig)) {
             return EvalCbTriggerRemainingOrdered(cb, 0u, trig, plan, t_cb_outer.pot_prefix, scope) ? 1u : 0u;
         }
@@ -2578,11 +2579,12 @@ uint8_t __fastcall DetourCbIsValid(const uint8_t* cb, void* scope) noexcept {
                          ? *reinterpret_cast<const uint32_t*>(sc + 0x10u) : 0xFFFFFFFFu;
     const bool outer_hit = (t_cb_outer.valid != 0u && t_cb_outer.cb == cb &&
                             t_cb_outer.country_id == cid &&
-                            t_cb_outer.epoch == stellaris_deep::GetDeepEpoch());
+                            t_cb_outer.epoch == stellaris_deep::GetDeepEpoch() &&
+                            stellaris_deep::IsInReadOnlyParForContext());
     if (outer_hit && t_cb_outer.val_all_a != 0u) return 1u;
 
     const uint8_t* trig = cb + 0x158u;
-    if (outer_hit && stellaris_deep::IsInReadOnlyParForContext()) {
+    if (outer_hit) {
         if (const BilinearPlan* plan = GetOrBuildBilinearPlan(trig)) {
             return EvalCbTriggerRemainingOrdered(cb, 1u, trig, plan, t_cb_outer.val_prefix, scope) ? 1u : 0u;
         }
@@ -6754,6 +6756,7 @@ __declspec(noinline) static bool TryResolveDynFlagScopeCold(const uint8_t* link,
     LightEventScope tmp;
     uint8_t* const tb = tmp.bytes();
     if (!TryResolveScopeLinkFast(link, tb, scope)) return false;
+    if (*reinterpret_cast<const uint64_t*>(tb + 0x1Cu) != 0ULL) return false;
     const uint8_t valid = FastScopeIsValidInline(tb);
     target_type   = *reinterpret_cast<const uint64_t*>(tb + 0x08u);
     target_obj_id = *reinterpret_cast<const uint32_t*>(tb + 0x10u);
@@ -6789,6 +6792,9 @@ uint16_t* __fastcall DetourResolveDynFlag(uint16_t* out_id,
     const uint8_t* dptr    = nullptr;
     bool scope_valid       = false;
     if (TryExtractScopeIdentityFast(link, scope, target_type, target_obj_id, dptr)) {
+        if (dptr != nullptr) {
+            return g_orig_resolve_dyn_flag(out_id, scope, link, prefix, err_ctx, log_err);
+        }
         bool handled = false;
         const uint8_t v = FastScopeIdentityIsValid(target_type, target_obj_id, dptr, handled);
         if (handled) {
@@ -8656,8 +8662,10 @@ uintptr_t     g_addr_owner_a_fn    = 0u;
 uintptr_t     g_addr_owner_b_fn    = 0u;
 
 struct KnownObjTlsTable {
-    const uint8_t*       country = nullptr;
-    uint32_t             depth   = 0u;
+    const uint8_t*       country   = nullptr;
+    const uint8_t*       snap_data = nullptr;
+    int32_t              snap_cnt  = 0;
+    uint32_t             depth     = 0u;
     uint32_t             cap[3]{0u, 0u, 0u};
     std::vector<uint64_t> present[3];
     std::vector<uint64_t> collide[3];
@@ -8740,7 +8748,9 @@ void BuildKnownObjTls(const uint8_t* country) noexcept {
             }
         }
     }
-    t.country = country;
+    t.country   = country;
+    t.snap_data = data;
+    t.snap_cnt  = cnt;
 }
 
 void __fastcall DetourUpdSysIntel(uint8_t* country) noexcept {
@@ -8798,8 +8808,13 @@ uint8_t __fastcall DetourHasKnownObj(const uint8_t* country, const uint8_t* obj)
     else if (ty == 2) id = *reinterpret_cast<const uint32_t*>(obj - 0x28u);
 
     // 3. O(1) L1 bitset + top_gen lookup when active inside UpdateSystemIntel
+    // Verify backing array (data, cnt) has not grown/reallocated mid-call before trusting snapshot!
+    const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(country + 0x1E18u);
+    const int32_t  cnt  = *reinterpret_cast<const int32_t*>(country + 0x1E24u);
     const KnownObjTlsTable& t = t_known_obj;
-    if (t.depth > 0u && t.country == country && static_cast<uint32_t>(ty) < 3u) {
+    if (t.depth > 0u && t.country == country &&
+        cnt == t.snap_cnt && data == t.snap_data &&
+        static_cast<uint32_t>(ty) < 3u) {
         const uint32_t idx = id & 0xFFFFFFu;
         if (idx >= t.cap[ty]) return 0u;
         const size_t   w   = idx >> 6;
@@ -8811,8 +8826,6 @@ uint8_t __fastcall DetourHasKnownObj(const uint8_t* country, const uint8_t* obj)
     }
 
     // 4. Branchless 64-bit key lower_bound fallback
-    const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(country + 0x1E18u);
-    const int32_t  cnt  = *reinterpret_cast<const int32_t*>(country + 0x1E24u);
     return BinarySearchKnownObjBranchless(data, cnt, ty, id);
 }
 
@@ -9672,14 +9685,16 @@ int32_t __fastcall DetourSpyGetInfilLevel(const uint8_t* spynet, void* tooltip) 
         // Complete exact level calculation + GetMaxInfil clamp (ZERO duplicate ApplySpynetMod call!)
         if (g_infil_step_cost_ptr != nullptr && g_fn_spy_get_max_infil != nullptr) {
             const int64_t step = *g_infil_step_cost_ptr;
-            int32_t lvl = 0;
-            do {
-                val  -= cost;
-                cost += step;
-                ++lvl;
-            } while (val - cost > 0);
-            const int32_t max_infil = g_fn_spy_get_max_infil(spynet, spynet + 0xE8u, nullptr);
-            return (max_infil < lvl) ? max_infil : lvl;
+            if (step > 0) {
+                int32_t lvl = 0;
+                do {
+                    val  -= cost;
+                    cost += step;
+                    ++lvl;
+                } while (val - cost > 0);
+                const int32_t max_infil = g_fn_spy_get_max_infil(spynet, spynet + 0xE8u, nullptr);
+                return (max_infil < lvl) ? max_infil : lvl;
+            }
         }
     }
     return g_orig_spy_get_infil_level(spynet, tooltip);

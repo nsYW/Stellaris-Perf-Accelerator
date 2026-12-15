@@ -216,6 +216,7 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
     const uint8_t* const mgr_arr = mgr ? *reinterpret_cast<const uint8_t* const*>(mgr + 0x08u) : nullptr;
 
     uint32_t surviving_union = 0u;
+    uint32_t local_cutoffs   = 0u;
     uint8_t* cur = entries;
     while (cur < end_ptr) {
         if (cur[0] == 0u) {
@@ -241,7 +242,7 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
                     dep_eff_mask = (dep_allow == 0u) ? 0xFFFFFFFFu : dep_allow;
                     if (dep_allow != 0u && mask != 0xFFFFFFFFu && (dep_allow & mask) == 0u) {
                         should_remove = false;
-                        g_modnode_scope_early_cutoffs.fetch_add(1u, std::memory_order_relaxed);
+                        ++local_cutoffs;
                     } else {
                         should_remove = (g_fn_modnode_mark_rec(dep, mask) != 0u);
                     }
@@ -266,6 +267,10 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
         }
         surviving_union |= dep_eff_mask;
         cur += 8;
+    }
+
+    if (local_cutoffs != 0u) {
+        g_modnode_scope_early_cutoffs.fetch_add(local_cutoffs, std::memory_order_relaxed);
     }
 
     pms.parent_id  = parent_id;
@@ -586,6 +591,7 @@ void __fastcall DetourEventScopeAssign(uint8_t* dst, const uint8_t* src) {
         if (stype == 0x8000000ULL) {
             *reinterpret_cast<uint32_t*>(dst + 0x10u) = 0u;
             *reinterpret_cast<uint64_t*>(dst + 0x14u) = 0ULL;
+            *reinterpret_cast<uint64_t*>(dst + 0x1Cu) = 0ULL;
             *reinterpret_cast<uint64_t*>(dst + 0x24u) = *reinterpret_cast<const uint64_t*>(src + 0x24u);
         } else {
             const uint64_t sptr = *reinterpret_cast<const uint64_t*>(src + 0x1Cu);

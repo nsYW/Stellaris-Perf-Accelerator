@@ -5364,6 +5364,8 @@ void __fastcall DetourCountryUpdatePolicies(uint8_t* country) noexcept {
         if (found) {
             if (!eval_policy_potential(pol)) {
                 PushPdxPtrArrayExact(country + 0x1B0u, pol);
+            } else if (!found_opt) {
+                PushPdxPtrArrayExact(country + 0x198u, pol);
             } else {
                 const uintptr_t ovt = *reinterpret_cast<const uintptr_t*>(found_opt);
                 if ((*reinterpret_cast<const FnOptValidVcall*>(ovt + 0x38u))(found_opt) == 0u ||
@@ -6458,6 +6460,7 @@ struct U10AcceptedSpSet {
 
     __forceinline bool Contains(const uint8_t* ptr) const noexcept { return set->Contains(ptr); }
     __forceinline bool Insert(const uint8_t* ptr) noexcept { return set->Insert(ptr); }
+    __forceinline size_t Size() const noexcept { return set ? set->Size() : 0u; }
 };
 
 struct U10RejectedPairSet {
@@ -6508,9 +6511,10 @@ void __fastcall DetourCollectColonizableSp(const uint8_t* country, uint8_t* out_
     const uint8_t* null_planet = *reinterpret_cast<const uint8_t* const*>(g_u10_null_planet_slot);
     g_u10_fn_collect_planets(country, &planets_arr, null_planet);
 
-    const uint8_t* game_rules = *reinterpret_cast<const uint8_t* const*>(g_u10_gamerules_slot);
-    const int32_t  pl_cnt     = planets_arr.size;
-    const uint32_t* pl_data   = planets_arr.data;
+    const uint8_t* game_rules  = *reinterpret_cast<const uint8_t* const*>(g_u10_gamerules_slot);
+    const int32_t  pl_cnt      = planets_arr.size;
+    const uint32_t* pl_data    = planets_arr.data;
+    const int32_t  init_out_sz = *reinterpret_cast<const int32_t*>(out_pg_arr + 0x14u);
 
     for (int32_t pi = 0; pi < pl_cnt; ++pi) {
         const uint8_t* planet = LookupPoolObject(g_u10_planet_pool_slot, g_u10_null_planet_slot, pl_data[pi], 0x10u);
@@ -6525,8 +6529,8 @@ void __fastcall DetourCollectColonizableSp(const uint8_t* country, uint8_t* out_
         const uintptr_t sc_vt = *reinterpret_cast<const uintptr_t*>(sc_obj);
         const uint32_t* owner_h_ptr = (*reinterpret_cast<const FnU10GetOwnerHandle*>(sc_vt + 0x58u))(sc_obj, &tmp_owner_h);
         const uint8_t* owner  = LookupPoolObject(g_u10_country_pool_slot, g_u10_null_country_slot, *owner_h_ptr, 0x20u);
-        const uint8_t* ctype  = *reinterpret_cast<const uint8_t* const*>(owner + 0x2EE8u + g_country_hi_delta);
-        const bool bypass     = ((*reinterpret_cast<const uint8_t*>(ctype + 0x80u)) & 1u) != 0u;
+        const uint8_t* ctype  = owner ? *reinterpret_cast<const uint8_t* const*>(owner + 0x2EE8u + g_country_hi_delta) : nullptr;
+        const bool bypass     = (ctype != nullptr) && (((*reinterpret_cast<const uint8_t*>(ctype + 0x80u)) & 1u) != 0u);
 
         const uint32_t* pg_handles = *reinterpret_cast<const uint32_t* const*>(planet + 0x20u);
         for (int32_t gi = 0; gi < pg_cnt; ++gi) {
@@ -6546,6 +6550,15 @@ void __fastcall DetourCollectColonizableSp(const uint8_t* country, uint8_t* out_
                 }
             }
 
+            if (t_col_accepted_sp.Size() >= 4096u) {
+                *reinterpret_cast<int32_t*>(out_pg_arr + 0x14u) = init_out_sz;
+                if (planets_arr.data) {
+                    g_u10_fn_crt_delete(planets_arr.data);
+                }
+                t_col_in_use = false;
+                g_orig_collect_col_sp(country, out_pg_arr);
+                return;
+            }
             t_col_accepted_sp.Insert(sp);
             g_u10_fn_pg_arr_push(out_pg_arr, &pg_h);
         }
@@ -6722,10 +6735,13 @@ int64_t* __fastcall DetourPopCalcHappiness(const uint8_t* pop_group,
         g_u10_happy_sp_pool_slot != 0u) {
         const uint8_t* db = *reinterpret_cast<const uint8_t* const*>(g_u10_mod_def_db_slot);
         if (db) {
-            const uint32_t sp_h = *reinterpret_cast<const uint32_t*>(pop_group + 0x198u);
-            const uint8_t* sp = LookupPoolObject(g_u10_happy_sp_pool_slot, g_u10_happy_null_sp_slot, sp_h, 0x10u);
-            const uint8_t* sp_cls = *reinterpret_cast<const uint8_t* const*>(sp + 0x18u);
-            const uint8_t* arch   = *reinterpret_cast<const uint8_t* const*>(sp_cls + 0x1D8u);
+            const uint32_t sp_h   = *reinterpret_cast<const uint32_t*>(pop_group + 0x198u);
+            const uint8_t* sp     = LookupPoolObject(g_u10_happy_sp_pool_slot, g_u10_happy_null_sp_slot, sp_h, 0x10u);
+            const uint8_t* sp_cls = sp ? *reinterpret_cast<const uint8_t* const*>(sp + 0x18u) : nullptr;
+            const uint8_t* arch   = sp_cls ? *reinterpret_cast<const uint8_t* const*>(sp_cls + 0x1D8u) : nullptr;
+            if (!arch) {
+                return g_orig_pop_calc_happiness(pop_group, out_val, r8_mod, tooltip);
+            }
             const bool has_arch   = (*reinterpret_cast<const uint8_t*>(arch + 0x261u) != 0u);
             const int32_t arch_id = has_arch ? *reinterpret_cast<const int32_t*>(arch + 0x1E8u) : -1;
 
@@ -12661,34 +12677,9 @@ uint8_t __fastcall DetourDiploActTrig(const uint8_t* action,
     return res;
 }
 
-// CAIManager::ParallelUpdate (0x00C93650) LPT Scheduling (Empirical EMA + Cadence Timers)
+// CAIManager::ParallelUpdate (0x00C93650) Deterministic LPT Scheduling (Cadence Timers + Empire Size)
 // Mid-function stub at `mov [rbp+0x40], rdi; cmp byte ptr [rip+disp32], 0` -> zero double-hook!
-using FnCountryAiParUpd = uint8_t(__fastcall*)(uint8_t* ai);
-
-const uint8_t* const*             g_ai_lpt_country_pool_slot = nullptr;
-FnCountryAiParUpd                 g_orig_country_ai_par_upd  = nullptr;
-alignas(64) std::atomic<uint32_t> g_ai_ema_cycles[4096][2]{};
-
-uint8_t __fastcall DetourCountryAiParUpd(uint8_t* ai) noexcept {
-    if (!ai) return g_orig_country_ai_par_upd(ai);
-    // Read country_id and cadence timers BEFORE orig (orig decrements/resets timers!)
-    const uint32_t cid      = *reinterpret_cast<const uint32_t*>(ai + 0x328u);
-    const bool     is_heavy = (*reinterpret_cast<const int32_t*>(ai + 0x334u) <= 1) ||
-                              (*reinterpret_cast<const int32_t*>(ai + 0x338u) <= 1) ||
-                              (*reinterpret_cast<const int32_t*>(ai + 0x33Cu) <= 1);
-    const uint64_t t0       = __rdtsc();
-    const uint8_t  ret      = g_orig_country_ai_par_upd(ai);
-    const uint64_t dt       = __rdtsc() - t0;
-    const uint64_t scaled   = (dt >> 6u) + 1u;
-    const uint32_t sample   = (scaled > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(scaled);
-    auto&          slot     = g_ai_ema_cycles[cid & 4095u][is_heavy ? 1u : 0u];
-    const uint32_t prev     = slot.load(std::memory_order_relaxed);
-    const uint32_t next     = (prev == 0u)
-        ? sample
-        : static_cast<uint32_t>((static_cast<uint64_t>(prev) * 3u + static_cast<uint64_t>(sample)) >> 2u);
-    slot.store(next ? next : 1u, std::memory_order_relaxed);
-    return ret;
-}
+const uint8_t* const* g_ai_lpt_country_pool_slot = nullptr;
 
 struct AiLptEntry {
     void*    ai_ptr;
@@ -12722,28 +12713,22 @@ void* const* __fastcall PrepareAiLptSchedule(void* const* orig_arr, int32_t coun
             const bool     do_weekly  = (*reinterpret_cast<const int32_t*>(ai + 0x334u) <= 1);
             const bool     do_monthly = (*reinterpret_cast<const int32_t*>(ai + 0x338u) <= 1);
             const bool     do_yearly  = (*reinterpret_cast<const int32_t*>(ai + 0x33Cu) <= 1);
-            const bool     is_heavy   = do_weekly || do_monthly || do_yearly;
-            const uint32_t ema        = g_ai_ema_cycles[cid & 4095u][is_heavy ? 1u : 0u].load(std::memory_order_relaxed);
-            if (ema != 0u) {
-                weight = ema;
-            } else {
-                uint32_t base_size = 1u;
-                const int32_t active_mods = *reinterpret_cast<const int32_t*>(ai + 0x354u);
-                if (active_mods > 0) base_size += static_cast<uint32_t>(active_mods) * 4u;
-                const uint32_t idx = cid & 0xFFFFFFu;
-                if (idx < pool_cnt) {
-                    const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(pool_arr + static_cast<size_t>(idx) * 16u + 8u);
-                    if (c && *reinterpret_cast<const uint32_t*>(c + 0x20u) == cid) {
-                        // Verified 0x00CF9449: true owned-planet count at c + 0x3464 + g_country_hi_delta (0x34A4 on v4.6.2)
-                        const int32_t planets = *reinterpret_cast<const int32_t*>(c + 0x3464u + g_country_hi_delta);
-                        const int32_t fleets  = *reinterpret_cast<const int32_t*>(c + 0x1F84u);
-                        if (planets > 0) base_size += static_cast<uint32_t>(planets) * 16u;
-                        if (fleets > 0)  base_size += static_cast<uint32_t>(fleets);
-                    }
+            uint32_t base_size = 1u;
+            const int32_t active_mods = *reinterpret_cast<const int32_t*>(ai + 0x354u);
+            if (active_mods > 0) base_size += static_cast<uint32_t>(active_mods) * 4u;
+            const uint32_t idx = cid & 0xFFFFFFu;
+            if (idx < pool_cnt) {
+                const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(pool_arr + static_cast<size_t>(idx) * 16u + 8u);
+                if (c && *reinterpret_cast<const uint32_t*>(c + 0x20u) == cid) {
+                    // Verified 0x00CF9449: true owned-planet count at c + 0x3464 + g_country_hi_delta (0x34A4 on v4.6.2)
+                    const int32_t planets = *reinterpret_cast<const int32_t*>(c + 0x3464u + g_country_hi_delta);
+                    const int32_t fleets  = *reinterpret_cast<const int32_t*>(c + 0x1F84u);
+                    if (planets > 0) base_size += static_cast<uint32_t>(planets) * 16u;
+                    if (fleets > 0)  base_size += static_cast<uint32_t>(fleets);
                 }
-                const uint32_t mult = 1u + (do_weekly ? 8u : 0u) + (do_monthly ? 4u : 0u) + (do_yearly ? 4u : 0u);
-                weight = base_size * mult;
             }
+            const uint32_t mult = 1u + (do_weekly ? 8u : 0u) + (do_monthly ? 4u : 0u) + (do_yearly ? 4u : 0u);
+            weight = base_size * mult;
         }
         g_ai_lpt_entries[i] = AiLptEntry{ orig_arr[i], weight, static_cast<uint32_t>(i) };
     }
@@ -12898,16 +12883,6 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
             }
         }
     }
-
-    // CCountryAI::ParallelUpdate (0x01CC10F0) empirical cycle EMA for AI-LPT scheduling
-    if (sigs.rva_country_ai_par_upd_fn && sigs.near_country_ai_par_upd_fn >= 5u) {
-        HookFn("Ultra.CountryAiParUpdEma",
-               host_base,
-               sigs.rva_country_ai_par_upd_fn,
-               sigs.near_country_ai_par_upd_fn,
-               reinterpret_cast<void*>(&DetourCountryAiParUpd),
-               reinterpret_cast<void**>(&g_orig_country_ai_par_upd));
-    }
 }
 
 } // anonymous namespace
@@ -13022,10 +12997,6 @@ void NotifySessionReset() noexcept {
     AcquireSRWLockExclusive(&g_sdf_region_cache.lock);
     g_sdf_region_cache.cache.ClearUnlocked();
     ReleaseSRWLockExclusive(&g_sdf_region_cache.lock);
-    for (uint32_t i = 0u; i < 4096u; ++i) {
-        g_ai_ema_cycles[i][0].store(0u, std::memory_order_relaxed);
-        g_ai_ema_cycles[i][1].store(0u, std::memory_order_relaxed);
-    }
     ResetT123SessionState();
 }
 
