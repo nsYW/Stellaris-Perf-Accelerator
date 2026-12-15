@@ -80,11 +80,11 @@ def make_chart1(lang: str, out_path: pathlib.Path) -> None:
         ["10.22-Yr Wall Time\n(3,679 Days)", "Main Gameplay CPU\n(Phase 1)", "Main Total CPU\n(Boot + Gameplay)"]
     )
     off1 = [1120.7, 722.7, 797.9]
-    on1 = [285.3, 194.4, 252.0]
+    on1 = [261.3, 170.4, 228.0]
     badges1 = (
-        ["3.93x (-74.5%)", "3.72x (-73.1%)", "3.17x (-68.4%)"]
+        ["4.29x (-76.7%)", "4.24x (-76.4%)", "3.50x (-71.4%)"]
         if zh else
-        ["3.93x (-74.5%)", "3.72x (-73.1%)", "3.17x (-68.4%)"]
+        ["4.29x (-76.7%)", "4.24x (-76.4%)", "3.50x (-71.4%)"]
     )
 
     x = np.arange(len(labels1))
@@ -142,9 +142,9 @@ def make_chart1(lang: str, out_path: pathlib.Path) -> None:
     ax2.legend(loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=9.5)
 
     foot = (
-        "测试环境：Stellaris v4.6.2 · 52-Mod 14.8 GB 超重整合包（Gigastructures 4.6 + ACOT + Ancient Empire 2.3 + Real Space 4.0 + Planetary Diversity + ESC NEXT + UIOD 等）· 0 崩溃 · 100% 0-RVA（441 Near-5 钩子 + 353 契约全绿）"
+        "测试环境：Stellaris v4.6.2 · 52-Mod 14.8 GB 超重整合包（Gigastructures 4.6 + ACOT + Ancient Empire 2.3 + Real Space 4.0 + Planetary Diversity + ESC NEXT + UIOD 等）· 0 崩溃 · 100% 0-RVA（480 Near-5 钩子 + 353 契约全绿）"
         if zh else
-        "Testbed: Stellaris v4.6.2 · 52-Mod 14.8 GB Mega-Modpack (Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UIOD, etc.) · 0 Crashes · 100% 0-RVA (441 Near-5 Hooks + 353 Contracts)"
+        "Testbed: Stellaris v4.6.2 · 52-Mod 14.8 GB Mega-Modpack (Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UIOD, etc.) · 0 Crashes · 100% 0-RVA (480 Near-5 Hooks + 353 Contracts)"
     )
     fig.text(0.5, 0.032, foot, ha="center", fontsize=8.8, color="#475569")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -218,72 +218,53 @@ def make_chart2(lang: str, out_path: pathlib.Path) -> None:
     style_axes(ax1)
     ax1.legend(loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=9.3)
 
-    # --- Right Panel: Live v1.1.0 Late-Game 364-Day Curve from stellaris_perf_accel_days.csv ---
-    days, work_ms, wall_ms, m1_days, m1_work = [], [], [], [], []
-    with open(DAYS_CSV, "r", encoding="utf-8") as fh:
-        rdr = csv.DictReader(fh)
-        for row in rdr:
-            d = int(row["day"])
-            wk = float(row["daily_work_ms"])
-            wl = float(row["wall_ms"])
-            ism1 = int(row["is_month1"])
-            days.append(d)
-            work_ms.append(wk)
-            wall_ms.append(wl)
-            if ism1 == 1:
-                m1_days.append(d)
-                m1_work.append(wk)
-
-    days_arr = np.array(days)
-    work_arr = np.array(work_ms)
-    wall_arr = np.array(wall_ms)
-    win = 15
-    roll_work = np.array([np.median(work_arr[max(0, i - win + 1) : i + 1]) for i in range(len(work_arr))])
-    roll_wall = np.array([np.median(wall_arr[max(0, i - win + 1) : i + 1]) for i in range(len(wall_arr))])
-
-    p50_wk = float(np.median(work_arr))
-    avg_wk = float(np.mean(work_arr))
-    p50_wl = float(np.median(wall_arr))
-    m1_arr_d = np.array(m1_days)
-    m1_arr_w = np.array(m1_work)
-    p50_m1 = float(np.median(m1_arr_w)) if len(m1_arr_w) else p50_wk
-
-    ax2.axhline(225.26, color=C_OFF, linestyle=":", linewidth=1.4, alpha=0.85, label=("v1.0.5 基线墙钟 p50 (225.3 ms)" if zh else "v1.0.5 Baseline Wall p50 (225.3 ms)"))
-    ax2.plot(days_arr, roll_wall, color="#64748B", linewidth=1.7, linestyle="--", alpha=0.9, label=(f"v1.1.0 单日墙钟 15日滚动中位 (p50={p50_wl:.1f} ms)" if zh else f"v1.1.0 Daily Wall 15d Median (p50={p50_wl:.1f} ms)"), zorder=3)
-    ax2.plot(days_arr, roll_work, color=C_ON, linewidth=2.3, label=(f"v1.1.0 单日纯算力 15日滚动中位 (p50={p50_wk:.1f} ms)" if zh else f"v1.1.0 Daily Work 15d Median (p50={p50_wk:.1f} ms)"), zorder=4)
-    ax2.fill_between(days_arr, 0, roll_work, color=C_ON, alpha=0.10, zorder=2)
-
-    m1_mask = m1_arr_w <= 280
-    ax2.scatter(
-        m1_arr_d[m1_mask], m1_arr_w[m1_mask],
-        s=28, color=C_AMBER, alpha=0.9, edgecolors="#FFFFFF", linewidths=0.5,
-        label=(f"12 个月初 1 日纯算力 (p50={p50_m1:.1f} ms)" if zh else f"12 Month-1 Ticks Work (p50={p50_m1:.1f} ms)"),
-        zorder=5,
+    # --- Right Panel: Live Late-Game Mega-Galaxy 1-Year Comparison (v1.0.5 vs v1.1.0, 370 Days) ---
+    lg_cats = (
+        ["单日纯算力均值\n(Work avg, ms)", "单日纯算力中位\n(Work p50, ms)", "单日墙钟中位\n(Wall p50, ms)", "完整 1 年耗时\n(360d, 秒)"]
+        if zh else
+        ["Daily Work Avg\n(ms)", "Daily Work p50\n(ms)", "Daily Wall p50\n(ms)", "Full 1-Yr Time\n(360d, sec)"]
     )
+    v105_vals = [129.0, 115.7, 225.3, 95.0]
+    v110_vals = [84.1, 73.4, 141.3, 59.7]
+    lg_badges = (
+        ["-34.8% (1.53x)", "-36.6% (1.58x)", "-37.3% (1.59x)", "-37.2% (1.59x)"]
+        if zh else
+        ["-34.8% (1.53x)", "-36.6% (1.58x)", "-37.3% (1.59x)", "-37.2% (1.59x)"]
+    )
+    lg_units = ["ms", "ms", "ms", "s"]
+
+    x2 = np.arange(len(lg_cats))
+    ax2.bar(x2 - w / 2, v105_vals, w, color="#94A3B8", label=("v1.0.5 后期基线" if zh else "v1.0.5 Late-Game Baseline"), zorder=3)
+    ax2.bar(x2 + w / 2, v110_vals, w, color=C_ON, label=("v1.1.0 实测（安全并发扩容 + ParFor 细粒度）" if zh else "v1.1.0 Live (Safe Core Scaling + ParFor Grain)"), zorder=3)
+
+    for i in range(len(lg_cats)):
+        ax2.text(x2[i] - w / 2, v105_vals[i] + 3.5, f"{v105_vals[i]:.1f}{lg_units[i]}", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color="#475569")
+        ax2.text(x2[i] + w / 2, v110_vals[i] + 3.5, f"{v110_vals[i]:.1f}{lg_units[i]}", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=C_ON)
+        add_badge(ax2, x2[i], max(v105_vals[i], v110_vals[i]) + 19, lg_badges[i], edge=C_GREEN, fc="#F0FDF4", tc=C_GREEN, fontsize=8.8)
 
     ax2.text(
-        0.97, 0.96,
-        (f"v1.1.0 后期大档 1 年实测（364 天）：\n• 纯算力 avg 129.0 → {avg_wk:.1f} ms (-25.6%)\n• 纯算力 p50 115.7 → {p50_wk:.1f} ms (-28.2%)\n• 单日墙钟 p50 225.3 → {p50_wl:.1f} ms (-21.8%)\n• 月初 1 日 p50 = {p50_m1:.1f} ms | 0 崩溃"
+        0.03, 0.96,
+        ("v1.1.0 后期大档 370 天纯观察实测：\n• 370 天总耗时：61.35 秒（折合 59.7 秒/年）\n• 月初 1 日纯算力：p50 = 88.0 ms（max 112.0 ms）\n• 353/353 契约全绿 | 2,102 次悬垂 UAF 拦截 | 0 崩溃"
          if zh else
-         f"v1.1.0 Live Late-Game 1-Yr (364d):\n• Daily Work avg 129.0 -> {avg_wk:.1f} ms (-25.6%)\n• Daily Work p50 115.7 -> {p50_wk:.1f} ms (-28.2%)\n• Daily Wall p50 225.3 -> {p50_wl:.1f} ms (-21.8%)\n• Month-1 p50 = {p50_m1:.1f} ms | 0 Crashes"),
-        transform=ax2.transAxes, ha="right", va="top", multialignment="left",
-        fontsize=8.6, fontweight="bold", color="#0F172A",
-        bbox=dict(boxstyle="round,pad=0.48", facecolor="#F0FDF4", edgecolor=C_GREEN, linewidth=1.2),
+         "v1.1.0 Live Late-Game 370-Day Observe Run:\n• 370-Day Total: 61.35 s (59.7 s / 360d year)\n• Month-1 Daily Work: p50 = 88.0 ms (max 112.0 ms)\n• 353/353 Contracts | 2,102 UAF Neutralized | 0 Crashes"),
+        transform=ax2.transAxes, ha="left", va="top", multialignment="left",
+        fontsize=8.4, fontweight="bold", color="#0F172A",
+        bbox=dict(boxstyle="round,pad=0.45", facecolor="#F0FDF4", edgecolor=C_GREEN, linewidth=1.2),
         zorder=9,
     )
 
-    ax2.set_title("v1.1.0 加速 ON：后期超大银河 364 天逐日/月初稳态实测" if zh else "v1.1.0 Accel ON: Late-Game 364-Day Live Stability Curve", fontsize=12, fontweight="bold", pad=12, color="#1E293B")
-    ax2.set_xlabel("已推进游戏天数（后期重档完整 1 年 / 364 天）" if zh else "Simulated Days Elapsed (Late-Game Save, 364 Days)", fontsize=10.5, fontweight="bold", color=C_SLATE)
-    ax2.set_ylabel("单日耗时（ms — 越低越快）" if zh else "Daily Tick Time (ms — Lower is Faster)", fontsize=10.5, fontweight="bold", color=C_SLATE)
-    ax2.set_xlim(1, max(days_arr) + 5)
-    ax2.set_ylim(0, 310)
+    ax2.set_title("v1.1.0 vs v1.0.5：后期超大银河 370 天实测提速" if zh else "v1.1.0 vs v1.0.5: Late-Game 370-Day Live Speedup", fontsize=12, fontweight="bold", pad=12, color="#1E293B")
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(lg_cats, fontsize=9.5)
+    ax2.set_ylabel("耗时（ms / 秒 — 越低越快）" if zh else "Latency / Duration (ms or s — Lower is Faster)", fontsize=10.5, fontweight="bold", color=C_SLATE)
+    ax2.set_ylim(0, 325)
     style_axes(ax2)
-    ax2.legend(loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=8.3)
+    ax2.legend(loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1", fontsize=8.4)
 
     foot = (
-        "左图来自同档 OFF vs ON 500 Hz 剖析实测；右图由 v1.1.0 实机记录的 stellaris_perf_accel_days.csv（364 天逐日 QPC 计时）直接绘制。"
+        "左图来自 52-Mod 同档 OFF vs ON 500 Hz 剖析实测；右图来自同一后期大银河存档 370 天纯观察实机对照（v1.0.5 vs v1.1.0）。"
         if zh else
-        "Left: 500 Hz A/B telemetry on identical 52-mod save; Right: directly plotted from live v1.1.0 stellaris_perf_accel_days.csv (364 QPC-timed days)."
+        "Left: 500 Hz A/B telemetry on identical 52-mod save; Right: live 370-day observe comparison on identical late-game save (v1.0.5 vs v1.1.0)."
     )
     fig.text(0.5, 0.032, foot, ha="center", fontsize=8.8, color="#475569")
     out_path.parent.mkdir(parents=True, exist_ok=True)
