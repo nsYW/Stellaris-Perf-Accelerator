@@ -2586,14 +2586,8 @@ struct OpinionMainRoGuard {
 };
 
 void __fastcall DetourFocusDailyUpd(void* focus_mgr) {
-    // Only invalidate the global opinion cache if FinishCard/RefreshCards actually fired!
-    const uint32_t mut_before = t_focus_mutated_cnt;
-    ++t_opinion_main_ro_depth;
+    OpinionMainRoGuard guard;
     g_orig_focus_daily_upd(focus_mgr);
-    --t_opinion_main_ro_depth;
-    if (t_focus_mutated_cnt != mut_before) {
-        g_opinion_epoch.fetch_add(1u, std::memory_order_release);
-    }
 }
 
 uint64_t __fastcall DetourAiStratWar(void* a1, uint64_t a2, uint64_t a3, uint64_t a4) {

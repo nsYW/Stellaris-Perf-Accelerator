@@ -4625,8 +4625,7 @@ void NotifyDailyTick() noexcept {
 
 void NotifyParForBarrierDone() noexcept {
     g_tech_memo_epoch.fetch_add(1u, std::memory_order_release);
-    // SysFleetSummary survives non-mutating ParFor barriers; invalidated on daily tick,
-    // session reset, FleetMovement, ShipCombatPar, phase transitions, and serial calls.
+    InvalidateSysFleetSummaries();
 }
 
 void NotifySessionReset() noexcept {

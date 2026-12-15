@@ -1700,7 +1700,9 @@ bool TryEvalNumResearchableTechsBitset(const uint8_t* tech_status_a,
                 sum += 1;
             } else {
                 const uint8_t* const tier_obj = *reinterpret_cast<const uint8_t* const*>(tech + 0x6E0u);
-                sum += *reinterpret_cast<const int32_t*>(tier_obj + 8u);
+                if (tier_obj) {
+                    sum += *reinterpret_cast<const int32_t*>(tier_obj + 8u);
+                }
             }
         }
     }

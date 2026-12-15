@@ -8991,41 +8991,6 @@ thread_local RegenWorkerTls t_regen_tls;
 alignas(64) std::atomic<uintptr_t> g_cship_vt40_cached{0u};
 alignas(64) std::atomic<uint32_t>  g_cship_vt40_mod_off{0u};
 
-// Per-ship direct-mapped exact input-fingerprint memo (65536 slots, VirtualAlloc-backed -> zero BSS bloat)
-constexpr uint32_t kShipRegenMemoCap     = 65536u;
-constexpr uint32_t kShipRegenMemoMask    = kShipRegenMemoCap - 1u;
-constexpr uint8_t  kShipRegenMaxMemoHits = 6u;
-
-struct ShipRegenMemoSlot {
-    std::atomic<uint32_t> seq{0u};
-    uint32_t  reset_gen;
-    uint32_t  ship_id;
-    uint32_t  cmod_mut_gen;
-    uintptr_t mod_keys_ptr;
-    uintptr_t mod_vals_ptr;
-    int32_t   mod_cnt;
-    uint32_t  flags_and_sb_bits;
-    uintptr_t ship_size_ptr;
-    uintptr_t ship_design_ptr;
-    uint64_t  inputs_hash;
-    int64_t   out0;
-    int64_t   out1;
-    int64_t   out2;
-    uint8_t   hit_cnt;
-    uint8_t   pad[7];
-    int32_t   hit_idx[kShipRegenMaxMemoHits];
-    int32_t   hit_key[kShipRegenMaxMemoHits];
-    int64_t   hit_val[kShipRegenMaxMemoHits];
-};
-static_assert(sizeof(ShipRegenMemoSlot) == 192u, "ShipRegenMemoSlot should be 3 cache lines");
-
-ShipRegenMemoSlot* g_ship_regen_memo = nullptr;
-
-static inline uint64_t MixRegenU64(uint64_t h, uint64_t v) noexcept {
-    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6u) + (h >> 2u);
-    return h;
-}
-
 static inline const uint8_t* ResolveShipModifierFast(uint8_t* ship) noexcept {
     const uintptr_t vt40 = *reinterpret_cast<const uintptr_t*>(ship + 0x40u);
     const uintptr_t cached_vt = g_cship_vt40_cached.load(std::memory_order_acquire);
@@ -9084,7 +9049,8 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
 
     uint8_t sb_bits = 0u;
     const uint32_t cur_sys_id = *reinterpret_cast<const uint32_t*>(fleet + 0x5A8u);
-    if (rtls.last_ep == dep_ep && rtls.last_fid == fid &&
+    const bool in_ro_parfor   = stellaris_deep::IsInReadOnlyParForContext();
+    if (in_ro_parfor && rtls.last_ep == dep_ep && rtls.last_fid == fid &&
         rtls.last_fleet == fleet && cur_sys_id == rtls.last_sys_id) {
         sb_bits = rtls.last_sb_bits;
     } else {
@@ -9098,11 +9064,13 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
                 sb_bits = static_cast<uint8_t>(*reinterpret_cast<const uint32_t*>(sb338 + 0x80u) & 0x7u);
             }
         }
-        rtls.last_ep      = dep_ep;
-        rtls.last_fid     = fid;
-        rtls.last_fleet   = fleet;
-        rtls.last_sys_id  = cur_sys_id;
-        rtls.last_sb_bits = sb_bits;
+        if (in_ro_parfor) {
+            rtls.last_ep      = dep_ep;
+            rtls.last_fid     = fid;
+            rtls.last_fleet   = fleet;
+            rtls.last_sys_id  = cur_sys_id;
+            rtls.last_sb_bits = sb_bits;
+        }
     }
 
     const uint8_t* f810  = *reinterpret_cast<const uint8_t* const*>(fleet + 0x810u);
@@ -9110,7 +9078,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
                             *reinterpret_cast<const int32_t*>(f810 + 0x32Cu) != 0 &&
                             *reinterpret_cast<const int32_t*>(fleet + 0x7B4u) != 0);
 
-    // Exact per-ship input-fingerprint memo check (zero mod->keys scan & zero math on hit!)
     const uint32_t cur_gen = g_worker2322_reset_gen.load(std::memory_order_acquire);
     const int32_t* keys    = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
     const int32_t  cnt     = *reinterpret_cast<const int32_t*>(mod + 0x1Cu);
@@ -9131,96 +9098,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
         *reinterpret_cast<const int64_t*>(ship + 0x5C8u),
         *reinterpret_cast<const int64_t*>(ship + 0x688u)
     };
-    const uint32_t  ship_id       = *reinterpret_cast<const uint32_t*>(ship + 0x18u);
-    const uintptr_t ship_design   = *reinterpret_cast<const uintptr_t*>(ship + 0xA50u);
-    const uint32_t  cmod_mut_gen  = stellaris_lategame::GetCModMutGen(mod);
-    const uint32_t  flags_and_sb  = (in_combat ? 0x10u : 0u) | static_cast<uint32_t>(sb_bits & 0x7u);
-    const int64_t   cur_out0      = *reinterpret_cast<const int64_t*>(ship + 0x1028u);
-    const int64_t   cur_out1      = *reinterpret_cast<const int64_t*>(ship + 0x1030u);
-    const int64_t   cur_out2      = *reinterpret_cast<const int64_t*>(ship + 0x1038u);
-
-    uint64_t inputs_hash = MixRegenU64(0x243F6A8885A308D3ULL, static_cast<uint64_t>(flags_and_sb));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(max_vals[0]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(max_vals[1]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(max_vals[2]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_pct[0]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_pct[1]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_pct[2]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_flat[0]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_flat[1]));
-    inputs_hash = MixRegenU64(inputs_hash, static_cast<uint64_t>(base_flat[2]));
-    if (keys && cnt > 0) {
-        const uint64_t k_ends = (static_cast<uint64_t>(static_cast<uint32_t>(keys[0])) << 32u) |
-                                static_cast<uint64_t>(static_cast<uint32_t>(keys[cnt - 1]));
-        inputs_hash = MixRegenU64(inputs_hash, k_ends);
-    }
-
-    ShipRegenMemoSlot* const memo_slot = g_ship_regen_memo ? &g_ship_regen_memo[ship_id & kShipRegenMemoMask] : nullptr;
-    if (memo_slot != nullptr) {
-        const uint32_t s0 = memo_slot->seq.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (s0 != 0u && (s0 & 1u) == 0u) {
-            const uint32_t  r_reset = memo_slot->reset_gen;
-            const uint32_t  r_sid   = memo_slot->ship_id;
-            const uint32_t  r_mut   = memo_slot->cmod_mut_gen;
-            const uintptr_t r_kptr  = memo_slot->mod_keys_ptr;
-            const uintptr_t r_vptr  = memo_slot->mod_vals_ptr;
-            const int32_t   r_cnt   = memo_slot->mod_cnt;
-            const uint32_t  r_fl    = memo_slot->flags_and_sb_bits;
-            const uintptr_t r_sz    = memo_slot->ship_size_ptr;
-            const uintptr_t r_des   = memo_slot->ship_design_ptr;
-            const uint64_t  r_hash  = memo_slot->inputs_hash;
-            const int64_t   r_o0    = memo_slot->out0;
-            const int64_t   r_o1    = memo_slot->out1;
-            const int64_t   r_o2    = memo_slot->out2;
-            const uint8_t   r_hcnt  = memo_slot->hit_cnt;
-            const bool hdr_ok = (r_reset == cur_gen &&
-                                 r_sid   == ship_id &&
-                                 r_mut   == cmod_mut_gen &&
-                                 r_kptr  == reinterpret_cast<uintptr_t>(keys) &&
-                                 r_vptr  == reinterpret_cast<uintptr_t>(vals) &&
-                                 r_cnt   == cnt &&
-                                 r_fl    == flags_and_sb &&
-                                 r_sz    == reinterpret_cast<uintptr_t>(ship_size) &&
-                                 r_des   == ship_design &&
-                                 r_hash  == inputs_hash &&
-                                 r_o0    == cur_out0 &&
-                                 r_o1    == cur_out1 &&
-                                 r_o2    == cur_out2 &&
-                                 r_hcnt  <= kShipRegenMaxMemoHits);
-            int32_t l_idx[kShipRegenMaxMemoHits];
-            int32_t l_key[kShipRegenMaxMemoHits];
-            int64_t l_val[kShipRegenMaxMemoHits];
-            if (hdr_ok) {
-                for (uint8_t h = 0u; h < r_hcnt; ++h) {
-                    l_idx[h] = memo_slot->hit_idx[h];
-                    l_key[h] = memo_slot->hit_key[h];
-                    l_val[h] = memo_slot->hit_val[h];
-                }
-            }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint32_t s1 = memo_slot->seq.load(std::memory_order_relaxed);
-            if (hdr_ok && s0 == s1) {
-                bool hits_ok = true;
-                if (r_hcnt > 0u) {
-                    if (!keys || !vals) {
-                        hits_ok = false;
-                    } else {
-                        for (uint8_t h = 0u; h < r_hcnt; ++h) {
-                            const int32_t idx = l_idx[h];
-                            if (idx < 0 || idx >= cnt ||
-                                keys[idx] != l_key[h] ||
-                                vals[static_cast<size_t>(idx) * 2u] != l_val[h]) {
-                                hits_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (hits_ok) return;
-            }
-        }
-    }
 
     // 2. Per-ship_size TLS cache of all 12 aliases + min/max range + size flags!
     const uint32_t sslot   = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ship_size) >> 5u) * 2654435761u) & RegenWorkerTls::kSizeMask;
@@ -9278,10 +9155,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     uint8_t alias_hit[3][4]{};
     uint8_t extra_hit[3]{};
     uint8_t sb_pen_hit = 0u;
-    int32_t rec_idx[kShipRegenMaxMemoHits]{};
-    int32_t rec_key[kShipRegenMaxMemoHits]{};
-    int64_t rec_val[kShipRegenMaxMemoHits]{};
-    uint8_t rec_cnt = 0u;
 
     if (keys && vals && cnt > 0) {
         const int32_t min_k = szc.min_k;
@@ -9294,23 +9167,12 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
         int32_t i = 0;
         auto process_key = [&](int32_t k, int32_t idx) noexcept {
             const int64_t v = vals[static_cast<size_t>(idx) * 2u];
-            bool matched = false;
-            if (k == g_regen_sb_penalty_id) { sb_pen_v = v; sb_pen_hit = 1u; matched = true; }
+            if (k == g_regen_sb_penalty_id) { sb_pen_v = v; sb_pen_hit = 1u; }
             for (int s = 0; s < 3; ++s) {
-                if (has_extra_size_flag && k == g_regen_extra_ids[s]) { extra_v[s] = v; extra_hit[s] = 1u; matched = true; }
+                if (has_extra_size_flag && k == g_regen_extra_ids[s]) { extra_v[s] = v; extra_hit[s] = 1u; }
                 for (int q = 0; q < 4; ++q) {
-                    if (k == g_regen_ids[s][q]) { base_v[s][q] = v; base_hit[s][q] = 1u; matched = true; }
-                    if (has_any_alias && aliases[s][q] >= 0 && k == aliases[s][q]) { alias_v[s][q] = v; alias_hit[s][q] = 1u; matched = true; }
-                }
-            }
-            if (matched) {
-                if (rec_cnt < kShipRegenMaxMemoHits) {
-                    rec_idx[rec_cnt] = idx;
-                    rec_key[rec_cnt] = k;
-                    rec_val[rec_cnt] = v;
-                    ++rec_cnt;
-                } else {
-                    rec_cnt = 0xFFu;
+                    if (k == g_regen_ids[s][q]) { base_v[s][q] = v; base_hit[s][q] = 1u; }
+                    if (has_any_alias && aliases[s][q] >= 0 && k == aliases[s][q]) { alias_v[s][q] = v; alias_hit[s][q] = 1u; }
                 }
             }
         };
@@ -9367,7 +9229,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     };
     const size_t out_offs[3] = { 0x1028u, 0x1030u, 0x1038u };
     const int64_t size_6a8 = szc.size_6a8;
-    int64_t out_res[3]{};
 
     for (int s = 0; s < 3; ++s) {
         int64_t pct  = base_pct[s]  + get_shipsize_mod(s, 0);
@@ -9396,38 +9257,9 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
             res = stellaris_sim::Mul1e5Exact(res, 100000LL - sb_pen_clamped);
         }
 
-        out_res[s] = res;
         // Write-eliding store to [ship + 0x1028/30/38]
         int64_t* dst = reinterpret_cast<int64_t*>(ship + out_offs[s]);
         if (*dst != res) *dst = res;
-    }
-
-    if (memo_slot != nullptr && rec_cnt <= kShipRegenMaxMemoHits) {
-        uint32_t s = memo_slot->seq.load(std::memory_order_relaxed);
-        if ((s & 1u) == 0u &&
-            memo_slot->seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
-            memo_slot->reset_gen         = cur_gen;
-            memo_slot->ship_id           = ship_id;
-            memo_slot->cmod_mut_gen      = cmod_mut_gen;
-            memo_slot->mod_keys_ptr      = reinterpret_cast<uintptr_t>(keys);
-            memo_slot->mod_vals_ptr      = reinterpret_cast<uintptr_t>(vals);
-            memo_slot->mod_cnt           = cnt;
-            memo_slot->flags_and_sb_bits = flags_and_sb;
-            memo_slot->ship_size_ptr     = reinterpret_cast<uintptr_t>(ship_size);
-            memo_slot->ship_design_ptr   = ship_design;
-            memo_slot->inputs_hash       = inputs_hash;
-            memo_slot->out0              = out_res[0];
-            memo_slot->out1              = out_res[1];
-            memo_slot->out2              = out_res[2];
-            memo_slot->hit_cnt           = rec_cnt;
-            for (uint8_t h = 0u; h < rec_cnt; ++h) {
-                memo_slot->hit_idx[h] = rec_idx[h];
-                memo_slot->hit_key[h] = rec_key[h];
-                memo_slot->hit_val[h] = rec_val[h];
-            }
-            std::atomic_thread_fence(std::memory_order_release);
-            memo_slot->seq.store(s + 2u, std::memory_order_release);
-        }
     }
 }
 
@@ -11101,11 +10933,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         s.rva_regen_hull_def_ptr && s.rva_regen_armor_def_ptr && s.rva_regen_shield_def_ptr &&
         s.rva_regen_combat_min_ptr && s.rva_starbase_pool_ptr && s.rva_null_starbase_ptr &&
         g_fleet_pool_slot && g_null_fleet_slot && g_gal_pool_slot && g_null_gal_slot && g_mod_def_db_slot) {
-        if (!g_ship_regen_memo) {
-            g_ship_regen_memo = static_cast<ShipRegenMemoSlot*>(
-                VirtualAlloc(nullptr, sizeof(ShipRegenMemoSlot) * kShipRegenMemoCap,
-                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        }
         g_regen_hull_def_slot   = host_base + s.rva_regen_hull_def_ptr;
         g_regen_armor_def_slot  = host_base + s.rva_regen_armor_def_ptr;
         g_regen_shield_def_slot = host_base + s.rva_regen_shield_def_ptr;

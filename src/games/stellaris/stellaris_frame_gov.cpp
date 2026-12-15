@@ -49,13 +49,9 @@ const void* const*     g_loading_screen_slot       = nullptr;
 // Dynamic user32.dll pointers (keeps static IAT minimal & Win7-safe)
 using FnGetForegroundWindow      = HWND(WINAPI*)();
 using FnGetWindowThreadProcessId = DWORD(WINAPI*)(HWND, LPDWORD);
-using FnGetCursorPos             = BOOL(WINAPI*)(LPPOINT);
-using FnGetAsyncKeyState         = SHORT(WINAPI*)(int);
 
 FnGetForegroundWindow      g_pfn_get_fg_win   = nullptr;
 FnGetWindowThreadProcessId g_pfn_get_win_pid  = nullptr;
-FnGetCursorPos             g_pfn_get_cursor   = nullptr;
-FnGetAsyncKeyState         g_pfn_get_keystate = nullptr;
 DWORD                      g_self_pid         = 0u;
 
 uint32_t g_off_present_vsync     = 0x50u;
@@ -95,13 +91,10 @@ double   g_last_render_start_ms   = 0.0;
 double   g_last_render_done_ms    = 0.0;
 double   g_last_input_ms          = 0.0;
 double   g_last_fg_poll_ms        = 0.0;
-double   g_last_mouse_poll_ms     = 0.0;
 double   g_skipped_particle_dt    = 0.0;
 uint64_t g_renders_completed      = 0ULL;
 bool     g_cached_is_foreground   = true;
 bool     g_skip_visual_this_frame = false;
-POINT  g_last_cursor_pt{ -99999, -99999 };
-bool   g_cursor_init            = false;
 
 bool     g_tsc_invariant = false;
 uint64_t g_cal_start_tsc = 0ULL;
@@ -167,8 +160,6 @@ void ResolveUser32Helpers() noexcept {
     if (!u32) return;
     g_pfn_get_fg_win   = reinterpret_cast<FnGetForegroundWindow>(GetProcAddress(u32, "GetForegroundWindow"));
     g_pfn_get_win_pid  = reinterpret_cast<FnGetWindowThreadProcessId>(GetProcAddress(u32, "GetWindowThreadProcessId"));
-    g_pfn_get_cursor   = reinterpret_cast<FnGetCursorPos>(GetProcAddress(u32, "GetCursorPos"));
-    g_pfn_get_keystate = reinterpret_cast<FnGetAsyncKeyState>(GetProcAddress(u32, "GetAsyncKeyState"));
 }
 
 bool IsGameForeground(double now_ms) noexcept {
@@ -191,46 +182,47 @@ bool IsGameForeground(double now_ms) noexcept {
     return g_cached_is_foreground;
 }
 
-bool PollUserMouseActivity(double now_ms) noexcept {
+// Unified input-first detection (covers mouse move/click/wheel + all keyboard input with zero extra hooks).
+bool IsUserInteractive(double now_ms) noexcept {
     if (!IsGameForeground(now_ms)) {
         return false;
     }
-    bool active = false;
-    if (g_pfn_get_cursor) {
-        POINT pt{};
-        if (g_pfn_get_cursor(&pt)) {
-            if (!g_cursor_init) {
-                g_last_cursor_pt = pt;
-                g_cursor_init    = true;
-            } else if (pt.x != g_last_cursor_pt.x || pt.y != g_last_cursor_pt.y) {
-                g_last_cursor_pt = pt;
-                active = true;
-            }
-        }
-    }
-    if (!active && g_pfn_get_keystate) {
-        if ((g_pfn_get_keystate(VK_LBUTTON) & 0x8000) ||
-            (g_pfn_get_keystate(VK_RBUTTON) & 0x8000) ||
-            (g_pfn_get_keystate(VK_MBUTTON) & 0x8000)) {
-            active = true;
-        }
-    }
-    if (active) {
+    const uint32_t grace_ms = (g_cfg.fg_input_grace_ms > 0.0)
+        ? static_cast<uint32_t>(g_cfg.fg_input_grace_ms)
+        : 0u;
+    if (g_gov.HasPendingUserInputMessage() ||
+        (grace_ms > 0u && g_gov.GetInputIdleMs() < grace_ms)) {
         g_last_input_ms = now_ms;
+        g_gov.notify_camera_input(g_gov.NowUs());
+        return true;
     }
-    return active;
+    return (g_last_input_ms > 0.0) && ((now_ms - g_last_input_ms) < g_cfg.fg_input_grace_ms);
+}
+
+double ComputeForegroundIdleTargetMs() noexcept {
+    if ((g_ema_period_ms >= 35.0 || g_ema_work_ms >= 15.0) &&
+        g_cfg.fg_speed5_lategame_render_ms > g_cfg.fg_speed5_render_ms) {
+        return g_cfg.fg_speed5_lategame_render_ms;
+    }
+    return g_cfg.fg_speed5_render_ms;
 }
 
 double EffectiveRenderIntervalMs(double now_ms) noexcept {
     if (!IsGameForeground(now_ms)) {
         return g_cfg.bg_render_interval_ms;
     }
-    // Late-game Speed-5: decouple visual render to fg_speed5_lategame_render_ms when wall >= 35ms or work >= 15ms.
-    if ((g_ema_period_ms >= 35.0 || g_ema_work_ms >= 15.0) &&
-        g_cfg.fg_speed5_lategame_render_ms > g_cfg.fg_speed5_render_ms) {
-        return g_cfg.fg_speed5_lategame_render_ms;
+    const double idle_target_ms = ComputeForegroundIdleTargetMs();
+    if (idle_target_ms <= 16.0) {
+        return idle_target_ms;
     }
-    return g_cfg.fg_speed5_render_ms;
+    const uint32_t target_u32 = static_cast<uint32_t>(idle_target_ms + 0.5);
+    const uint64_t hold_us    = (g_cfg.fg_input_grace_ms > 0.0)
+        ? static_cast<uint64_t>(g_cfg.fg_input_grace_ms * 1000.0)
+        : 0ULL;
+    // Smooth Flash-Hogan C^2 minimum-jerk ramp from 16ms -> idle_target_ms over 500ms after input grace
+    const uint32_t paced_ms = g_gov.ComputeAdaptiveIntervalMs(
+        g_gov.NowUs(), target_u32, target_u32, 16u, hold_us, 500000ULL, 20u);
+    return static_cast<double>(paced_ms);
 }
 
 bool ShouldSkipVisualFrame(double now_ms) noexcept {
@@ -240,8 +232,7 @@ bool ShouldSkipVisualFrame(double now_ms) noexcept {
     if (!g_gov.IsSimRecentlyActive(now_ms, 4000.0)) return false;
     if (g_last_render_start_ms <= 0.0) return false;
 
-    const bool fg = IsGameForeground(now_ms);
-    if (fg && (now_ms - g_last_input_ms) < g_cfg.fg_input_grace_ms) {
+    if (IsUserInteractive(now_ms)) {
         return false;
     }
     const double target_ms = EffectiveRenderIntervalMs(now_ms);
@@ -263,17 +254,38 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     if (!g_gov.IsSimRecentlyActive(now_ms, 4000.0)) return false;
     if (g_last_render_start_ms <= 0.0) return false;
 
-    const bool fg = IsGameForeground(now_ms);
-    if (fg && (now_ms - g_last_input_ms) < g_cfg.fg_input_grace_ms) {
+    if (IsUserInteractive(now_ms)) {
         return false;
     }
-    const double base_ms = EffectiveRenderIntervalMs(now_ms);
-    if (base_ms <= 0.0) return false;
-    // Decouple mid-tick renders via fg_speed5_midtick_render_ms (default 50ms) while keeping
-    // between-tick DoRender smooth at 60 FPS (fg_speed5_render_ms = 16ms) and waking on input.
-    const double midtick_ms = (base_ms <= 33.0)
-        ? ((g_cfg.fg_speed5_midtick_render_ms > base_ms) ? g_cfg.fg_speed5_midtick_render_ms : base_ms)
-        : ((base_ms * 4.0 > 1000.0) ? (base_ms * 4.0) : 1000.0);
+    const bool fg = IsGameForeground(now_ms);
+    double midtick_ms = 0.0;
+    if (!fg) {
+        const double bg_ms = g_cfg.bg_render_interval_ms;
+        if (bg_ms <= 0.0) return false;
+        midtick_ms = (bg_ms * 4.0 > 1000.0) ? (bg_ms * 4.0) : 1000.0;
+    } else {
+        const double base_ms = EffectiveRenderIntervalMs(now_ms);
+        if (base_ms <= 0.0) return false;
+        const double target_mid = (g_cfg.fg_speed5_midtick_render_ms > base_ms)
+            ? g_cfg.fg_speed5_midtick_render_ms
+            : base_ms;
+        // Smooth minimum-jerk ramp from 16ms -> target_mid over 500ms after exiting input grace
+        if (g_last_input_ms > 0.0 && target_mid > 16.0) {
+            const double since_grace_ms = (now_ms - g_last_input_ms) - g_cfg.fg_input_grace_ms;
+            if (since_grace_ms < 500.0) {
+                const uint64_t dt_us = (since_grace_ms > 0.0)
+                    ? static_cast<uint64_t>(since_grace_ms * 1000.0)
+                    : 0ULL;
+                const uint32_t w_q16 = ckit::frame::GovernorCore::EvalMinJerkQ16(dt_us, 500000ULL);
+                midtick_ms = 16.0 + (target_mid - 16.0) * (static_cast<double>(w_q16) / 65536.0);
+                if (midtick_ms < base_ms) midtick_ms = base_ms;
+            } else {
+                midtick_ms = target_mid;
+            }
+        } else {
+            midtick_ms = target_mid;
+        }
+    }
     const double elapsed_ms = now_ms - g_last_render_start_ms;
     if (elapsed_ms < midtick_ms) {
         if (out_rem_ms) *out_rem_ms = midtick_ms - elapsed_ms;
@@ -313,7 +325,15 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
 
 uint8_t __fastcall DetourIsTimeToRenderFrame(void* app, double bias) {
     if (g_cfg.fg_speed5_decouple && !t_in_app_do_render) {
-        // 4-instruction zero-QPC __rdtsc() fast-path for high-frequency mid-tick polling
+        // Always check live OS input queue before taking the zero-QPC TSC fast-path
+        if (g_gov.HasPendingUserInputMessage()) {
+            ClearMidTickTscFastPath();
+            g_last_input_ms = g_gov.NowMs();
+            g_gov.notify_camera_input(g_gov.NowUs());
+            g_skip_visual_this_frame = false;
+            return g_orig_is_time_to_render(app, bias);
+        }
+        // 4-instruction zero-QPC __rdtsc() fast-path (capped <= 4 ms for instant input wakeup)
         const uint64_t delta = g_midtick_skip_delta_tsc.load(std::memory_order_acquire);
         if (delta != 0ULL) {
             const uint64_t from = g_midtick_skip_from_tsc.load(std::memory_order_relaxed);
@@ -328,36 +348,17 @@ uint8_t __fastcall DetourIsTimeToRenderFrame(void* app, double bias) {
         }
         const double now_ms = g_gov.NowMs();
         MaybeCalibrateTsc(now_ms);
-        const double eff_ms = EffectiveRenderIntervalMs(now_ms);
-        if (eff_ms <= 20.0) {
-            // Poll input at 250 Hz while allowing a short 2 ms zero-QPC TSC fast-path window below
-            if ((now_ms - g_last_mouse_poll_ms) >= 4.0) {
-                g_last_mouse_poll_ms = now_ms;
-                if (PollUserMouseActivity(now_ms)) {
-                    g_skip_visual_this_frame = false;
-                    ClearMidTickTscFastPath();
-                }
-            }
-        }
         double rem_ms = 0.0;
         if (ShouldSkipMidTickVisualFrame(now_ms, &rem_ms)) {
-            if (g_tsc_per_ms > 0.0) {
-                if (eff_ms <= 20.0 && rem_ms > 2.5) {
-                    const double cap_ms = (rem_ms * 0.5 < 2.0) ? (rem_ms * 0.5) : 2.0;
-                    const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
-                    g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
-                    g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
-                    g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
-                } else if (eff_ms > 20.0 && rem_ms > 10.0) {
-                    // Conservative 85% window capped at 100ms so input/FG/speed changes are re-checked >= 10 Hz
-                    const double cap_ms = (rem_ms * 0.85 < 100.0) ? (rem_ms * 0.85) : 100.0;
-                    const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
-                    g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
-                    g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
-                    g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
-                } else {
-                    ClearMidTickTscFastPath();
-                }
+            if (g_tsc_per_ms > 0.0 && rem_ms > 1.5) {
+                // Cap blind TSC window strictly to <= 4.0 ms so input wakeup latency stays <= 4 ms
+                const double cap_ms = (rem_ms * 0.5 < 4.0) ? (rem_ms * 0.5) : 4.0;
+                const uint64_t new_delta = static_cast<uint64_t>(cap_ms * g_tsc_per_ms);
+                g_midtick_skip_delta_tsc.store(0ULL, std::memory_order_relaxed);
+                g_midtick_skip_from_tsc.store(__rdtsc(), std::memory_order_relaxed);
+                g_midtick_skip_delta_tsc.store(new_delta, std::memory_order_release);
+            } else {
+                ClearMidTickTscFastPath();
             }
             IncMainCounter(g_midtick_blocked);
             return 0u;
@@ -391,11 +392,11 @@ void __fastcall DetourPumpMidTickFrame(void* a1, void* a2) {
 
 void __fastcall DetourGuiHandleInput(uint8_t* gui, void* mouse, void* arg3, uint8_t* events) {
     const double now_ms = g_gov.NowMs();
-    g_last_mouse_poll_ms = now_ms;
     const bool has_input_events = (events != nullptr) &&
                                   (*reinterpret_cast<void* const*>(events + 8u) != nullptr);
-    if (has_input_events || PollUserMouseActivity(now_ms)) {
+    if (has_input_events || IsUserInteractive(now_ms)) {
         g_last_input_ms          = now_ms;
+        g_gov.notify_camera_input(g_gov.NowUs());
         g_skip_visual_this_frame = false;
         ClearMidTickTscFastPath();
         g_orig_gui_handle_input(gui, mouse, arg3, events);
@@ -510,24 +511,29 @@ void __fastcall DetourAppDoRender(void* app, uint8_t check_fps) {
     // Pure render-only pacing path when invasive GUI/scene skipping is disabled:
     if (!g_orig_gui_handle_input && g_cfg.fg_speed5_decouple) {
         const double now_ms = g_gov.NowMs();
-        if (!PollUserMouseActivity(now_ms) && ShouldSkipVisualFrame(now_ms)) {
-            g_frames_skipped.fetch_add(1u, std::memory_order_relaxed);
+        if (ShouldSkipVisualFrame(now_ms)) {
+            IncMainCounter(g_frames_skipped);
             return;
         }
     }
     // Must skip DoRender when DetourGuiHandleInput skipped this frame's visual updaters.
     if (g_skip_visual_this_frame) {
         g_skip_visual_this_frame = false;
-        g_frames_skipped.fetch_add(1u, std::memory_order_relaxed);
+        IncMainCounter(g_frames_skipped);
         return;
     }
     ClearMidTickTscFastPath();
+    const uint64_t r_t0_us = g_gov.NowUs();
     g_last_render_start_ms = g_gov.NowMs();
     t_in_app_do_render = true;
     g_orig_do_render(app, check_fps);
     t_in_app_do_render = false;
     ++g_renders_completed;
+    const uint64_t r_t1_us = g_gov.NowUs();
     g_last_render_done_ms = g_gov.NowMs();
+    if (r_t1_us >= r_t0_us) {
+        g_gov.RecordFrameRenderUs(r_t1_us, r_t1_us - r_t0_us);
+    }
     MaybeCalibrateTsc(g_last_render_done_ms);
 }
 
@@ -563,6 +569,7 @@ bool HookFrameRva(const char* name, uintptr_t host_base, uint32_t rva, uint8_t n
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg                   = cfg;
+    g_cfg.fg_invasive_scene_skip = false; // Permanently OFF: pure render pacing only
     if (g_cfg.fg_speed5_midtick_render_ms < 16.0) {
         g_cfg.fg_speed5_midtick_render_ms = 16.0;
     } else if (g_cfg.fg_speed5_midtick_render_ms > 250.0) {
@@ -610,9 +617,9 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
                          s.near_pump_midtick_frame_fn, &DetourPumpMidTickFrame, &g_orig_pump_midtick_frame)) {
             ++g_decouple_hooks;
         }
-        // Invasive GUI/entity/particle/Steam skipping is strictly opt-in (default OFF)
+        // Invasive GUI/entity/particle/Steam skipping stays permanently OFF (fg_invasive_scene_skip = false)
         // so HUD widgets, animations, hover state, and Steam/MP callbacks stay 100% untouched.
-        if (cfg.fg_invasive_scene_skip) {
+        if (g_cfg.fg_invasive_scene_skip) {
             if (HookFrameRva("STELLARIS_FG_GuiHandleInput", host_base, s.rva_gui_handle_input_fn,
                              s.near_gui_handle_input_fn, &DetourGuiHandleInput, &g_orig_gui_handle_input)) {
                 ++g_decouple_hooks;

@@ -5,11 +5,11 @@ namespace stellaris_frame {
 
 struct FrameGovConfig {
     bool   fg_speed5_decouple             = true;
-    bool   fg_invasive_scene_skip         = false; // Opt-in: also skip GUI hover/map/entity/particle/Steam updaters on decoupled frames
+    bool   fg_invasive_scene_skip         = false; // Permanently OFF: pure render pacing only
     double fg_speed5_render_ms            = 16.0;
-    double fg_speed5_lategame_render_ms   = 16.0;
-    double fg_speed5_midtick_render_ms    = 50.0;
-    double fg_input_grace_ms              = 250.0;
+    double fg_speed5_lategame_render_ms   = 66.0;
+    double fg_speed5_midtick_render_ms    = 125.0;
+    double fg_input_grace_ms              = 300.0;
     double bg_render_interval_ms          = 350.0;
     bool   startup_skip_vsync             = true;
     bool   enable_fastfwd_render_throttle = true;

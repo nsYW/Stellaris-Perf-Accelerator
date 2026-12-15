@@ -449,11 +449,14 @@ void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
         0x3Cu, 0x03u,                                            // cmp al, 3
         0x75u, 0x01u,                                            // jne slow_update (+0x26)
         0xC3u,                                                   // ret_fast: ret
-        // slow_update (+0x26): preserve LTCG-live volatile regs (r9..r11, xmm3..xmm5)
-        0x41u, 0x51u,
-        0x41u, 0x52u,
-        0x41u, 0x53u,
-        0x48u, 0x83u, 0xECu, 0x50u,                              // sub rsp, 0x50 (16B aligned + 0x20 shadow)
+        // slow_update (+0x26): preserve LTCG-live volatile regs (rcx, rdx, r8..r11, xmm3..xmm5)
+        0x51u,                                                   // push rcx
+        0x52u,                                                   // push rdx
+        0x41u, 0x50u,                                            // push r8
+        0x41u, 0x51u,                                            // push r9
+        0x41u, 0x52u,                                            // push r10
+        0x41u, 0x53u,                                            // push r11
+        0x48u, 0x83u, 0xECu, 0x58u,                              // sub rsp, 0x58 (6 pushes + ret = 56B; +88B = 144B -> 16B aligned + 0x20 shadow)
         0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x20u,                       // movups [rsp+0x20], xmm3
         0x0Fu, 0x11u, 0x64u, 0x24u, 0x30u,                       // movups [rsp+0x30], xmm4
         0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x40u,                       // movups [rsp+0x40], xmm5
@@ -471,10 +474,13 @@ void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
         0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x40u,                       // movups xmm5, [rsp+0x40]
         0x0Fu, 0x10u, 0x64u, 0x24u, 0x30u,                       // movups xmm4, [rsp+0x30]
         0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x20u,                       // movups xmm3, [rsp+0x20]
-        0x48u, 0x83u, 0xC4u, 0x50u,                              // add rsp, 0x50
-        0x41u, 0x5Bu,
-        0x41u, 0x5Au,
-        0x41u, 0x59u,
+        0x48u, 0x83u, 0xC4u, 0x58u,                              // add rsp, 0x58
+        0x41u, 0x5Bu,                                            // pop r11
+        0x41u, 0x5Au,                                            // pop r10
+        0x41u, 0x59u,                                            // pop r9
+        0x41u, 0x58u,                                            // pop r8
+        0x5Au,                                                   // pop rdx
+        0x59u,                                                   // pop rcx
         0xC3u
     };
     std::memcpy(p, kEpilog, sizeof(kEpilog));

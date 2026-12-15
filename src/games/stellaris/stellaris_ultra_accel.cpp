@@ -6073,6 +6073,7 @@ struct U9FilteredViewSlot {
     uint32_t          eff_allow       = 0u;
     uint32_t          content_gen     = 0u;
     uint32_t          cmod_mut_gen    = 0u;
+    uint32_t          deep_ep         = 0u;
     int32_t           src_cnt         = 0;
     int32_t           filtered_cnt    = -1; // -1=invalid, 0=empty, 1..64=compact, 65=overflow
     bool              keys_fit_u16    = true;
@@ -6219,9 +6220,24 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         return;
     }
 
+    const int32_t dst_id = *reinterpret_cast<const int32_t*>(dst + 8u);
+    auto bump_dst_gen = [dst_id]() noexcept {
+        if (dst_id != -1) {
+            g_modnode_content_gen[static_cast<uint32_t>(dst_id) & 65535u].fetch_add(1u, std::memory_order_release);
+        }
+    };
+
+    if (!stellaris_deep::IsInReadOnlyParForContext()) {
+        g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
+        g_u9_fn_add_dep(dst, src);
+        bump_dst_gen();
+        return;
+    }
+
     const uint32_t eff_allow    = (*reinterpret_cast<const uint32_t*>(dst + 0xFCu)) & allow_mask;
     const uint32_t content_gen  = g_modnode_content_gen[static_cast<uint32_t>(src_id) & 65535u].load(std::memory_order_acquire);
     const uint32_t cmod_mut_gen = stellaris_lategame::GetCModMutGen(src_cmod);
+    const uint32_t cur_deep_ep  = stellaris_deep::GetDeepEpoch();
 
     // Belt-and-suspenders content guard: hash first & last (id, val) entries
     const auto* e_first = reinterpret_cast<const U9FilteredEntry16*>(src_entries);
@@ -6233,6 +6249,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     if (!cache) {
         g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
         g_u9_fn_add_dep(dst, src);
+        bump_dst_gen();
         return;
     }
 
@@ -6242,6 +6259,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     U9FilteredViewSlot& slot = cache[static_cast<uint32_t>(h) & U9TlsFilteredViewCache::kMask];
 
     const bool hit = (slot.filtered_cnt >= 0 &&
+                      slot.deep_ep == cur_deep_ep &&
                       slot.src_node == src_u &&
                       slot.src_id == static_cast<uint32_t>(src_id) &&
                       slot.eff_allow == eff_allow &&
@@ -6286,6 +6304,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         slot.eff_allow       = eff_allow;
         slot.content_gen     = content_gen;
         slot.cmod_mut_gen    = cmod_mut_gen;
+        slot.deep_ep         = cur_deep_ep;
         slot.src_cnt         = src_cnt;
         slot.filtered_cnt    = fcnt;
         slot.keys_fit_u16    = fit_u16;
@@ -6309,6 +6328,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
     }
     g_u9_fn_add_dep(dst, src);
+    bump_dst_gen();
 }
 
 void InstallU9(uintptr_t host_base) noexcept {
@@ -12515,14 +12535,17 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
 
     // SSE2 mask-clear total & sub-tables (matches 0x017CFF57..0x017CFFE9)
     const int64_t* mask_p = mask_s.data_ptr;
+    const int32_t mask_lim = (mask_s.count < res_cnt) ? mask_s.count : res_cnt;
     bool any_mask = false;
-    for (int32_t k = 0; k < res_cnt; ++k) {
-        if (mask_p[k] != 0LL) { any_mask = true; break; }
+    if (mask_p != nullptr) {
+        for (int32_t k = 0; k < mask_lim; ++k) {
+            if (mask_p[k] != 0LL) { any_mask = true; break; }
+        }
     }
     if (any_mask) {
-        MaskClearI64Sse2(tbl.tot_hdr.data, mask_p, res_cnt);
+        MaskClearI64Sse2(tbl.tot_hdr.data, mask_p, mask_lim);
         for (int32_t j = 0; j < sub_cnt; ++j) {
-            MaskClearI64Sse2(sc.sub_slots[static_cast<size_t>(j)].hdr.data, mask_p, res_cnt);
+            MaskClearI64Sse2(sc.sub_slots[static_cast<size_t>(j)].hdr.data, mask_p, mask_lim);
         }
     }
 
@@ -12547,6 +12570,15 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
                     AtomicAddZeroSkipI64(od, sc.sub_slots[static_cast<size_t>(j)].hdr.data, n);
                 }
             }
+        }
+    }
+
+    // Free any buffer grown off our TLS mask_buf by g_su_fn_get_mask so it can never leak
+    if (mask_s.data_ptr != nullptr && mask_s.data_ptr != sc.mask_buf.data() && mask_s.alloc_ptr != nullptr) {
+        using FnSuFree = void(__fastcall*)(void* alloc, void* ptr);
+        const uintptr_t avt = *reinterpret_cast<const uintptr_t*>(mask_s.alloc_ptr);
+        if (avt != 0u) {
+            (*reinterpret_cast<const FnSuFree*>(avt + 0x10u))(mask_s.alloc_ptr, mask_s.data_ptr);
         }
     }
 
