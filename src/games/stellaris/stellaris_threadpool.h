@@ -11,6 +11,7 @@ struct ThreadPoolConfig {
     int32_t  normal_worker_cap   = 0;  // 0 = auto, -1 = disable
     int32_t  low_worker_cap      = 0;  // 0 = auto, -1 = disable
     bool     pin_hybrid_cores    = true;
+    bool     parfor_grain_refine = true;
 };
 
 struct ThreadPoolStats {
@@ -31,8 +32,9 @@ struct ThreadPoolStats {
     uint32_t pinned_eff         = 0;
     int32_t  norm_orig          = 0;
     int32_t  norm_clamped       = 0;
-    int32_t  low_orig           = 0;
-    int32_t  low_clamped        = 0;
+    int32_t  low_orig             = 0;
+    int32_t  low_clamped          = 0;
+    uint32_t parfor_grain_patched = 0;
 };
 
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_ch);

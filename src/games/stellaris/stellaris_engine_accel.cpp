@@ -3536,11 +3536,16 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
             }
         }
         if (s.rva_async_ai_dispatch_fn && s.near_async_ai_dispatch_fn >= 5u) {
-            void* orig = nullptr;
-            if (HookFn("STELLARIS_AsyncAiDispatch", host_base, s.rva_async_ai_dispatch_fn,
-                       s.near_async_ai_dispatch_fn, reinterpret_cast<void*>(&DetourAsyncAiDispatch), &orig)) {
-                g_orig_async_ai_dispatch = reinterpret_cast<FnAsyncAiDispatch>(orig);
+            if (stellaris_sim::IsParForLauncherHooked(s.rva_async_ai_dispatch_fn)) {
+                // Already wrapped by STELLARIS_ParForLauncher, which delegates Enter/LeaveParForMtScope()
                 ++cnt;
+            } else {
+                void* orig = nullptr;
+                if (HookFn("STELLARIS_AsyncAiDispatch", host_base, s.rva_async_ai_dispatch_fn,
+                           s.near_async_ai_dispatch_fn, reinterpret_cast<void*>(&DetourAsyncAiDispatch), &orig)) {
+                    g_orig_async_ai_dispatch = reinterpret_cast<FnAsyncAiDispatch>(orig);
+                    ++cnt;
+                }
             }
         }
         if (s.rva_has_full_sensor_fn) {
@@ -3655,6 +3660,24 @@ uint32_t GetParForMtEpoch() noexcept {
 
 bool IsParForMtActive() noexcept {
     return g_parfor_mt_active.load(std::memory_order_acquire) > 0;
+}
+
+void EnterParForMtScope() noexcept {
+    const uint32_t main_tid = stellaris_deep::GetMainThreadId();
+    if (main_tid == 0u || GetCurrentThreadId() != main_tid) return;
+    if (t_parfor_local_depth == 0u) {
+        g_parfor_mt_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ++t_parfor_local_depth;
+    g_parfor_mt_active.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void LeaveParForMtScope() noexcept {
+    const uint32_t main_tid = stellaris_deep::GetMainThreadId();
+    if (main_tid == 0u || GetCurrentThreadId() != main_tid) return;
+    if (t_parfor_local_depth == 0u) return;
+    g_parfor_mt_active.fetch_sub(1, std::memory_order_acq_rel);
+    --t_parfor_local_depth;
 }
 
 uintptr_t GetEventScopeIsValidDetourAddr() noexcept {

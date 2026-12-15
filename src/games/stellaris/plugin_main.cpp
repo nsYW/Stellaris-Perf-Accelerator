@@ -342,13 +342,14 @@ void InitPlugin(HMODULE hMod) {
     tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
     tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
     tp_cfg.pin_hybrid_cores    = pin_hybrid;
+    tp_cfg.parfor_grain_refine = GetPrivateProfileIntA("threadpool", "parfor_grain_refine", 1, ini) != 0;
     const bool tp_ok = stellaris_tp::InitThreadPoolAccel(host_base, tp_cfg, g_log_ch);
 
     stellaris_frame::FrameGovConfig fg_cfg{};
     fg_cfg.fg_speed5_decouple           = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
     fg_cfg.fg_invasive_scene_skip       = false; // Permanently OFF: pure render pacing only
     fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 66, ini));
+    fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 100, ini));
     fg_cfg.fg_speed5_midtick_render_ms  = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_midtick_render_ms", 125, ini));
     fg_cfg.fg_input_grace_ms            = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_input_grace_ms", 300, ini));
     fg_cfg.bg_render_interval_ms        = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
@@ -630,7 +631,7 @@ void InitPlugin(HMODULE hMod) {
     const auto lgextst = stellaris_lgext::GetLateGameExtStats();
     const auto ultrast = stellaris_ultra::GetUltraAccelStats();
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) radg=%d varval_uaf_guard=%d bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu dup=%zu wx=%d)",
+                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d gr=%u) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) radg=%d varval_uaf_guard=%d bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu dup=%zu wx=%d)",
                 STELLARIS_PERF_PRODUCT_NAME, STELLARIS_PERF_VERSION_STR,
                 slab_ok ? 1 : 0, vfs_ok ? 1 : 0, seq_ok ? 1 : 0, ff_ok ? 1 : 0, startup_ok ? 1 : 0,
                 sst.shader_cache_active ? 1 : 0, sst.physfs_buf_hooked ? 1 : 0,
@@ -638,7 +639,7 @@ void InitPlugin(HMODULE hMod) {
                 sst.asset_spin_patched ? 1 : 0, sst.loading_pump_throttled ? 1 : 0,
                 sst.prefetch_armed ? 1 : 0, sst.prefetch_learning ? 1 : 0,
                 save_ok ? 1 : 0, zng_hooks, tp_ok ? 1 : 0,
-                tpst.wake_fn_hooked ? 1 : 0, tpst.wake_gate_hooked ? 1 : 0,
+                tpst.wake_fn_hooked ? 1 : 0, tpst.wake_gate_hooked ? 1 : 0, tpst.parfor_grain_patched,
                 fg_ok ? 1 : 0, fgst.decouple_hooks, fgst.fastfwd_render_hooked ? 1 : 0, sim_ok ? 1 : 0,
                 simst.qpc_sites_patched, simst.mod_getvalue_hooked ? 1 : 0, simst.jzmc_mutators_hooked,
                 simst.econ_1e5_hooked ? 1 : 0, simst.econ_twin_patched ? 1 : 0,

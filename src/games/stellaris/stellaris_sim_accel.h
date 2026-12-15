@@ -86,6 +86,7 @@ struct SimAccelStats {
 };
 
 bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg);
+bool IsParForLauncherHooked(uint32_t rva) noexcept;
 void NotifyDailyTick() noexcept;
 void NotifySessionReset() noexcept;
 void NotifyModifierBarrier() noexcept;

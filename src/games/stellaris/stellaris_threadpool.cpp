@@ -516,7 +516,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     }
 
     // On non-WAITPKG CPUs cap scouts to 1 to avoid PAUSE burn; on WAITPKG CPUs keep up to 4
-    // (or min(norm_clamped, 6) on the normal lane during active ticks) warm in low-power C0.2.
+    // (or min(norm_clamped, 10) on the normal lane during active ticks) warm in low-power C0.2.
     const auto* lane_active_ptr = reinterpret_cast<const volatile int32_t*>(lane + 0x80u);
     if (g_cfg.worker_spin_hold_us > 0u && global_q && *stop_flag != 2u) {
         const uint64_t enter_tsc = __rdtsc();
@@ -532,7 +532,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         if (g_has_waitpkg) {
             if (hot && idx == 1u) {
                 const int32_t norm = g_norm_clamped.load(std::memory_order_relaxed);
-                max_scouts = (norm > 0) ? std::min<int32_t>(norm, 6) : 4;
+                max_scouts = (norm > 0) ? std::min<int32_t>(norm, 10) : 4;
             } else {
                 max_scouts = 4;
             }
@@ -695,7 +695,11 @@ void __fastcall DetourAddWorkers(void* mgr, int32_t count, int32_t prio) {
             capped = std::min(count, g_cfg.normal_worker_cap);
         } else if (g_cfg.normal_worker_cap == 0) {
             uint32_t target = 6u;
-            if ((topo.is_hybrid_p_e || topo.is_asymmetric_l3) && topo.perf_cpu_set_count >= 4u) {
+            if (topo.is_hybrid_p_e && topo.perf_cpu_set_count >= 8u && topo.bg_cpu_set_count >= 8u) {
+                // Large hybrid (e.g. 8P+16E): map (perf-1) P-cores + up to 4 E-cores (cap 12), leaving bulk E-cores free
+                target = std::min<uint32_t>(
+                    12u, (topo.perf_cpu_set_count - 1u) + std::min<uint32_t>(4u, topo.bg_cpu_set_count / 4u));
+            } else if ((topo.is_hybrid_p_e || topo.is_asymmetric_l3) && topo.perf_cpu_set_count >= 4u) {
                 // Reserve 1 P-Core for Main Thread so normal workers map 1:1 to P-Cores with zero E-Core stragglers
                 target = std::clamp<uint32_t>(topo.perf_cpu_set_count - 1u, 3u, 12u);
             } else {
@@ -718,6 +722,8 @@ void __fastcall DetourAddWorkers(void* mgr, int32_t count, int32_t prio) {
     }
     g_orig_add_workers(mgr, capped, prio);
 }
+
+uint32_t g_parfor_grain_patched = 0u;
 
 } // namespace
 
@@ -834,6 +840,61 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
+    // 5. 3-Site Native CPdxParallelFor Grain Refinement (0-RVA, 0-LSB, zero index reordering)
+    g_parfor_grain_patched = 0u;
+    if (cfg.parfor_grain_refine) {
+        uint32_t gcnt = 0u;
+        // Site 1: UpdateShipParallel inlined (N/W)/3 -> (N/W)/7 (0x55555556 -> 0x24924925) & mode 1 -> 2
+        if (s.rva_parfor_grain_ship_div3 && s.rva_parfor_grain_ship_mode) {
+            const uintptr_t div3_addr = host_base + s.rva_parfor_grain_ship_div3;
+            const uintptr_t mode_addr = host_base + s.rva_parfor_grain_ship_mode;
+            const auto* p_div = reinterpret_cast<const uint8_t*>(div3_addr - 1u);
+            const auto* p_mod = reinterpret_cast<const uint8_t*>(mode_addr - 3u);
+            if (p_div[0] == 0xB8u && p_mod[0] == 0xC7u && p_mod[1] == 0x45u) {
+                static constexpr uint8_t kOrigDiv3[4] = {0x56u, 0x55u, 0x55u, 0x55u};
+                static constexpr uint8_t kNewDiv7[4]  = {0x25u, 0x49u, 0x92u, 0x24u};
+                static constexpr uint8_t kOrigM1[4]   = {0x01u, 0x00u, 0x00u, 0x00u};
+                static constexpr uint8_t kNewM2[4]    = {0x02u, 0x00u, 0x00u, 0x00u};
+                if (std::memcmp(p_div + 1u, kOrigDiv3, 4u) == 0 &&
+                    std::memcmp(p_mod + 3u, kOrigM1, 4u) == 0) {
+                    const bool ok1 = eng::patch::InstallCodeBytesPatch(
+                        "STELLARIS_ParForGrain_ShipDiv7", div3_addr, kOrigDiv3, kNewDiv7, 4u);
+                    const bool ok2 = eng::patch::InstallCodeBytesPatch(
+                        "STELLARIS_ParForGrain_ShipMode2", mode_addr, kOrigM1, kNewM2, 4u);
+                    if (ok1 && ok2) ++gcnt;
+                }
+            }
+        }
+        // Site 2: PopFaction ParFor `mov r9d, 1` -> `mov r9d, 3` (grain=1)
+        if (s.rva_parfor_grain_faction_mode) {
+            const uintptr_t fac_addr = host_base + s.rva_parfor_grain_faction_mode;
+            const auto* p_fac = reinterpret_cast<const uint8_t*>(fac_addr - 2u);
+            static constexpr uint8_t kOrigM1[4] = {0x01u, 0x00u, 0x00u, 0x00u};
+            static constexpr uint8_t kNewM3[4]  = {0x03u, 0x00u, 0x00u, 0x00u};
+            if (p_fac[0] == 0x41u && p_fac[1] == 0xB9u && std::memcmp(p_fac + 2u, kOrigM1, 4u) == 0) {
+                if (eng::patch::InstallCodeBytesPatch(
+                        "STELLARIS_ParForGrain_FactionMode3", fac_addr, kOrigM1, kNewM3, 4u)) {
+                    ++gcnt;
+                }
+            }
+        }
+        // Site 3: PlanetDaily caller `mov dword ptr [rbp+disp32], 1` -> `2` ((N/W)/7)
+        if (s.rva_parfor_grain_planet_mode) {
+            const uintptr_t pln_addr = host_base + s.rva_parfor_grain_planet_mode;
+            const auto* p_pln = reinterpret_cast<const uint8_t*>(pln_addr - 6u);
+            static constexpr uint8_t kOrigM1[4] = {0x01u, 0x00u, 0x00u, 0x00u};
+            static constexpr uint8_t kNewM2[4]  = {0x02u, 0x00u, 0x00u, 0x00u};
+            if (p_pln[0] == 0xC7u && p_pln[1] == 0x85u && std::memcmp(p_pln + 6u, kOrigM1, 4u) == 0) {
+                if (eng::patch::InstallCodeBytesPatch(
+                        "STELLARIS_ParForGrain_PlanetMode2", pln_addr, kOrigM1, kNewM2, 4u)) {
+                    ++gcnt;
+                }
+            }
+        }
+        g_parfor_grain_patched = gcnt;
+        if (gcnt > 0u) any_ok = true;
+    }
+
     return any_ok;
 }
 
@@ -867,8 +928,9 @@ ThreadPoolStats GetThreadPoolStats() noexcept {
     st.pinned_eff         = g_pinned_eff.load(std::memory_order_relaxed);
     st.norm_orig          = g_norm_orig.load(std::memory_order_relaxed);
     st.norm_clamped       = g_norm_clamped.load(std::memory_order_relaxed);
-    st.low_orig           = g_low_orig.load(std::memory_order_relaxed);
-    st.low_clamped        = g_low_clamped.load(std::memory_order_relaxed);
+    st.low_orig             = g_low_orig.load(std::memory_order_relaxed);
+    st.low_clamped          = g_low_clamped.load(std::memory_order_relaxed);
+    st.parfor_grain_patched = g_parfor_grain_patched;
     return st;
 }
 

@@ -52,6 +52,8 @@ EngineAccelStats GetEngineAccelStats() noexcept;
 // Shared ParallelFor MT scope epoch & active flag for worker-thread caches
 uint32_t GetParForMtEpoch() noexcept;
 bool     IsParForMtActive() noexcept;
+void     EnterParForMtScope() noexcept;
+void     LeaveParForMtScope() noexcept;
 
 // Direct address of DetourEventScopeIsValid when A1 LUT hook is installed (0 otherwise)
 uintptr_t GetEventScopeIsValidDetourAddr() noexcept;

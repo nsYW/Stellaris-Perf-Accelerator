@@ -2584,6 +2584,15 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_deferred_varval_mod_links_slot,
                 s.rva_clear_deferred_varval_mod_links, static_cast<unsigned>(s.near_clear_deferred_varval_mod_links));
 
+    CHECK(s.rva_parfor_grain_ship_div3 != 0u && s.rva_parfor_grain_ship_mode != 0u &&
+          s.rva_parfor_grain_faction_mode != 0u && s.rva_parfor_grain_planet_mode != 0u,
+          "ParFor grain-refinement 0-RVA resolution failed: ship=0x%X/0x%X faction=0x%X planet=0x%X",
+          s.rva_parfor_grain_ship_div3, s.rva_parfor_grain_ship_mode,
+          s.rva_parfor_grain_faction_mode, s.rva_parfor_grain_planet_mode);
+    std::printf("       ParFor Grain Refine (3 sites): Ship=0x%X/0x%X Faction=0x%X Planet=0x%X\n",
+                s.rva_parfor_grain_ship_div3, s.rva_parfor_grain_ship_mode,
+                s.rva_parfor_grain_faction_mode, s.rva_parfor_grain_planet_mode);
+
     // Disk-cache round-trip test (cold write -> warm load -> bit-exact comparison)
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
@@ -2613,6 +2622,10 @@ void TestLiveBinarySigs(const char* exe_path) {
         CHECK(s_warm.from_disk_cache, "Expected warm run from_disk_cache == true");
         CHECK(s_warm.rva_daily_update == s.rva_daily_update &&
               s_warm.rva_swapchain_present == s.rva_swapchain_present &&
+              s_warm.rva_parfor_grain_ship_div3 == s.rva_parfor_grain_ship_div3 &&
+              s_warm.rva_parfor_grain_ship_mode == s.rva_parfor_grain_ship_mode &&
+              s_warm.rva_parfor_grain_faction_mode == s.rva_parfor_grain_faction_mode &&
+              s_warm.rva_parfor_grain_planet_mode == s.rva_parfor_grain_planet_mode &&
               s_warm.rva_task_wait == s.rva_task_wait &&
               s_warm.rva_worker_try_pop == s.rva_worker_try_pop &&
               s_warm.rva_modifier_get_value == s.rva_modifier_get_value &&

@@ -93,15 +93,19 @@ constexpr size_t kMaxParForLaunchers = 24u;
 FnParForLauncher      g_orig_parfor_launchers[kMaxParForLaunchers]{};
 uint32_t              g_parfor_launcher_rvas[kMaxParForLaunchers]{};
 uint32_t              g_parfor_launchers_hooked = 0u;
+uint32_t              g_async_ai_dispatch_rva   = 0u;
 thread_local uint32_t t_parfor_launcher_depth   = 0u;
 
 template <size_t Idx>
 uint64_t __fastcall DetourParForLauncher(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                          uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    const bool track_mt = (g_async_ai_dispatch_rva != 0u && g_parfor_launcher_rvas[Idx] == g_async_ai_dispatch_rva);
     ++t_parfor_launcher_depth;
+    if (track_mt) stellaris_engine::EnterParForMtScope();
     stellaris_deep::EnterMainParForScope();
     const uint64_t r = g_orig_parfor_launchers[Idx](a1, a2, a3, a4, a5, a6, a7, a8);
     stellaris_deep::LeaveMainParForScope();
+    if (track_mt) stellaris_engine::LeaveParForMtScope();
     if (--t_parfor_launcher_depth == 0u) {
         NotifyModifierBarrier();
         stellaris_lategame::NotifyParForBarrierDone();
@@ -7611,6 +7615,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         // Also wrap CAIManager::ParallelUpdate so single-threaded & parallel AI phases share the barrier scope
         add_unique_launcher(s.rva_ai_par_update_fn, s.near_ai_par_update_fn);
 
+        g_async_ai_dispatch_rva = s.rva_async_ai_dispatch_fn;
         uint32_t lh = 0u;
         for (uint32_t k = 0u; k < uniq_cnt; ++k) {
             const uintptr_t addr = host_base + seen_rvas[k];
@@ -8049,6 +8054,14 @@ SimAccelStats GetSimAccelStats() noexcept {
     st.varval_uaf_nulled       = g_uaf_links_nulled.load(std::memory_order_relaxed);
     st.jit_wx_dual_mapped      = g_st_jit_wx_dual.load(std::memory_order_acquire) || ckit::jit::IsJitWxDualMapped();
     return st;
+}
+
+bool IsParForLauncherHooked(uint32_t rva) noexcept {
+    if (!rva) return false;
+    for (uint32_t i = 0u; i < g_parfor_launchers_hooked && i < kMaxParForLaunchers; ++i) {
+        if (g_parfor_launcher_rvas[i] == rva) return true;
+    }
+    return false;
 }
 
 int32_t PruneMapIconArrayFast(uint8_t* icon_arr,

@@ -7,7 +7,7 @@ struct FrameGovConfig {
     bool   fg_speed5_decouple             = true;
     bool   fg_invasive_scene_skip         = false; // Permanently OFF: pure render pacing only
     double fg_speed5_render_ms            = 16.0;
-    double fg_speed5_lategame_render_ms   = 66.0;
+    double fg_speed5_lategame_render_ms   = 100.0;
     double fg_speed5_midtick_render_ms    = 125.0;
     double fg_input_grace_ms              = 300.0;
     double bg_render_interval_ms          = 350.0;

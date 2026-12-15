@@ -863,6 +863,12 @@ struct ResolvedSigs {
     uint32_t rva_deferred_varval_mod_links_slot  = 0; // Global g_pDeferredModifierLinks slot
     uint32_t rva_clear_deferred_varval_mod_links = 0; // ClearDeferredModifierLinks
 
+    // Native CPdxParallelFor grain-refinement immediate patch sites (0-RVA, 0-LSB)
+    uint32_t rva_parfor_grain_ship_div3          = 0; // UpdateShipParallel inlined /3 magic imm32 (0x55555556 -> 0x24924925)
+    uint32_t rva_parfor_grain_ship_mode          = 0; // UpdateShipParallel inlined mode imm32 (1 -> 2)
+    uint32_t rva_parfor_grain_faction_mode       = 0; // PopFaction ParFor `mov r9d, 1` imm32 (1 -> 3)
+    uint32_t rva_parfor_grain_planet_mode        = 0; // PlanetDaily caller `mov dword ptr [rbp+disp32], 1` imm32 (1 -> 2)
+
     // Legacy scalar zlib 1.2.8 cluster
     uint32_t rva_zlib_deflate_init2   = 0;
     uint32_t rva_zlib_deflate         = 0;

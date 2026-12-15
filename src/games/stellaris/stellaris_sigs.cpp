@@ -22,10 +22,10 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
-constexpr uint32_t kCacheVersion = 3u;
+constexpr uint32_t kCacheVersion = 4u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v107_0rva_varval_uaf_guard_20261215";
+    static constexpr char kTag[] = "stellaris_perf_accel_v110_0rva_parfor_grain_20261215";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -7206,7 +7206,201 @@ void ResolveVarValUafGuard(const sig_engine::PeView& pe, ResolvedSigs& out) {
     }
 }
 
-constexpr uint32_t kRvaCount = 722u;
+void ResolveParForGrainSites(const sig_engine::PeView& pe, ResolvedSigs& out) {
+    // Helper: verify a function is CPdxParallelForConfig by confirming both /7 and /3 magic multipliers
+    auto is_parfor_cfg_fn = [&](uint32_t fn_rva) noexcept -> bool {
+        if (!fn_rva || !pe.IsExecRva(fn_rva)) return false;
+        uint32_t fb = 0u, fe = 0u;
+        if (!pe.LookupFunction(fn_rva, fb, fe) || fb != fn_rva || fe <= fb) return false;
+        const uint32_t fsz = fe - fb;
+        if (fsz < 0x80u || fsz > 0x400u) return false;
+        const uint8_t* p = pe.RvaToPtr(fb, fsz);
+        if (!p) return false;
+        static constexpr uint8_t kMagic7[5] = {0xB8u, 0x93u, 0x24u, 0x49u, 0x92u};
+        static constexpr uint8_t kMagic3[5] = {0xB8u, 0x56u, 0x55u, 0x55u, 0x55u};
+        return ContainsBytes(p, fsz, kMagic7, sizeof(kMagic7)) &&
+               ContainsBytes(p, fsz, kMagic3, sizeof(kMagic3));
+    };
+
+    // 1. UpdateShipParallel: unique string -> inlined /3 magic + mode=1 immediate
+    {
+        static constexpr char kShipStr[] = "UpdateShipParallel, created %d random values, last one is %d";
+        const uint32_t fn_rva = ResolveUniqueStringFn(pe, kShipStr, sizeof(kShipStr) - 1u, true);
+        uint32_t fb = 0u, fe = 0u;
+        if (fn_rva && pe.LookupFunction(fn_rva, fb, fe) && fe > fb) {
+            const uint32_t fsz = fe - fb;
+            const uint8_t* p = pe.RvaToPtr(fb, fsz);
+            if (p) {
+                static constexpr uint8_t kDiv3Seq[14] = {
+                    0xB8u, 0x56u, 0x55u, 0x55u, 0x55u, // mov eax, 0x55555556
+                    0xF7u, 0xE9u,                      // imul ecx
+                    0x8Bu, 0xC2u,                      // mov eax, edx
+                    0xC1u, 0xE8u, 0x1Fu,               // shr eax, 31
+                    0x03u, 0xD0u                       // add edx, eax
+                };
+                uint32_t match_cnt = 0u;
+                uint32_t div3_imm  = 0u;
+                uint32_t mode_imm  = 0u;
+                for (uint32_t off = 0u; off + sizeof(kDiv3Seq) + 0x20u <= fsz; ++off) {
+                    if (std::memcmp(p + off, kDiv3Seq, sizeof(kDiv3Seq)) == 0) {
+                        uint32_t m_off = 0u;
+                        for (uint32_t k = static_cast<uint32_t>(sizeof(kDiv3Seq)); k + 7u <= 0x28u && off + k + 7u <= fsz; ++k) {
+                            if (p[off + k] == 0xC7u && p[off + k + 1u] == 0x45u &&
+                                p[off + k + 3u] == 0x01u && p[off + k + 4u] == 0x00u &&
+                                p[off + k + 5u] == 0x00u && p[off + k + 6u] == 0x00u) {
+                                m_off = off + k + 3u;
+                                break;
+                            }
+                        }
+                        if (m_off) {
+                            ++match_cnt;
+                            div3_imm = fb + off + 1u;
+                            mode_imm = fb + m_off;
+                        }
+                    }
+                }
+                if (match_cnt == 1u) {
+                    out.rva_parfor_grain_ship_div3 = div3_imm;
+                    out.rva_parfor_grain_ship_mode = mode_imm;
+                }
+            }
+        }
+    }
+
+    // 2 & 3. Walk direct calls in DailyTick for PopFaction ParFor and PlanetDaily ParFor
+    uint32_t dt_b = 0u, dt_e = 0u;
+    if (out.rva_daily_update && pe.LookupFunction(out.rva_daily_update, dt_b, dt_e) && dt_e > dt_b) {
+        const uint32_t dt_sz = dt_e - dt_b;
+        const uint8_t* dt_p  = pe.RvaToPtr(dt_b, dt_sz);
+
+        static constexpr char kSupStr[] = "SUPPORT_FROM_CITIZEN_POPS";
+        static constexpr char kAppStr[] = "FACTION_APPROVAL_MODIFIER";
+        const uint32_t fn_sup = ResolveUniqueStringFn(pe, kSupStr, sizeof(kSupStr) - 1u, true);
+        const uint32_t fn_app = ResolveUniqueStringFn(pe, kAppStr, sizeof(kAppStr) - 1u, true);
+
+        auto fn_calls_target = [&](uint32_t fn_rva, uint32_t tgt_a, uint32_t tgt_b) noexcept -> bool {
+            if (!fn_rva || !pe.IsExecRva(fn_rva)) return false;
+            // Note: MSVC shrink-wrapping can split lambda .pdata entries; scan bounded window up to int3 pad
+            bool hit_a = false, hit_b = (tgt_b == 0u);
+            ForEachInsnFrom(pe, fn_rva, 0x180u, [&](uint32_t off, const uint8_t* ptr, const sig_x64::InsnInfo& info) -> bool {
+                if (ptr[0] == 0xCCu) return false;
+                if (info.is_direct_call_rel32) {
+                    const uint32_t dst = ValidDirectBranchTarget(pe, fn_rva + off, info);
+                    if (dst == tgt_a) hit_a = true;
+                    if (tgt_b && dst == tgt_b) hit_b = true;
+                    if (hit_a && hit_b) return false;
+                }
+                return true;
+            });
+            return hit_a && hit_b;
+        };
+
+        uint32_t fac_hits = 0u, fac_imm = 0u;
+        uint32_t pln_hits = 0u, pln_imm = 0u;
+
+        if (dt_p) {
+            ForEachInsnFrom(pe, dt_b, dt_sz, [&](uint32_t off, const uint8_t*, const sig_x64::InsnInfo& info) -> bool {
+                if (!info.is_direct_call_rel32) return true;
+                const uint32_t call_rva = dt_b + off;
+                const uint32_t cand = ValidDirectBranchTarget(pe, call_rva, info);
+                uint32_t cb = 0u, ce = 0u;
+                if (!cand || !pe.LookupFunction(cand, cb, ce) || cb != cand || ce <= cb) return true;
+                const uint32_t csz = ce - cb;
+                if (csz < 0x60u || csz > 0x600u) return true;
+                const uint8_t* cp = pe.RvaToPtr(cb, csz);
+                if (!cp) return true;
+
+                uint32_t cfg_call_off = 0u;
+                bool calls_fac_lambda = false;
+                bool calls_pln_lambda = false;
+                static constexpr uint8_t kImul278[7] = {0x48u, 0x69u, 0xD0u, 0x78u, 0x02u, 0x00u, 0x00u};
+
+                ForEachInsnFrom(pe, cb, csz, [&](uint32_t coff, const uint8_t*, const sig_x64::InsnInfo& ci) -> bool {
+                    if (!ci.is_direct_call_rel32) return true;
+                    const uint32_t sub = ValidDirectBranchTarget(pe, cb + coff, ci);
+                    if (!sub) return true;
+                    if (!cfg_call_off && is_parfor_cfg_fn(sub)) {
+                        cfg_call_off = coff;
+                    } else {
+                        if (fn_sup && fn_app && !calls_fac_lambda && fn_calls_target(sub, fn_sup, fn_app)) {
+                            calls_fac_lambda = true;
+                        }
+                        if (!calls_pln_lambda) {
+                            uint32_t sb = 0u, se = 0u;
+                            if (pe.LookupFunction(sub, sb, se) && sb == sub && se > sb && (se - sb) <= 0x300u) {
+                                const uint8_t* sp = pe.RvaToPtr(sb, se - sb);
+                                if (sp && ContainsBytes(sp, se - sb, kImul278, sizeof(kImul278))) {
+                                    calls_pln_lambda = true;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                });
+
+                // Site 2: PopFaction ParFor (`41 B9 01 00 00 00` right before `call CPdxParallelForConfig`)
+                if (cfg_call_off >= 6u && calls_fac_lambda) {
+                    const uint32_t win_lo = (cfg_call_off > 0x20u) ? (cfg_call_off - 0x20u) : 0u;
+                    for (uint32_t k = win_lo; k + 6u <= cfg_call_off; ++k) {
+                        if (cp[k] == 0x41u && cp[k + 1u] == 0xB9u &&
+                            cp[k + 2u] == 0x01u && cp[k + 3u] == 0x00u &&
+                            cp[k + 4u] == 0x00u && cp[k + 5u] == 0x00u) {
+                            ++fac_hits;
+                            fac_imm = cb + k + 2u;
+                            break;
+                        }
+                    }
+                }
+
+                // Site 3: PlanetDaily ParFor (`45 8B 0E` = `mov r9d, [r14]` before cfg call;
+                //         caller in DailyTick sets `mov dword ptr [rbp+disp32], 1` and passes `&[rbp+disp32]` in `[rsp+0x38]`)
+                if (cfg_call_off >= 3u && calls_pln_lambda && off >= 0x40u) {
+                    const uint32_t win_lo = (cfg_call_off > 0x18u) ? (cfg_call_off - 0x18u) : 0u;
+                    bool has_mov_r9d_r14 = false;
+                    for (uint32_t k = win_lo; k + 3u <= cfg_call_off; ++k) {
+                        if (cp[k] == 0x45u && cp[k + 1u] == 0x8Bu && cp[k + 2u] == 0x0Eu) {
+                            has_mov_r9d_r14 = true;
+                            break;
+                        }
+                    }
+                    if (has_mov_r9d_r14) {
+                        // Scan backward before call_rva in DailyTick for `48 8D 85 <disp32> 48 89 44 24 38`
+                        const uint32_t lea_lo = (off > 0x50u) ? (off - 0x50u) : 0u;
+                        for (uint32_t j = off - 12u; j >= lea_lo; --j) {
+                            if (dt_p[j] == 0x48u && dt_p[j + 1u] == 0x8Du && dt_p[j + 2u] == 0x85u &&
+                                dt_p[j + 7u] == 0x48u && dt_p[j + 8u] == 0x89u && dt_p[j + 9u] == 0x44u &&
+                                dt_p[j + 10u] == 0x24u && dt_p[j + 11u] == 0x38u) {
+                                uint32_t disp = 0u;
+                                std::memcpy(&disp, dt_p + j + 3u, 4u);
+                                const uint32_t mov_lo = (j > 0x40u) ? (j - 0x40u) : 0u;
+                                for (uint32_t m = j - 10u; m >= mov_lo; --m) {
+                                    uint32_t mdisp = 0u;
+                                    std::memcpy(&mdisp, dt_p + m + 2u, 4u);
+                                    if (dt_p[m] == 0xC7u && dt_p[m + 1u] == 0x85u && mdisp == disp &&
+                                        dt_p[m + 6u] == 0x01u && dt_p[m + 7u] == 0x00u &&
+                                        dt_p[m + 8u] == 0x00u && dt_p[m + 9u] == 0x00u) {
+                                        ++pln_hits;
+                                        pln_imm = dt_b + m + 6u;
+                                        break;
+                                    }
+                                    if (m == mov_lo) break;
+                                }
+                                break;
+                            }
+                            if (j == lea_lo) break;
+                        }
+                    }
+                }
+                return true;
+            });
+        }
+
+        if (fac_hits == 1u) out.rva_parfor_grain_faction_mode = fac_imm;
+        if (pln_hits == 1u) out.rva_parfor_grain_planet_mode  = pln_imm;
+    }
+}
+
+constexpr uint32_t kRvaCount = 726u;
 constexpr uint32_t kOffCount = 34u;
 constexpr uint32_t kNearLensBytes = 384u;
 constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
@@ -7482,7 +7676,9 @@ void PackToCache(const ResolvedSigs& s,
         s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn,
         s.rva_remove_all_districts_fn, s.rva_district_db_ptr, s.rva_rad_get_target_fn,
         s.iat_get_dblclick, s.rva_mapicon_pool_insert_fn,
-        s.rva_varval_dtor, s.rva_deferred_varval_mod_links_slot, s.rva_clear_deferred_varval_mod_links
+        s.rva_varval_dtor, s.rva_deferred_varval_mod_links_slot, s.rva_clear_deferred_varval_mod_links,
+        s.rva_parfor_grain_ship_div3, s.rva_parfor_grain_ship_mode,
+        s.rva_parfor_grain_faction_mode, s.rva_parfor_grain_planet_mode
     };
     offs = {
         s.off_task_impl, s.off_task_state, s.off_worker_prio, s.off_lane_scouting,
@@ -8615,6 +8811,10 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.rva_varval_dtor                     = rvas[719];
     s.rva_deferred_varval_mod_links_slot  = rvas[720];
     s.rva_clear_deferred_varval_mod_links = rvas[721];
+    s.rva_parfor_grain_ship_div3          = rvas[722];
+    s.rva_parfor_grain_ship_mode          = rvas[723];
+    s.rva_parfor_grain_faction_mode       = rvas[724];
+    s.rva_parfor_grain_planet_mode        = rvas[725];
 
     s.off_task_impl       = offs[0];
     s.off_task_state      = offs[1];
@@ -9103,6 +9303,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     ResolveRemoveAllDistrictsGuard(pe, out);
     ResolveMapIconPruneClones(pe, out);
     ResolveVarValUafGuard(pe, out);
+    ResolveParForGrainSites(pe, out);
 
     uint32_t off_cnt = 0u;
     if (out.off_task_impl)       ++off_cnt;
