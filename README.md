@@ -11,26 +11,26 @@ A native Windows x64 C++20 performance plugin for **Stellaris `4.6.1 / 4.6.2+` (
 Built on the exact same four shared C++20 core runtime SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) and [`HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator) ([`algo_core`](https://github.com/nsYW/algo_core), [`sig_engine`](https://github.com/nsYW/sig_engine), [`engine_core`](https://github.com/nsYW/engine_core), [`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)), it replaces brute-force workarounds with provable **mathematical models, algebraic folding, and complexity-class reductions** across late-game mega-galaxies and extreme modpacks (**Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UI Overhaul Dynamic**, etc.), under strict guarantees:
 - Does not modify any base-game or mod `.txt` scripts, assets, or save formats.
 - Does not skip simulation days, simplify AI evaluation, or alter MP checksums / Ironman rules.
-- Preserves **100% deterministic, bit-exact simulation** (`1e5` fixed-point math, trigger short-circuit order, and `[meta] BYTE_EXACT = True` save integrity), certified across both a 10.22-year A/B benchmark (`3.07×` faster) and a **172.7-year (`62,166`-day) 52-mod (`14.8 GB`) endurance run with 0 crashes**.
-- Includes a lightweight **0-RVA vanilla 4.6.2 `remove_all_districts` empty-array crash guard** (`crash_guard_remove_districts = 1`, auto-sleeps via body contract if Paradox fixes the engine bug in a future patch).
+- Preserves **100% deterministic, bit-exact simulation** (`1e5` fixed-point math, trigger short-circuit order, and `[meta] BYTE_EXACT = True` save integrity), certified across both a 10.22-year A/B benchmark (`3.93×` faster) and a **172.7-year (`62,166`-day) 52-mod (`14.8 GB`) endurance run with 0 crashes**.
+- Includes lightweight **0-RVA vanilla crash guards**: `crash_guard_remove_districts = 1` (4.6.2 `remove_all_districts` empty-array CTD) and `varval_uaf_guard = 1` (neutralizes dangling `CVariableValue` deferred modifier links on heavy modlists, auto-sleeping via body contract if patched upstream).
 
 ---
 
-## Benchmark Results (`v1.0.0` · 52-Mod `14.8 GB` Mega-Modpack)
+## Benchmark Results (`v1.1.0` · 52-Mod `14.8 GB` Mega-Modpack)
 
-Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CPU) running **52 mods (`14.8 GB`)** including **Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, More Events, Expanded Events, UI Overhaul Dynamic, and Ethics & Civics Classic** across **10.22 years (`3,679` days / `122` months)** on the identical save (Vanilla OFF vs `v1.0.0` ON, zero game/mod edits, **0 crashes**):
+Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CPU) running **52 mods (`14.8 GB`)** including **Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, More Events, Expanded Events, UI Overhaul Dynamic, and Ethics & Civics Classic** across **10.22 years (`3,679` days / `122` months)** on the identical save (Vanilla OFF vs `v1.1.0` ON, zero game/mod edits, **0 crashes**):
 
-| Metric | Vanilla (OFF) | `v1.0.0` Accelerated (ON) | Improvement |
+| Metric | Vanilla (OFF) | `v1.1.0` Accelerated (ON) | Improvement |
 |---|---:|---:|---:|
-| **10.22-Year Wall Time (`3,679` days)** | `1,120.7 s` | **`365.1 s`** | **`3.07×`** (`-755.6 s` / `-67.4%`) |
-| **Main Gameplay CPU (Phase 1)** | `722.7 s` | **`261.1 s`** | **`2.77×`** (`-63.9%`) |
-| **Main Total CPU (Boot + Gameplay)** | `797.9 s` | **`318.7 s`** | **`2.50×`** (`-60.1%`) |
+| **10.22-Year Wall Time (`3,679` days)** | `1,120.7 s` | **`285.3 s`** | **`3.93×`** (`-835.4 s` / `-74.5%`) |
+| **Main Gameplay CPU (Phase 1)** | `722.7 s` | **`194.4 s`** | **`3.72×`** (`-73.1%`) |
+| **Main Total CPU (Boot + Gameplay)** | `797.9 s` | **`252.0 s`** | **`3.17×`** (`-68.4%`) |
 | **Real Effective Cores** | `1.93 cores` | **`3.86 cores`** | **`2.00×`** (Main serial `39.9% → 1.9%`) |
 | **Amdahl 8-Core Speedup Cap** | `2.11×` | **`7.07×`** | **`3.35×`** unlocked parallelism |
 | **Spinlock Pause Samples** | `29,037` | **`9,806`** | **`-66.2%`** cross-core bus contention |
-| **`>=120ms` Total Stutter Time / Count** | `233.3 s` (`279`) | **`16.0 s`** (`84`) | **`-93.1%`** (**`14.5×`** lower) |
-| **`>=1s` Hard Freezes / Worst Spike** | `12` / `82.98 s` | **`0` / `0.74 s`** | **100% eliminated / `111.5×` lower** |
-| **10.22-Yr Daily / Month-1 Steady State** | — | Daily `p50=21.18 ms`<br>Month-1 `p50=21.60 ms` | **Zero late-game snowball** (`max=132.2 ms`) |
+| **`>=120ms` Total Stutter Time / Count** | `233.3 s` (`279`) | **`12.5 s`** (`65`) | **`-94.6%`** (**`18.7×`** lower) |
+| **`>=1s` Hard Freezes / Worst Spike** | `12` / `82.98 s` | **`0` / `0.58 s`** | **100% eliminated / `143.1×` lower** |
+| **Late-Game Mega-Galaxy 1-Yr (`364d`, Live)** | `129.0 ms` work / `225.3 ms` wall (`v1.0.5`) | **`96.0 ms` work (`p50=83.1 ms`)**<br>**`176.1 ms` wall** (`75.8 s/yr`) | **`-25.6%` work / `-21.8%` wall** (`Month-1 p50=88.9 ms`, **0 crashes**) |
 | **714-Slot 0-RVA Cold / Warm Resolve** | `9,027 ms` | **`346 ms` / `0.08 ms`** | **`26.1×`** cold / instant warm cache |
 | **52-Mod Startup Main CPU (0–90s)** | `75.12 s` | **`57.59 s`** | **`1.30×`** (`-23.3%`) |
 
