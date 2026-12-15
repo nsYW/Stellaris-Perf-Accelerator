@@ -16,6 +16,7 @@
 #include "stellaris_ultra_accel.h"
 #include "stellaris_startup.h"
 #include "stellaris_save_accel.h"
+#include "stellaris_mp_accel.h"
 #include "stellaris_common.h"
 #include "zlib_ng_bridge.h"
 #include "jit_x64.h"
@@ -557,6 +558,35 @@ void TestJzmcAndKswiFlagParity() {
               "J-ZMC stale miss after JzmcInvalidateOwner!");
     }
     CHECK(total_rejects > 1500u, "Expected >1500 J-ZMC zero-rejects, got %u", total_rejects);
+
+    // Late-game / heavy-mod stress: 150 active modifiers in one CModifier -> 768-bit 3-hash Bloom
+    // must maintain 0 FN and >85% fast-reject rate (vs ~37% reject rate on legacy 256-bit Bloom!).
+    {
+        uint8_t lg_owner = 0u;
+        constexpr int32_t kLgCnt = 150;
+        std::vector<int32_t> lg_keys(static_cast<size_t>(kLgCnt));
+        std::vector<uint8_t> lg_present(16384u, 0u);
+        for (int32_t i = 0; i < kLgCnt; ++i) {
+            const int32_t k = static_cast<int32_t>(rng() % 16000u);
+            lg_keys[static_cast<size_t>(i)] = k;
+            lg_present[static_cast<size_t>(k)] = 1u;
+        }
+        for (int32_t i = 0; i < kLgCnt; ++i) {
+            CHECK(stellaris_sim::JzmcMayContainKey(&lg_owner, lg_keys.data(), kLgCnt, lg_keys[static_cast<size_t>(i)]),
+                  "Late-game 768-bit J-ZMC false negative key=%d", lg_keys[static_cast<size_t>(i)]);
+        }
+        uint32_t lg_absent = 0u, lg_rejected = 0u;
+        for (int32_t k = 0; k < 16000; k += 17) {
+            if (!lg_present[static_cast<size_t>(k)]) {
+                ++lg_absent;
+                if (!stellaris_sim::JzmcMayContainKey(&lg_owner, lg_keys.data(), kLgCnt, k)) {
+                    ++lg_rejected;
+                }
+            }
+        }
+        CHECK(lg_absent > 500u && lg_rejected * 100u >= lg_absent * 85u,
+              "Late-game 150-key 768-bit Bloom reject rate too low: %u/%u", lg_rejected, lg_absent);
+    }
 
     // K-SWI 8-wide unaligned SSE2 uint16_t flag scan parity (5,000 cases incl. offsets +0..+7)
     const int32_t flag_sizes[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 65, 128};
@@ -1448,6 +1478,26 @@ void TestLiveBinarySigs(const char* exe_path) {
     CHECK(s.rva_daily_update != 0u && s.near_daily_update >= 5u, "DailyUpdate missing (0x%X near=%u)", s.rva_daily_update, s.near_daily_update);
     CHECK(s.rva_swapchain_present != 0u && s.near_swapchain_present >= 5u && s.off_present_vsync != 0u,
           "Present missing (0x%X near=%u off=0x%X)", s.rva_swapchain_present, s.near_swapchain_present, s.off_present_vsync);
+
+    {
+        stellaris_mp::ResolvedMpSigs ms{};
+        const bool mp_ok = stellaris_mp::ProbeStellarisMpSigs(reinterpret_cast<uintptr_t>(img.data()), false, ms);
+        CHECK(mp_ok && ms.offsets_verified &&
+              ms.rva_lf_dtor != 0u && ms.rva_lf_start != 0u && ms.rva_lf_send_next != 0u &&
+              ms.rva_lf_update != 0u && ms.rva_lf_receive != 0u && ms.rva_lf_vtable != 0u &&
+              ms.rva_op_new != 0u && ms.rva_send_chunk_ctor != 0u && ms.rva_post_command != 0u &&
+              ms.rva_steam_send != 0u && ms.rva_nakama_send != 0u,
+              "Stellaris 0-RVA CLargeFile MP probe failed (dtor=0x%X start=0x%X send=0x%X upd=0x%X rx=0x%X vt=0x%X new=0x%X ctor=0x%X post=0x%X steam=0x%X nak=0x%X ver=%d)",
+              ms.rva_lf_dtor, ms.rva_lf_start, ms.rva_lf_send_next, ms.rva_lf_update,
+              ms.rva_lf_receive, ms.rva_lf_vtable, ms.rva_op_new, ms.rva_send_chunk_ctor,
+              ms.rva_post_command, ms.rva_steam_send, ms.rva_nakama_send, ms.offsets_verified ? 1 : 0);
+        if (mp_ok) {
+            std::printf("[PASS] Stellaris 0-RVA CLargeFile MP probe: vt=0x%08X dtor=0x%08X start=0x%08X send=0x%08X upd=0x%08X rx=0x%08X new=0x%08X ctor=0x%08X post=0x%08X steam=0x%08X nak=0x%08X\n",
+                        ms.rva_lf_vtable, ms.rva_lf_dtor, ms.rva_lf_start, ms.rva_lf_send_next,
+                        ms.rva_lf_update, ms.rva_lf_receive, ms.rva_op_new, ms.rva_send_chunk_ctor,
+                        ms.rva_post_command, ms.rva_steam_send, ms.rva_nakama_send);
+        }
+    }
 
     CHECK(s.rva_task_wait != 0u && s.near_task_wait >= 5u && s.off_task_impl != 0u && s.off_task_state != 0u,
           "CTask::Wait missing (0x%X impl=0x%X state=0x%X)", s.rva_task_wait, s.off_task_impl, s.off_task_state);
@@ -2522,6 +2572,18 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_mapicon_pool_insert_fn,
                 s.iat_get_dblclick);
 
+    CHECK(s.rva_varval_dtor != 0u && s.near_varval_dtor >= 5u &&
+          s.rva_deferred_varval_mod_links_slot != 0u &&
+          s.rva_clear_deferred_varval_mod_links != 0u && s.near_clear_deferred_varval_mod_links >= 5u,
+          "VarVal UAF Guard 0-RVA resolution failed: dtor=0x%X(near=%u) slot=0x%X clear=0x%X(near=%u)",
+          s.rva_varval_dtor, static_cast<unsigned>(s.near_varval_dtor),
+          s.rva_deferred_varval_mod_links_slot,
+          s.rva_clear_deferred_varval_mod_links, static_cast<unsigned>(s.near_clear_deferred_varval_mod_links));
+    std::printf("       VarVal UAF Guard: ~CVariableValue=0x%X(near=%u) g_pDeferredModifierLinks=0x%X Clear=0x%X(near=%u)\n",
+                s.rva_varval_dtor, static_cast<unsigned>(s.near_varval_dtor),
+                s.rva_deferred_varval_mod_links_slot,
+                s.rva_clear_deferred_varval_mod_links, static_cast<unsigned>(s.near_clear_deferred_varval_mod_links));
+
     // Disk-cache round-trip test (cold write -> warm load -> bit-exact comparison)
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
@@ -2912,6 +2974,11 @@ void TestLiveBinarySigs(const char* exe_path) {
               s_warm.rva_any_system_trig_fn == s.rva_any_system_trig_fn &&
               s_warm.rva_filter_sys_cands_fn == s.rva_filter_sys_cands_fn &&
               s_warm.rva_find_sys_fleet_act_fn == s.rva_find_sys_fleet_act_fn &&
+              s_warm.rva_varval_dtor == s.rva_varval_dtor &&
+              s_warm.near_varval_dtor == s.near_varval_dtor &&
+              s_warm.rva_deferred_varval_mod_links_slot == s.rva_deferred_varval_mod_links_slot &&
+              s_warm.rva_clear_deferred_varval_mod_links == s.rva_clear_deferred_varval_mod_links &&
+              s_warm.near_clear_deferred_varval_mod_links == s.near_clear_deferred_varval_mod_links &&
               s_warm.off_country_hi_delta == s.off_country_hi_delta &&
               s_warm.off_ship_alive_vslot == s.off_ship_alive_vslot &&
               (s.off_ship_alive_vslot == 0x308u || s.off_ship_alive_vslot == 0x318u) &&
@@ -4604,6 +4671,182 @@ int main(int argc, char** argv) {
         CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 40, mk_ptr(0x500000u), mk_ptr(0x600000u)) == 1u,
               "CbDedup Country 3 hit missing");
         std::printf("[PASS] CasusBelli O(1) dedup ABA heap-address-reuse regression test (0 stale hits across countries)\n");
+    }
+    {
+        uint8_t* page = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        CHECK(page != nullptr, "VirtualAlloc RWX test page failed");
+        if (page) {
+            std::memset(page, 0x90, 4096u);
+            const uintptr_t fn_addr = reinterpret_cast<uintptr_t>(page + 0x100u);
+            page[0x110u] = 0xC3u;
+            const auto dummy_detour_a = +[]() noexcept {};
+            const auto dummy_detour_b = +[]() noexcept {};
+            const size_t base_dups = eng::patch::GetHookStats().duplicate_rejected;
+            const size_t base_cnt  = eng::patch::GetHookConflictCount();
+
+            void* orig_a = nullptr;
+            CHECK(eng::patch::InstallInlineAuto("TEST_Guard_A", fn_addr, 5u, 14u,
+                                                reinterpret_cast<void*>(dummy_detour_a), &orig_a),
+                  "HookGuard first InstallInlineAuto should succeed");
+
+            void* orig_b = nullptr;
+            CHECK(!eng::patch::InstallInlineAuto("TEST_Guard_DupInline", fn_addr, 5u, 14u,
+                                                 reinterpret_cast<void*>(dummy_detour_b), &orig_b),
+                  "HookGuard duplicate InstallInlineAuto must be rejected");
+            CHECK(orig_b == nullptr, "HookGuard rejected hook must not populate out_orig");
+
+            const uint8_t patch5[5] = {0x90u, 0x90u, 0x90u, 0x90u, 0x90u};
+            CHECK(!eng::patch::InstallCodeBytesPatch("TEST_Guard_PartialOverlap", fn_addr + 3u,
+                                                     nullptr, patch5, sizeof(patch5)),
+                  "HookGuard partial byte-range overlap must be rejected");
+            CHECK(!eng::patch::InstallCodeBytesPatch("TEST_Guard_ReverseOverlap", fn_addr - 2u,
+                                                     nullptr, patch5, sizeof(patch5)),
+                  "HookGuard reverse partial overlap must be rejected");
+            CHECK(eng::patch::InstallCodeBytesPatch("TEST_Guard_AdjacentOK", fn_addr + 5u,
+                                                    nullptr, patch5, sizeof(patch5)),
+                  "HookGuard adjacent non-overlapping range should succeed");
+
+            void* dummy_slot = reinterpret_cast<void*>(0x12345678ULL);
+            void* slot_orig1 = nullptr;
+            void* slot_orig2 = nullptr;
+            const uintptr_t slot_va = reinterpret_cast<uintptr_t>(&dummy_slot);
+            CHECK(eng::patch::InstallPtrSlotPatch("TEST_Guard_Slot1", slot_va, 0u,
+                                                  reinterpret_cast<void*>(dummy_detour_a), &slot_orig1),
+                  "HookGuard first PtrSlotPatch should succeed");
+            CHECK(!eng::patch::InstallPtrSlotPatch("TEST_Guard_SlotDup", slot_va, 0u,
+                                                   reinterpret_cast<void*>(dummy_detour_b), &slot_orig2),
+                  "HookGuard duplicate PtrSlotPatch must be rejected");
+
+            CHECK(eng::patch::GetHookStats().duplicate_rejected == base_dups + 4u,
+                  "HookGuard duplicate_rejected count mismatch (got=%zu expected=%zu)",
+                  eng::patch::GetHookStats().duplicate_rejected, base_dups + 4u);
+            eng::patch::HookConflict cf{};
+            CHECK(eng::patch::GetHookConflict(base_cnt, &cf) &&
+                  std::strcmp(cf.rejected_name, "TEST_Guard_DupInline") == 0 &&
+                  std::strcmp(cf.existing_name, "TEST_Guard_A") == 0 &&
+                  cf.rejected_addr == fn_addr && cf.existing_addr == fn_addr,
+                  "HookGuard conflict record #0 mismatch");
+
+            CHECK(eng::patch::UninstallPatchByTarget(fn_addr), "HookGuard uninstall A failed");
+            CHECK(eng::patch::UninstallPatchByTarget(fn_addr + 5u), "HookGuard uninstall adjacent failed");
+            CHECK(eng::patch::UninstallPatchByTarget(slot_va), "HookGuard uninstall slot failed");
+            void* orig_re = nullptr;
+            CHECK(eng::patch::InstallInlineAuto("TEST_Guard_ReinstallOK", fn_addr, 5u, 14u,
+                                                reinterpret_cast<void*>(dummy_detour_b), &orig_re),
+                  "HookGuard re-install after uninstall should succeed");
+            CHECK(eng::patch::UninstallPatchByTarget(fn_addr), "HookGuard cleanup reinstall failed");
+            VirtualFree(page, 0, MEM_RELEASE);
+            std::printf("[PASS] Generic hook_util address-range overlap guard (exact, partial, adjacent, PtrSlot, uninstall+reinstall)\n");
+        }
+    }
+    // Vanilla CVariableValue Deferred Modifier Link UAF Guard unit tests
+    {
+        struct FakeDeferredLink {
+            void*   m_pVarVal; // +0x00
+            uint64_t pad[12];
+        };
+        static uint32_t s_dtor_calls  = 0u;
+        static uint32_t s_clear_calls = 0u;
+        static auto orig_dtor_fn = +[](void*) noexcept { ++s_dtor_calls; };
+        static auto orig_clear_fn = +[](void* arr_v) noexcept {
+            ++s_clear_calls;
+            auto* a = static_cast<stellaris_sim::VarValDeferredPtrArray*>(arr_v);
+            if (a) a->count = 0;
+        };
+
+        s_dtor_calls  = 0u;
+        s_clear_calls = 0u;
+
+        std::vector<void*> link_ptrs;
+        stellaris_sim::VarValDeferredPtrArray deferred_arr{ nullptr, nullptr, 0, 0 };
+        stellaris_sim::VarValDeferredPtrArray* global_slot = &deferred_arr;
+        auto push_link = [&](FakeDeferredLink& lk) {
+            link_ptrs.push_back(&lk);
+            deferred_arr.data     = link_ptrs.data();
+            deferred_arr.capacity = static_cast<int32_t>(link_ptrs.capacity());
+            deferred_arr.count    = static_cast<int32_t>(link_ptrs.size());
+        };
+
+        stellaris_sim::VarValUafConfigureForTest(&global_slot, orig_dtor_fn, orig_clear_fn);
+
+        // 1. Live object survives untouched; single + multi links on destroyed objects are nulled
+        alignas(16) uint8_t obj_live[64]{};
+        alignas(16) uint8_t obj_single[64]{};
+        alignas(16) uint8_t obj_multi[64]{};
+        FakeDeferredLink lk_live{ obj_live, {} };
+        FakeDeferredLink lk_single{ obj_single, {} };
+        FakeDeferredLink lk_multi_a{ obj_multi, {} };
+        FakeDeferredLink lk_multi_b{ obj_multi, {} };
+        push_link(lk_live);
+        push_link(lk_single);
+        push_link(lk_multi_a);
+        push_link(lk_multi_b);
+
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_single);
+        CHECK(s_dtor_calls == 1u, "VarValUaf orig_dtor call count mismatch (1)");
+        CHECK(lk_single.m_pVarVal == nullptr, "VarValUaf single link not nulled");
+        CHECK(lk_live.m_pVarVal == obj_live, "VarValUaf live object erroneously modified");
+        CHECK(lk_multi_a.m_pVarVal == obj_multi && lk_multi_b.m_pVarVal == obj_multi,
+              "VarValUaf unrelated multi links erroneously modified");
+        CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 1u, "VarValUaf nulled count != 1");
+
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_multi);
+        CHECK(s_dtor_calls == 2u, "VarValUaf orig_dtor call count mismatch (2)");
+        CHECK(lk_multi_a.m_pVarVal == nullptr && lk_multi_b.m_pVarVal == nullptr,
+              "VarValUaf multi links not both nulled");
+        CHECK(lk_live.m_pVarVal == obj_live, "VarValUaf live object must stay untouched");
+        CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 3u, "VarValUaf nulled count != 3");
+
+        // 2. ABA address reuse: new obj2 constructed at EXACT same address as destroyed obj_multi
+        FakeDeferredLink lk_aba_reused{ obj_multi, {} };
+        push_link(lk_aba_reused);
+        alignas(16) uint8_t obj_unrelated[64]{};
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_unrelated);
+        CHECK(lk_aba_reused.m_pVarVal == obj_multi,
+              "VarValUaf ABA regression: fresh link at reused address prematurely nulled");
+        CHECK(lk_live.m_pVarVal == obj_live, "VarValUaf live object modified during ABA check");
+        // Now destroy obj2 at reused address -> must null ONLY lk_aba_reused
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_multi);
+        CHECK(lk_aba_reused.m_pVarVal == nullptr, "VarValUaf reused-address object link not nulled on second dtor");
+        CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 4u, "VarValUaf nulled count != 4");
+
+        // 3. External list shrink / clear (cnt < g_indexed_cnt) resets cleanly without OOB read
+        link_ptrs.clear();
+        alignas(16) uint8_t obj_after_shrink[64]{};
+        FakeDeferredLink lk_after_shrink{ obj_after_shrink, {} };
+        push_link(lk_after_shrink); // count == 1 < previous indexed_cnt == 5
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_after_shrink);
+        CHECK(lk_after_shrink.m_pVarVal == nullptr, "VarValUaf post-shrink link not nulled");
+        CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 1, "VarValUaf indexed_cnt not reset to 1");
+        CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 5u, "VarValUaf nulled count != 5");
+
+        // 4. Unrelated CPdxArray passed to ClearDeferredModifierLinks must NOT wipe our index
+        alignas(16) uint8_t obj_keep[64]{};
+        FakeDeferredLink lk_keep{ obj_keep, {} };
+        push_link(lk_keep);
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_unrelated); // index lk_keep
+        CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 2 &&
+              stellaris_sim::VarValUafGetMapSizeForTest() == 1u,
+              "VarValUaf expected indexed_cnt==2 map_size==1 before unrelated clear");
+        stellaris_sim::VarValDeferredPtrArray other_arr{ nullptr, nullptr, 0, 0 };
+        stellaris_sim::VarValUafInvokeClearForTest(&other_arr);
+        CHECK(s_clear_calls == 1u, "VarValUaf orig_clear not called for unrelated array");
+        CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 2 &&
+              stellaris_sim::VarValUafGetMapSizeForTest() == 1u,
+              "VarValUaf unrelated Clear call erroneously wiped index");
+
+        // 5. Real ClearDeferredModifierLinks(*g_pDeferredModifierLinks) reclaims map to 0 bytes
+        stellaris_sim::VarValUafInvokeClearForTest(&deferred_arr);
+        CHECK(s_clear_calls == 2u, "VarValUaf orig_clear not called for target array");
+        CHECK(deferred_arr.count == 0, "VarValUaf orig_clear did not clear deferred_arr.count");
+        CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 0 &&
+              stellaris_sim::VarValUafGetMapSizeForTest() == 0u,
+              "VarValUaf post-clear index not reclaimed to 0");
+        CHECK(lk_keep.m_pVarVal == obj_keep, "VarValUaf live object modified during Clear");
+
+        stellaris_sim::VarValUafResetForTest();
+        std::printf("[PASS] VarVal Deferred Modifier Link UAF Guard unit tests (live, single/multi null, ABA reuse, external shrink, post-clear 0B reclaim)\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

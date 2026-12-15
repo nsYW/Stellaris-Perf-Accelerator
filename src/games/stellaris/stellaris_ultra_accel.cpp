@@ -14,6 +14,7 @@
 #include "stellaris_sim_accel.h"
 
 #include "alt_landmark_astar.h"
+#include "supernode_bitset_conn.h"
 #include "flat_dary_heap.h"
 #include "gen_hash_set.h"
 #include "grid_sdf_cache.h"
@@ -77,10 +78,11 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
     return ep ? ep : 1ull;
 }
 
-// Epoch omitting ParForMtEpoch so nested/background ParFor transitions do not thrash caches
+// Read-only phase epoch: omits ParForMtEpoch and preserves warm caches across inner sub-ParFors
+// inside read-only AI/Focus windows (invalidated on daily tick, session reset, Focus mutation, and outer barriers).
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
-    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetDeepEpoch());
+    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
     const uint64_t ep = (e1 << 32u) | e2;
     return ep ? ep : 1ull;
 }
@@ -627,7 +629,7 @@ struct alignas(64) N9L2Shard {
     N9MemoEntry           ways[kWays]{};
 };
 
-alignas(64) N9L2Shard g_n9_l2[256]{};
+alignas(64) N9L2Shard g_n9_l2[1024]{};
 thread_local N9TlsMemo t_n9_memo;
 
 // Dynamically verified 0-RVA diplomatic action type token IDs (fail-closed: 0xFFFFFFFF = unverified)
@@ -671,7 +673,7 @@ __forceinline bool N9L2Read(uint64_t h,
                             uint32_t type_id,
                             int32_t extra_mod,
                             N9MemoEntry& out) noexcept {
-    const N9L2Shard& sh = g_n9_l2[static_cast<uint32_t>(h >> 12u) & 255u];
+    const N9L2Shard& sh = g_n9_l2[static_cast<uint32_t>(h >> 12u) & 1023u];
     const uint32_t s1 = sh.seq.load(std::memory_order_acquire);
     if ((s1 & 1u) != 0u) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -705,7 +707,7 @@ __forceinline void N9L2Publish(uint64_t h,
                                int32_t extra_mod,
                                int32_t calc_res,
                                uint32_t add_flags) noexcept {
-    N9L2Shard& sh = g_n9_l2[static_cast<uint32_t>(h >> 12u) & 255u];
+    N9L2Shard& sh = g_n9_l2[static_cast<uint32_t>(h >> 12u) & 1023u];
     uint32_t s = sh.seq.load(std::memory_order_relaxed);
     if ((s & 1u) != 0u) return;
     if (!sh.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -2105,7 +2107,7 @@ struct T1DangerTlsSlot {
 };
 
 struct T1DangerTlsCache {
-    static constexpr uint32_t kSlots = 32u;
+    static constexpr uint32_t kSlots = 128u;
     static constexpr uint32_t kMask  = kSlots - 1u;
     T1DangerTlsSlot* slots = nullptr;
 
@@ -2201,9 +2203,9 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
             const uint32_t w   = star_id >> 6u;
             const uint64_t bit = 1ull << (star_id & 63u);
 
-            // Mode A: Inside read-only ParallelFor (TLS 32-slot L1 + Shared 128-slot lock-free L2)
+            // Mode A: Inside read-only ParallelFor (TLS 128-slot L1 + Shared 128-slot lock-free L2)
             if (stellaris_deep::IsInReadOnlyParForContext()) {
-                const uint64_t ep = GetCacheEpoch();
+                const uint64_t ep = GetHostileCacheEpoch();
                 const uint64_t h  = HashT1DangerKey(country, check_ai, cloak_str);
                 T1DangerTlsSlot* tls_tbl = t_t1_danger_tls.Ensure();
                 if (tls_tbl) {
@@ -2722,9 +2724,18 @@ struct StarGraphTopoSnap {
     std::vector<DirectBypassEdge> dir_bypasses;
 
     algo_core::AltLandmarks<static_cast<uint32_t>(kSgNumLandmarks)> alt;
+    algo_core::SupernodeBitsetConnectivity                          bitset_conn;
+    algo_core::PrunedLandmarkLabeling2Hop                           pll;
 
     __forceinline int64_t AltHeuristic(int32_t u, int32_t goal) const noexcept {
-        return alt.ComputeLowerBound(u, goal);
+        int64_t h = alt.ComputeLowerBound(u, goal);
+        if (pll.Ready()) {
+            const int64_t dp = pll.Query(u, goal);
+            if (dp < algo_core::PrunedLandmarkLabeling2Hop::kInf && dp > h) {
+                h = dp;
+            }
+        }
+        return h;
     }
 };
 
@@ -3030,17 +3041,73 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
     }
     lb_off[static_cast<size_t>(total_nodes)] = static_cast<int32_t>(lb_edges.size());
 
+    if (num_stars <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
+        snap->bitset_conn.BuildFromCsr(num_stars, snap->hl_off.data(), snap->hl_dst.data());
+    } else {
+        snap->bitset_conn.Clear();
+    }
+
     if (all_nonneg) {
         snap->alt.Build(num_stars, total_nodes, lb_off, lb_edges);
+        // Build exact 2-Hop PLL on the admissible undirected lower-bound graph (<= 2048 nodes):
+        // hyperlanes + direct bypasses symmetrized via min-weight; hub edges split w_lb/2 both ways
+        // so every star->hub->star path has exact weight w_lb and hub->star has w_lb/2 <= w_lb!
+        if (total_nodes <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
+            std::vector<std::vector<algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge>> uadj(
+                static_cast<size_t>(total_nodes));
+            auto add_undir = [&](int32_t a, int32_t b, int64_t w) {
+                if (a < 0 || a >= total_nodes || b < 0 || b >= total_nodes || a == b || w < 0LL) return;
+                auto insert_min = [&](int32_t from, int32_t to, int64_t wt) {
+                    for (auto& e : uadj[static_cast<size_t>(from)]) {
+                        if (e.dst == to) {
+                            if (wt < e.w) e.w = wt;
+                            return;
+                        }
+                    }
+                    uadj[static_cast<size_t>(from)].push_back(
+                        algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge{ to, wt });
+                };
+                insert_min(a, b, w);
+                insert_min(b, a, w);
+            };
+            for (int32_t u = 0; u < num_stars; ++u) {
+                const int32_t eb = lb_off[static_cast<size_t>(u)];
+                const int32_t ee = lb_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const auto& le = lb_edges[static_cast<size_t>(e)];
+                    if (le.dst < num_stars) {
+                        add_undir(u, le.dst, le.weight);
+                    }
+                }
+            }
+            for (int32_t h = 0; h < snap->num_hubs; ++h) {
+                const int64_t half_w = (snap->hub_base_cost[h] + storm_lb) >> 1;
+                const int32_t hnode  = num_stars + h;
+                for (const auto& m : snap->hub_members[h]) {
+                    add_undir(static_cast<int32_t>(m.star_id), hnode, half_w > 0LL ? half_w : 0LL);
+                }
+            }
+            std::vector<int32_t> pll_off(static_cast<size_t>(total_nodes) + 1u, 0);
+            std::vector<algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge> pll_edges;
+            for (int32_t u = 0; u < total_nodes; ++u) {
+                pll_off[static_cast<size_t>(u)] = static_cast<int32_t>(pll_edges.size());
+                for (const auto& e : uadj[static_cast<size_t>(u)]) pll_edges.push_back(e);
+            }
+            pll_off[static_cast<size_t>(total_nodes)] = static_cast<int32_t>(pll_edges.size());
+            snap->pll.BuildUndirected(total_nodes, pll_off, pll_edges);
+        } else {
+            snap->pll.Clear();
+        }
     } else {
         snap->alt.Clear();
+        snap->pll.Clear();
     }
     return snap;
 }
 
 const StarGraphTopoSnap* GetOrBuildTopoSnap(const uint8_t* star_pool, int32_t num_stars) noexcept {
     if (!g_sg_t23_ready || !star_pool || num_stars <= 0 || num_stars > kSgMaxTopoStars) return nullptr;
-    const uint64_t ep = GetCacheEpoch();
+    const uint64_t ep = GetHostileCacheEpoch();
     if (g_sg_topo_checked_epoch.load(std::memory_order_acquire) == ep) {
         const StarGraphTopoSnap* snap = g_sg_topo_snap.load(std::memory_order_acquire);
         if (snap && snap->num_stars == num_stars) return snap;
@@ -3101,7 +3168,7 @@ struct T2cCompTlsSlot {
 };
 
 struct T2cCompTlsCache {
-    static constexpr uint32_t kSlots = 16u;
+    static constexpr uint32_t kSlots = 64u;
     static constexpr uint32_t kMask  = kSlots - 1u;
     T2cCompTlsSlot* slots = nullptr;
 
@@ -3163,43 +3230,87 @@ void BuildT2cComponents(T2cCompTlsSlot& slot,
     };
 
     const bool allow_hl = (nav_flags_comp & 0x08u) != 0u;
-    for (int32_t u = 0; u < n; ++u) {
-        if (slot.passable[static_cast<size_t>(u)] == 0u) continue;
-        if (allow_hl) {
-            const int32_t eb = topo->hl_off[static_cast<size_t>(u)];
-            const int32_t ee = topo->hl_off[static_cast<size_t>(u) + 1u];
-            for (int32_t e = eb; e < ee; ++e) {
-                const int32_t v = static_cast<int32_t>(topo->hl_dst[static_cast<size_t>(e)]);
-                if (slot.passable[static_cast<size_t>(v)] != 0u) {
-                    uf_union(u, v);
+
+    // Bit-parallel L1D SupernodeBitsetConnectivity labels all hyperlane components in ~1-2 us,
+    // avoiding scalar Union-Find pointer chasing across 3000-4000 hyperlane edges!
+    if (allow_hl && topo->bitset_conn.Ready() && n <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
+        topo->bitset_conn.LabelComponents(
+            n, true, slot.passable.data(), slot.comp.data(),
+            [](int32_t, auto&&) noexcept {});
+        for (int32_t i = n; i < tn; ++i) {
+            slot.comp[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        }
+        // Only merge the tiny set of country-gated hub & direct bypass edges (~5-40 edges)
+        for (int32_t u = 0; u < n; ++u) {
+            if (slot.passable[static_cast<size_t>(u)] == 0u) continue;
+            {
+                const int32_t eb = topo->hub_entry_off[static_cast<size_t>(u)];
+                const int32_t ee = topo->hub_entry_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const auto& he = topo->hub_entries[static_cast<size_t>(e)];
+                    if (g_fn_sg_can_use_bypass(country, he.src_bypass) != 0u) {
+                        uf_union(u, n + static_cast<int32_t>(he.hub_idx));
+                    }
+                }
+            }
+            {
+                const int32_t eb = topo->dir_bp_off[static_cast<size_t>(u)];
+                const int32_t ee = topo->dir_bp_off[static_cast<size_t>(u) + 1u];
+                const uint8_t* last_src = nullptr;
+                bool last_src_ok = false;
+                for (int32_t e = eb; e < ee; ++e) {
+                    const auto& be = topo->dir_bypasses[static_cast<size_t>(e)];
+                    if (slot.passable[static_cast<size_t>(be.dst_star_id)] == 0u) continue;
+                    if (be.src_bypass != last_src) {
+                        last_src    = be.src_bypass;
+                        last_src_ok = (g_fn_sg_can_use_bypass(country, be.src_bypass) != 0u);
+                    }
+                    if (!last_src_ok) continue;
+                    if (g_fn_sg_can_use_bypass(country, be.dst_bypass) != 0u) {
+                        uf_union(u, static_cast<int32_t>(be.dst_star_id));
+                    }
                 }
             }
         }
-        {
-            const int32_t eb = topo->hub_entry_off[static_cast<size_t>(u)];
-            const int32_t ee = topo->hub_entry_off[static_cast<size_t>(u) + 1u];
-            for (int32_t e = eb; e < ee; ++e) {
-                const auto& he = topo->hub_entries[static_cast<size_t>(e)];
-                if (g_fn_sg_can_use_bypass(country, he.src_bypass) != 0u) {
-                    uf_union(u, n + static_cast<int32_t>(he.hub_idx));
+    } else {
+        for (int32_t u = 0; u < n; ++u) {
+            if (slot.passable[static_cast<size_t>(u)] == 0u) continue;
+            if (allow_hl) {
+                const int32_t eb = topo->hl_off[static_cast<size_t>(u)];
+                const int32_t ee = topo->hl_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const int32_t v = static_cast<int32_t>(topo->hl_dst[static_cast<size_t>(e)]);
+                    if (slot.passable[static_cast<size_t>(v)] != 0u) {
+                        uf_union(u, v);
+                    }
                 }
             }
-        }
-        {
-            const int32_t eb = topo->dir_bp_off[static_cast<size_t>(u)];
-            const int32_t ee = topo->dir_bp_off[static_cast<size_t>(u) + 1u];
-            const uint8_t* last_src = nullptr;
-            bool last_src_ok = false;
-            for (int32_t e = eb; e < ee; ++e) {
-                const auto& be = topo->dir_bypasses[static_cast<size_t>(e)];
-                if (slot.passable[static_cast<size_t>(be.dst_star_id)] == 0u) continue;
-                if (be.src_bypass != last_src) {
-                    last_src    = be.src_bypass;
-                    last_src_ok = (g_fn_sg_can_use_bypass(country, be.src_bypass) != 0u);
+            {
+                const int32_t eb = topo->hub_entry_off[static_cast<size_t>(u)];
+                const int32_t ee = topo->hub_entry_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const auto& he = topo->hub_entries[static_cast<size_t>(e)];
+                    if (g_fn_sg_can_use_bypass(country, he.src_bypass) != 0u) {
+                        uf_union(u, n + static_cast<int32_t>(he.hub_idx));
+                    }
                 }
-                if (!last_src_ok) continue;
-                if (g_fn_sg_can_use_bypass(country, be.dst_bypass) != 0u) {
-                    uf_union(u, static_cast<int32_t>(be.dst_star_id));
+            }
+            {
+                const int32_t eb = topo->dir_bp_off[static_cast<size_t>(u)];
+                const int32_t ee = topo->dir_bp_off[static_cast<size_t>(u) + 1u];
+                const uint8_t* last_src = nullptr;
+                bool last_src_ok = false;
+                for (int32_t e = eb; e < ee; ++e) {
+                    const auto& be = topo->dir_bypasses[static_cast<size_t>(e)];
+                    if (slot.passable[static_cast<size_t>(be.dst_star_id)] == 0u) continue;
+                    if (be.src_bypass != last_src) {
+                        last_src    = be.src_bypass;
+                        last_src_ok = (g_fn_sg_can_use_bypass(country, be.src_bypass) != 0u);
+                    }
+                    if (!last_src_ok) continue;
+                    if (g_fn_sg_can_use_bypass(country, be.dst_bypass) != 0u) {
+                        uf_union(u, static_cast<int32_t>(be.dst_star_id));
+                    }
                 }
             }
         }
@@ -3455,7 +3566,7 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
                 ? -1
                 : static_cast<int32_t>(*reinterpret_cast<const uint32_t*>(entry_star + 8u) & 0xFFFFu);
 
-            t2_key.epoch             = GetCacheEpoch();
+            t2_key.epoch             = GetHostileCacheEpoch();
             t2_key.country_id        = country_id;
             t2_key.access_country_id = acc_cty_id;
             t2_key.access_type       = access_type;
@@ -5890,7 +6001,7 @@ using FnU9ModNodeAddDep    = void(__fastcall*)(uint8_t* dst, uint8_t* src);
 using FnU9OwnerRecalc      = void(__fastcall*)(void* owner, uint8_t* node);
 using FnU9CModIsEmpty      = uint8_t(__fastcall*)(const void* cmod);
 
-alignas(64) std::atomic<uint32_t> g_modnode_content_gen[4096]{};
+alignas(64) std::atomic<uint32_t> g_modnode_content_gen[65536]{};
 alignas(64) std::atomic<bool>     g_u9_recalc_hooked{false};
 alignas(64) std::atomic<bool>     g_u9_ensure_hooked{false};
 
@@ -5968,7 +6079,7 @@ struct U9FilteredViewSlot {
 };
 
 struct U9TlsFilteredViewCache {
-    static constexpr uint32_t kSlots = 64u;
+    static constexpr uint32_t kSlots = 256u;
     static constexpr uint32_t kMask  = kSlots - 1u;
     U9FilteredViewSlot* slots = nullptr;
 
@@ -6042,7 +6153,7 @@ void __fastcall DetourModRecalcWorker(uint8_t* ctx) noexcept {
             *reinterpret_cast<uint64_t*>(node + 0x150u) = 0u;
             *reinterpret_cast<uint64_t*>(node + 0x158u) = 0u;
 
-            g_modnode_content_gen[node_id & 4095u].fetch_add(1u, std::memory_order_release);
+            g_modnode_content_gen[node_id & 65535u].fetch_add(1u, std::memory_order_release);
         }
 
         if (end == total) break;
@@ -6061,7 +6172,7 @@ void __fastcall DetourModNodeEnsureUpToDate(uint8_t* node) noexcept {
         return;
     }
     g_orig_modnode_ensure_upd(node);
-    g_modnode_content_gen[static_cast<uint32_t>(nid) & 4095u].fetch_add(1u, std::memory_order_release);
+    g_modnode_content_gen[static_cast<uint32_t>(nid) & 65535u].fetch_add(1u, std::memory_order_release);
 }
 
 void __fastcall DetourModNodeAddNode(uint8_t* dst,
@@ -6107,7 +6218,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     }
 
     const uint32_t eff_allow    = (*reinterpret_cast<const uint32_t*>(dst + 0xFCu)) & allow_mask;
-    const uint32_t content_gen  = g_modnode_content_gen[static_cast<uint32_t>(src_id) & 4095u].load(std::memory_order_acquire);
+    const uint32_t content_gen  = g_modnode_content_gen[static_cast<uint32_t>(src_id) & 65535u].load(std::memory_order_acquire);
     const uint32_t cmod_mut_gen = stellaris_lategame::GetCModMutGen(src_cmod);
 
     // Belt-and-suspenders content guard: hash first & last (id, val) entries
@@ -8750,7 +8861,7 @@ struct C2L1Slot {
 };
 
 struct C2TlsL1 {
-    static constexpr uint32_t kSlots = 256u;
+    static constexpr uint32_t kSlots = 512u;
     static constexpr uint32_t kMask  = kSlots - 1u;
     C2L1Slot* slots = nullptr;
 
@@ -8766,10 +8877,12 @@ struct C2TlsL1 {
 };
 
 struct C2L2Slot {
+    static constexpr uint32_t kWordCount = 8u; // 256 resources x 2 bits (supports vanilla + overhaul mods)
+    static constexpr uint32_t kMaxResId  = kWordCount * 32u;
     std::atomic<uint64_t> ep_state{0ull}; // 0=empty, odd=claiming/clearing, even=(ep63<<1) ready
     std::atomic<uint32_t> slot_cid{0u};   // exact country_id generation tag
     uint32_t              pad = 0u;
-    std::atomic<uint64_t> words[2]{};     // 64 resources x 2 bits: 00=miss, 10=false, 11=true
+    std::atomic<uint64_t> words[kWordCount]{}; // 256 resources x 2 bits: 00=miss, 10=false, 11=true
 };
 
 constexpr uint32_t kC2MaxCountrySlots = 1024u;
@@ -8807,7 +8920,7 @@ uint8_t __fastcall DetourResIsVisible(const uint8_t* res, uint32_t country_id) n
 
         const uint32_t c_slot = C2CountrySlot(country_id);
         const uint32_t res_id = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(res + 0x08u));
-        const bool l2_ok = (c_slot < kC2MaxCountrySlots) && (res_id < 64u) && (ready_tag != 0ull);
+        const bool l2_ok = (c_slot < kC2MaxCountrySlots) && (res_id < C2L2Slot::kMaxResId) && (ready_tag != 0ull);
         const uint32_t bank = (static_cast<uint32_t>(ep64) ^ static_cast<uint32_t>(ep64 >> 32u)) & 1u;
 
         if (l2_ok) {
@@ -8850,8 +8963,9 @@ uint8_t __fastcall DetourResIsVisible(const uint8_t* res, uint32_t country_id) n
                     sl.ep_state.compare_exchange_strong(cur, init_tag,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_relaxed)) {
-                    sl.words[0].store(0ull, std::memory_order_relaxed);
-                    sl.words[1].store(0ull, std::memory_order_relaxed);
+                    for (uint32_t wi = 0u; wi < C2L2Slot::kWordCount; ++wi) {
+                        sl.words[wi].store(0ull, std::memory_order_relaxed);
+                    }
                     sl.slot_cid.store(country_id, std::memory_order_relaxed);
                     sl.words[widx].store(bits, std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_release);
@@ -12799,7 +12913,7 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
 } // anonymous namespace
 
 uint32_t GetModNodeContentGen(uint32_t node_id) noexcept {
-    return g_modnode_content_gen[node_id & 4095u].load(std::memory_order_acquire);
+    return g_modnode_content_gen[node_id & 65535u].load(std::memory_order_acquire);
 }
 
 bool IsModNodeGenTrackingReady() noexcept {

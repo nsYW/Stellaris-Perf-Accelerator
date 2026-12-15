@@ -25,7 +25,7 @@ constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
 constexpr uint32_t kCacheVersion = 3u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v106_0rva_mapicon_prune_dblclick_20261212";
+    static constexpr char kTag[] = "stellaris_perf_accel_v107_0rva_varval_uaf_guard_20261215";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -6997,7 +6997,216 @@ void ResolveMapIconPruneClones(const sig_engine::PeView& pe, ResolvedSigs& out) 
     }
 }
 
-constexpr uint32_t kRvaCount = 719u;
+uint32_t FindUniqueMaskedTextAob(const sig_engine::PeView& pe,
+                                 const uint8_t* pat,
+                                 const uint8_t* mask,
+                                 size_t len) noexcept {
+    const size_t t_size = pe.text.SpanSize();
+    if (!pe.text.ptr || !pat || !mask || len == 0u || t_size < len) return 0u;
+
+    size_t anchor_off = len;
+    uint32_t best_rarity = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (!mask[i]) continue;
+        const uint32_t r = PickByteRarityScore(pat[i]);
+        if (anchor_off == len || r > best_rarity) {
+            best_rarity = r;
+            anchor_off  = i;
+        }
+    }
+    if (anchor_off == len) return 0u;
+
+    const uint8_t anchor = pat[anchor_off];
+    const uint8_t* const base = pe.text.ptr;
+    const size_t max_start = t_size - len;
+    size_t scan = anchor_off;
+    const size_t scan_end = max_start + anchor_off + 1u;
+    uint32_t found_rva = 0u;
+    uint32_t hits = 0u;
+
+    while (scan < scan_end) {
+        const void* hit = std::memchr(base + scan, anchor, scan_end - scan);
+        if (!hit) break;
+        const size_t hit_pos = static_cast<size_t>(static_cast<const uint8_t*>(hit) - base);
+        const size_t start = hit_pos - anchor_off;
+        scan = hit_pos + 1u;
+
+        bool match = true;
+        for (size_t i = 0u; i < len; ++i) {
+            if (mask[i] && base[start + i] != pat[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            ++hits;
+            if (hits > 1u) return 0u;
+            found_rva = pe.text.va + static_cast<uint32_t>(start);
+        }
+    }
+    return (hits == 1u) ? found_rva : 0u;
+}
+
+void ResolveVarValUafGuard(const sig_engine::PeView& pe, ResolvedSigs& out) {
+    // 1. CVariableValue::~CVariableValue (unique 44B pattern, clean 5B prologue)
+    static constexpr uint8_t kDtorPat[44] = {
+        0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u, 0x57u, 0x48u, 0x83u,
+        0xECu, 0x20u, 0x48u, 0x8Du, 0x05u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x48u, 0x8Bu, 0xD9u, 0x48u, 0x89u, 0x01u, 0x48u,
+        0x8Bu, 0x89u, 0xB8u, 0x01u, 0x00u, 0x00u, 0x48u, 0x85u,
+        0xC9u, 0x74u, 0x0Au, 0x48u, 0x8Bu, 0x01u, 0xBAu, 0x01u,
+        0x00u, 0x00u, 0x00u, 0xFFu
+    };
+    static constexpr uint8_t kDtorMask[44] = {
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u,
+        0u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u
+    };
+    const uint32_t dtor_rva = FindUniqueMaskedTextAob(pe, kDtorPat, kDtorMask, sizeof(kDtorPat));
+    if (dtor_rva && pe.IsExecRva(dtor_rva)) {
+        out.rva_varval_dtor = dtor_rva;
+    }
+
+    // 2. g_pDeferredModifierLinks global slot (dual cross-verified via ReadMember push & Init resolve loop)
+    // Anchor 1: CVariableValue::ReadMember deferred push
+    static constexpr uint8_t kA1Pat[42] = {
+        0x41u, 0x89u, 0x86u, 0xA8u, 0x01u, 0x00u, 0x00u, 0x3Du,
+        0xFFu, 0xFFu, 0xFFu, 0x7Fu, 0x75u, 0x00u, 0x48u, 0x83u,
+        0x3Du, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x75u, 0x00u,
+        0xB9u, 0x18u, 0x00u, 0x00u, 0x00u, 0xE8u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x48u, 0x8Du, 0x0Du, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x48u
+    };
+    static constexpr uint8_t kA1Mask[42] = {
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u,
+        1u, 0u, 0u, 0u, 0u, 1u, 1u, 0u,
+        1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u,
+        0u, 0u, 1u, 1u, 1u, 0u, 0u, 0u,
+        0u, 1u
+    };
+    uint32_t slot1 = 0u;
+    const uint32_t hit1 = FindUniqueMaskedTextAob(pe, kA1Pat, kA1Mask, sizeof(kA1Pat));
+    if (hit1) {
+        const uint8_t* p1 = pe.RvaToPtr(hit1, 44u);
+        if (p1 && p1[42] == 0x89u && p1[43] == 0x08u) {
+            int32_t disp1 = 0;
+            std::memcpy(&disp1, p1 + 0x0Eu + 3u, 4u);
+            const int64_t tgt1 = static_cast<int64_t>(hit1) + 0x0ELL + 8LL + static_cast<int64_t>(disp1);
+            if (IsDataVirtualRva(pe, tgt1, 8u)) {
+                slot1 = static_cast<uint32_t>(tgt1);
+            }
+        }
+    }
+
+    // Anchor 2: CGameApplication::Init resolve loop
+    static constexpr uint8_t kA2Pat[28] = {
+        0x4Cu, 0x8Bu, 0x2Du, 0x00u, 0x00u, 0x00u, 0x00u, 0x4Du,
+        0x85u, 0xEDu, 0x0Fu, 0x84u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x4Du, 0x8Bu, 0x75u, 0x08u, 0x49u, 0x63u, 0x45u, 0x14u,
+        0x4Du, 0x8Du, 0x3Cu, 0xC6u
+    };
+    static constexpr uint8_t kA2Mask[28] = {
+        1u, 1u, 1u, 0u, 0u, 0u, 0u, 1u,
+        1u, 1u, 1u, 1u, 0u, 0u, 0u, 0u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u
+    };
+    uint32_t slot2 = 0u;
+    uint32_t clear_from_a2 = 0u;
+    const uint32_t hit2 = FindUniqueMaskedTextAob(pe, kA2Pat, kA2Mask, sizeof(kA2Pat));
+    if (hit2) {
+        const uint8_t* p2 = pe.RvaToPtr(hit2, 31u);
+        if (p2 && p2[28] == 0x4Du && p2[29] == 0x3Bu && p2[30] == 0xF7u) {
+            int32_t disp2 = 0;
+            std::memcpy(&disp2, p2 + 3u, 4u);
+            const int64_t tgt2 = static_cast<int64_t>(hit2) + 7LL + static_cast<int64_t>(disp2);
+            if (IsDataVirtualRva(pe, tgt2, 8u)) {
+                slot2 = static_cast<uint32_t>(tgt2);
+            }
+
+            // Semantically extract ClearDeferredModifierLinks call right after the resolve loop:
+            //   49 83 C6 08 4D 3B F7 0F 85 <rel32> 49 8B CD E8 <rel32>
+            const uint8_t* win = pe.RvaToPtr(hit2, 0x160u);
+            if (win) {
+                for (uint32_t off = 0x20u; off + 21u <= 0x160u; ++off) {
+                    if (win[off + 0u] == 0x49u && win[off + 1u] == 0x83u && win[off + 2u] == 0xC6u &&
+                        win[off + 3u] == 0x08u && win[off + 4u] == 0x4Du && win[off + 5u] == 0x3Bu &&
+                        win[off + 6u] == 0xF7u && win[off + 7u] == 0x0Fu && win[off + 8u] == 0x85u &&
+                        win[off + 13u] == 0x49u && win[off + 14u] == 0x8Bu && win[off + 15u] == 0xCDu &&
+                        win[off + 16u] == 0xE8u) {
+                        const uint32_t call_rva = hit2 + off + 16u;
+                        const uint32_t fn_rva = DecodeRel32Target(pe, call_rva, 1u, 5u, true);
+                        if (fn_rva && pe.IsExecRva(fn_rva)) {
+                            const uint8_t* fp = pe.RvaToPtr(fn_rva, 25u);
+                            static constexpr uint8_t kClrHead[25] = {
+                                0x48u, 0x89u, 0x6Cu, 0x24u, 0x18u, 0x48u, 0x89u, 0x74u,
+                                0x24u, 0x20u, 0x57u, 0x48u, 0x83u, 0xECu, 0x20u, 0x33u,
+                                0xEDu, 0x48u, 0x8Bu, 0xF1u, 0x8Bu, 0xFDu, 0x39u, 0x69u,
+                                0x14u
+                            };
+                            if (fp && std::memcmp(fp, kClrHead, sizeof(kClrHead)) == 0) {
+                                clear_from_a2 = fn_rva;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (slot1 && slot2) {
+        if (slot1 == slot2) {
+            out.rva_deferred_varval_mod_links_slot = slot1;
+        }
+    } else if (slot1) {
+        out.rva_deferred_varval_mod_links_slot = slot1;
+    } else if (slot2) {
+        out.rva_deferred_varval_mod_links_slot = slot2;
+    }
+
+    // 3. ClearDeferredModifierLinks (unique 73B body pattern cross-checked with Anchor 2 semantic call)
+    static constexpr uint8_t kClrPat[73] = {
+        0x48u, 0x89u, 0x6Cu, 0x24u, 0x18u, 0x48u, 0x89u, 0x74u,
+        0x24u, 0x20u, 0x57u, 0x48u, 0x83u, 0xECu, 0x20u, 0x33u,
+        0xEDu, 0x48u, 0x8Bu, 0xF1u, 0x8Bu, 0xFDu, 0x39u, 0x69u,
+        0x14u, 0x0Fu, 0x8Eu, 0x00u, 0x00u, 0x00u, 0x00u, 0x48u,
+        0x89u, 0x5Cu, 0x24u, 0x30u, 0x4Cu, 0x89u, 0x74u, 0x24u,
+        0x38u, 0x44u, 0x8Bu, 0xF5u, 0x0Fu, 0x1Fu, 0x40u, 0x00u,
+        0x48u, 0x8Bu, 0x5Eu, 0x08u, 0x49u, 0x8Bu, 0x1Cu, 0x1Eu,
+        0x48u, 0x85u, 0xDBu, 0x74u, 0x00u, 0x48u, 0x83u, 0x7Bu,
+        0x60u, 0x10u, 0x72u, 0x0Fu, 0x83u, 0x7Bu, 0x38u, 0x01u,
+        0x74u
+    };
+    static constexpr uint8_t kClrMask[73] = {
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 0u, 0u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 0u, 1u, 1u, 1u,
+        1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+        1u
+    };
+    const uint32_t clear_from_pat = FindUniqueMaskedTextAob(pe, kClrPat, kClrMask, sizeof(kClrPat));
+    if (clear_from_a2 && clear_from_pat) {
+        if (clear_from_a2 == clear_from_pat) {
+            out.rva_clear_deferred_varval_mod_links = clear_from_a2;
+        }
+    } else if (clear_from_a2) {
+        out.rva_clear_deferred_varval_mod_links = clear_from_a2;
+    } else if (clear_from_pat && pe.IsExecRva(clear_from_pat)) {
+        out.rva_clear_deferred_varval_mod_links = clear_from_pat;
+    }
+}
+
+constexpr uint32_t kRvaCount = 722u;
 constexpr uint32_t kOffCount = 34u;
 constexpr uint32_t kNearLensBytes = 384u;
 constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
@@ -7272,7 +7481,8 @@ void PackToCache(const ResolvedSigs& s,
         s.rva_collect_valid_sys_fn, s.rva_any_system_trig_fn,
         s.rva_filter_sys_cands_fn, s.rva_find_sys_fleet_act_fn,
         s.rva_remove_all_districts_fn, s.rva_district_db_ptr, s.rva_rad_get_target_fn,
-        s.iat_get_dblclick, s.rva_mapicon_pool_insert_fn
+        s.iat_get_dblclick, s.rva_mapicon_pool_insert_fn,
+        s.rva_varval_dtor, s.rva_deferred_varval_mod_links_slot, s.rva_clear_deferred_varval_mod_links
     };
     offs = {
         s.off_task_impl, s.off_task_state, s.off_worker_prio, s.off_lane_scouting,
@@ -7671,6 +7881,8 @@ void PackToCache(const ResolvedSigs& s,
     nl[361] = s.near_filter_sys_cands_fn;
     nl[362] = s.near_find_sys_fleet_act_fn;
     nl[363] = s.near_remove_all_districts_fn;
+    nl[364] = s.near_varval_dtor;
+    nl[365] = s.near_clear_deferred_varval_mod_links;
 }
 
 bool UnpackFromCache(const std::vector<uint32_t>& rvas,
@@ -8400,6 +8612,9 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.rva_rad_get_target_fn        = rvas[716];
     s.iat_get_dblclick             = rvas[717];
     s.rva_mapicon_pool_insert_fn   = rvas[718];
+    s.rva_varval_dtor                     = rvas[719];
+    s.rva_deferred_varval_mod_links_slot  = rvas[720];
+    s.rva_clear_deferred_varval_mod_links = rvas[721];
 
     s.off_task_impl       = offs[0];
     s.off_task_state      = offs[1];
@@ -8823,6 +9038,8 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.near_filter_sys_cands_fn      = nl[361];
     s.near_find_sys_fleet_act_fn    = nl[362];
     s.near_remove_all_districts_fn  = nl[363];
+    s.near_varval_dtor                     = nl[364];
+    s.near_clear_deferred_varval_mod_links = nl[365];
 
     uint32_t resolved_offs = 0u;
     if (s.off_task_impl)       ++resolved_offs;
@@ -8885,6 +9102,7 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     }
     ResolveRemoveAllDistrictsGuard(pe, out);
     ResolveMapIconPruneClones(pe, out);
+    ResolveVarValUafGuard(pe, out);
 
     uint32_t off_cnt = 0u;
     if (out.off_task_impl)       ++off_cnt;
@@ -9259,6 +9477,8 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     if (out.rva_filter_sys_cands_fn)      out.near_filter_sys_cands_fn      = ComputeSafeHookLen(pe, out.rva_filter_sys_cands_fn);
     if (out.rva_find_sys_fleet_act_fn)    out.near_find_sys_fleet_act_fn    = ComputeSafeHookLen(pe, out.rva_find_sys_fleet_act_fn);
     if (out.rva_remove_all_districts_fn)  out.near_remove_all_districts_fn  = ComputeSafeHookLen(pe, out.rva_remove_all_districts_fn);
+    if (out.rva_varval_dtor)                     out.near_varval_dtor                     = ComputeSafeHookLen(pe, out.rva_varval_dtor);
+    if (out.rva_clear_deferred_varval_mod_links) out.near_clear_deferred_varval_mod_links = ComputeSafeHookLen(pe, out.rva_clear_deferred_varval_mod_links);
 
     return out.iat_heap_alloc != 0u;
 }

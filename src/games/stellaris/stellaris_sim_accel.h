@@ -25,8 +25,10 @@ struct SimAccelConfig {
     bool hyperlane_sssp_accel   = true;
     bool loc_dup_index          = true;
     bool parfor_wait_backoff    = true;
-    bool fast_isqrt64_accel     = true;
-    bool mapicon_prune_o_n      = true;
+    bool     fast_isqrt64_accel     = true;
+    bool     mapicon_prune_o_n      = true;
+    bool     varval_uaf_guard       = true;
+    uint32_t log_channel            = 0xFFFFFFFFu;
 };
 
 struct SimAccelStats {
@@ -55,6 +57,7 @@ struct SimAccelStats {
     uint32_t parfor_sites_patched    = 0;
     uint32_t isqrt_sites_patched     = 0;
     uint32_t mapicon_prune_patched   = 0;
+    bool     varval_uaf_guard_hooked = false;
     uint64_t mod_getvalue_calls     = 0;
     uint64_t jzmc_zero_rejects      = 0;
     uint64_t kswi_bloom_rejects     = 0;
@@ -78,6 +81,7 @@ struct SimAccelStats {
     uint64_t hyperlane_cache_hits    = 0;
     uint64_t mapicon_prune_calls     = 0;
     uint64_t mapicon_prune_removed   = 0;
+    uint64_t varval_uaf_nulled       = 0;
     bool     jit_wx_dual_mapped      = false;
 };
 
@@ -186,6 +190,26 @@ size_t  EmitIsqrt64StubForTest(uint8_t* out_buf, size_t cap, uint8_t reg_kind) n
 
 // Pure-logic localization duplicate lookup exposed for offline parity tests
 int32_t LocAddFindIndexedForTest(const void* table, const uint8_t* data, int32_t count, uint64_t key_hash, int32_t file_idx) noexcept;
+
+// Vanilla CVariableValue Deferred Modifier Link UAF Guard test harness (exercises live detours directly)
+struct VarValDeferredPtrArray {
+    void*   vtable;    // +0x00
+    void**  data;      // +0x08: SDeferredModifierLink**
+    int32_t capacity;  // +0x10
+    int32_t count;     // +0x14
+};
+using FnVarValDtorForTest  = void(__fastcall*)(void* self);
+using FnVarValClearForTest = void(__fastcall*)(void* arr);
+
+void     VarValUafConfigureForTest(VarValDeferredPtrArray* const* slot,
+                                   FnVarValDtorForTest orig_dtor,
+                                   FnVarValClearForTest orig_clear) noexcept;
+void     VarValUafInvokeDtorForTest(void* self) noexcept;
+void     VarValUafInvokeClearForTest(void* arr) noexcept;
+int32_t  VarValUafGetIndexedCountForTest() noexcept;
+size_t   VarValUafGetMapSizeForTest() noexcept;
+uint64_t VarValUafGetNulledCountForTest() noexcept;
+void     VarValUafResetForTest() noexcept;
 
 // Shared Trigger JIT & script-profiler helpers for main/worker accelerators
 bool    IsScriptProfilerOffExport() noexcept;

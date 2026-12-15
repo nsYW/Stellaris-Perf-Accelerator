@@ -359,4 +359,6 @@
     X("any_system_trig_fn", rva_any_system_trig_fn, near_any_system_trig_fn, 0xD90F55CB4174B159ULL, 0x0000000000000000ULL, 0xA543E6400FEF2B28ULL, 0xD56BB7D9DAF54CFAULL) \
     X("filter_sys_cands_fn", rva_filter_sys_cands_fn, near_filter_sys_cands_fn, 0x19B893B3CE07BA5EULL, 0x0000000000000000ULL, 0xCFD8DF8999567825ULL, 0x0000000000000000ULL) \
     X("find_sys_fleet_act_fn", rva_find_sys_fleet_act_fn, near_find_sys_fleet_act_fn, 0x954F1C3069097AEFULL, 0x0000000000000000ULL, 0x49F257F51DADE8A7ULL, 0x0000000000000000ULL) \
-    X("remove_all_districts_fn", rva_remove_all_districts_fn, near_remove_all_districts_fn, 0xA1B7631373F8AA7BULL, 0x0000000000000000ULL, 0x89C64C6743A5B5E5ULL, 0x0000000000000000ULL)
+    X("remove_all_districts_fn", rva_remove_all_districts_fn, near_remove_all_districts_fn, 0xA1B7631373F8AA7BULL, 0x0000000000000000ULL, 0x89C64C6743A5B5E5ULL, 0x0000000000000000ULL) \
+    X("varval_dtor", rva_varval_dtor, near_varval_dtor, 0xA1B3B85042B49991ULL, 0x0000000000000000ULL, 0x1CA3388ECB143171ULL, 0x0000000000000000ULL) \
+    X("clear_deferred_varval_mod_links", rva_clear_deferred_varval_mod_links, near_clear_deferred_varval_mod_links, 0xE7FA4D2A91169FB4ULL, 0x0000000000000000ULL, 0x926CC490C7251F61ULL, 0x0000000000000000ULL)

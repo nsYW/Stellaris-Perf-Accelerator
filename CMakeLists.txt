@@ -56,6 +56,7 @@ add_library(stellaris_perf_accel SHARED
     src/games/stellaris/stellaris_sigs.cpp
     src/games/stellaris/stellaris_startup.cpp
     src/games/stellaris/stellaris_save_accel.cpp
+    src/games/stellaris/stellaris_mp_accel.cpp
     src/games/stellaris/stellaris_threadpool.cpp
     src/games/stellaris/stellaris_frame_gov.cpp
     src/games/stellaris/stellaris_sim_accel.cpp
@@ -92,6 +93,7 @@ add_executable(test_stellaris_offline
     src/games/stellaris/stellaris_sigs.cpp
     src/games/stellaris/stellaris_startup.cpp
     src/games/stellaris/stellaris_save_accel.cpp
+    src/games/stellaris/stellaris_mp_accel.cpp
     src/games/stellaris/stellaris_threadpool.cpp
     src/games/stellaris/stellaris_frame_gov.cpp
     src/games/stellaris/stellaris_sim_accel.cpp

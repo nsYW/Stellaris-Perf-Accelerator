@@ -1648,7 +1648,7 @@ void __fastcall DetourStrikeCraftCompUpdate(uint8_t* comp, const uint8_t* ctx) {
 // Shared per-system epoch fleet summaries (64B L2 seqlock + TLS L1);
 // survives non-mutating ParFors, invalidated on daily tick/reset/movement/combat.
 constexpr uint32_t kSysSummaryCap            = 8192u;
-constexpr uint8_t  kSysSummaryMaxAccessOwners = 6u;
+constexpr uint8_t  kSysSummaryMaxAccessOwners = 22u;
 
 struct SysFleetSummaryPayload {
     const void* fleet_arr_ptr          = nullptr;
@@ -1660,13 +1660,13 @@ struct SysFleetSummaryPayload {
     uint16_t    qual_combat_cnt        = 0u;
     uint16_t    qual_access_cnt        = 0u;
     uint8_t     combat_owner_cnt       = 0u; // 0, 1, or 2 = multi
-    uint8_t     access_owner_cnt       = 0u; // 0..6, or 7 = overflow
+    uint8_t     access_owner_cnt       = 0u; // 0..22, or 23 = overflow
     uint8_t     any_access_cloaked     = 0u;
     uint8_t     pad                    = 0u;
     uint32_t    access_owners[kSysSummaryMaxAccessOwners]{};
     uint32_t    pad2                   = 0u;
 };
-static_assert(sizeof(SysFleetSummaryPayload) == 64u, "SysFleetSummaryPayload must fit in 1 cache line");
+static_assert(sizeof(SysFleetSummaryPayload) == 128u, "SysFleetSummaryPayload must fit in 2 cache lines");
 
 struct alignas(64) SysFleetSummarySlot {
     std::atomic<uint32_t> seq{0u};
@@ -1684,7 +1684,7 @@ struct alignas(64) SysFleetSummarySlot {
     uint8_t               pad                    = 0u;
     uint32_t              access_owners[kSysSummaryMaxAccessOwners]{};
 };
-static_assert(sizeof(SysFleetSummarySlot) == 64u, "SysFleetSummarySlot must fit in 1 cache line");
+static_assert(sizeof(SysFleetSummarySlot) == 128u, "SysFleetSummarySlot must fit in 2 cache lines");
 alignas(64) SysFleetSummarySlot g_sys_fleet_summary[kSysSummaryCap]{};
 
 struct SysFleetSummaryTlsL1 {
@@ -4157,34 +4157,8 @@ bool InstallShipIsAliveLeafPatch(uintptr_t fn_addr) {
     return eng::patch::InstallCodeBytesPatch("STELLARIS_CShip_IsAlive_Leaf", fn_addr, orig, kLeaf, sizeof(kLeaf));
 }
 
-bool InstallCArraySwapInternalLeafPatch(uintptr_t fn_addr) {
-    static constexpr uint8_t kExpected[45] = {
-        0x4Cu, 0x8Bu, 0x41u, 0x08u, 0x4Cu, 0x8Bu, 0xC9u, 0x48u, 0x8Bu, 0x02u, 0x48u, 0x89u,
-        0x41u, 0x08u, 0x8Bu, 0x42u, 0x08u, 0x4Cu, 0x89u, 0x02u, 0x44u, 0x8Bu, 0x41u, 0x10u,
-        0x89u, 0x41u, 0x10u, 0x8Bu, 0x42u, 0x0Cu, 0x44u, 0x89u, 0x42u, 0x08u, 0x8Bu, 0x49u,
-        0x14u, 0x41u, 0x89u, 0x41u, 0x14u, 0x89u, 0x4Au, 0x0Cu, 0xC3u
-    };
-    uint8_t orig[45]{};
-    if (!perf_hook::SafeReadBytes(fn_addr, orig, sizeof(orig))) return false;
-    if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
-
-    // Dual-8B GPR swap (33B + 12 NOPs): matches caller 8B store width to avoid STLF stalls.
-    uint8_t patch[45]{};
-    std::memset(patch, 0x90, sizeof(patch));
-    static constexpr uint8_t kSwap[32] = {
-        0x4Cu, 0x8Bu, 0x41u, 0x08u, // mov r8, [rcx + 8]
-        0x4Cu, 0x8Bu, 0x49u, 0x10u, // mov r9, [rcx + 0x10]
-        0x48u, 0x8Bu, 0x02u,        // mov rax, [rdx]
-        0x4Cu, 0x8Bu, 0x52u, 0x08u, // mov r10, [rdx + 8]
-        0x48u, 0x89u, 0x41u, 0x08u, // mov [rcx + 8], rax
-        0x4Cu, 0x89u, 0x51u, 0x10u, // mov [rcx + 0x10], r10
-        0x4Cu, 0x89u, 0x02u,        // mov [rdx], r8
-        0x4Cu, 0x89u, 0x4Au, 0x08u, // mov [rdx + 8], r9
-        0xC3u, 0x90u                // ret; nop
-    };
-    std::memcpy(patch, kSwap, sizeof(kSwap));
-    return eng::patch::InstallCodeBytesPatch("STELLARIS_CArray_Swap_NoStlf", fn_addr, orig, patch, sizeof(patch));
-}
+// Note: CArray::SwapInternal leaf patch intentionally removed (45B > 32B patch cap and
+// r10 clobber risk under LTCG callers).
 
 // CCountry Relation Lookup (0x00BC22B0) — Speculative Direct Index
 void* __fastcall DetourCountryRelLookup(const uint8_t* self, const uint8_t* other) {
@@ -4567,11 +4541,10 @@ bool InitLateGameAccel(uintptr_t host_base, const LateGameAccelConfig& cfg) {
         }
     }
 
-    // CShip::IsAlive & CArray::SwapInternal in-place leaf rewrites
+    // CShip::IsAlive in-place leaf rewrite
     if (cfg.ship_alive_and_swap) {
         uint32_t lc = 0u;
         if (s.rva_ship_is_alive && InstallShipIsAliveLeafPatch(host_base + s.rva_ship_is_alive)) ++lc;
-        if (s.rva_carray_swap_internal && InstallCArraySwapInternalLeafPatch(host_base + s.rva_carray_swap_internal)) ++lc;
         g_stats.leaf_patches_count = lc;
         if (lc > 0u) any_ok = true;
     }

@@ -188,11 +188,9 @@ struct TokHashSnapshot {
     char*          str_arena;
 };
 
-constexpr uint32_t kMaxTokTables    = 16u;
-constexpr uint32_t kMaxRetiredSnaps = 64u;
+constexpr uint32_t kMaxRetiredSnaps = 256u;
 
 struct alignas(64) TokTableSlot {
-    std::atomic<const uint8_t*>         table{nullptr};
     std::atomic<const TokHashSnapshot*> snap{nullptr};
     std::atomic<const uint8_t*>         seen_root{nullptr};
     std::atomic<int32_t>                seen_cnt{0};
@@ -200,7 +198,7 @@ struct alignas(64) TokTableSlot {
     std::atomic<uint32_t>               building{0u};
 };
 
-alignas(64) TokTableSlot                g_tok_slots[kMaxTokTables]{};
+alignas(64) TokTableSlot                g_tok_singleton_slot{};
 alignas(64) std::atomic<const uint8_t*> g_tok_singleton{nullptr};
 alignas(64) std::atomic<uint32_t>       g_tok_retired_cnt{0u};
 SRWLOCK                                 g_tok_retire_lock = SRWLOCK_INIT;
@@ -329,53 +327,36 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
     if (!root) return nullptr;
     const int32_t cur_cnt = *reinterpret_cast<const volatile int32_t*>(table + 0x14u);
 
-    // Find or lock-free claim one of 16 CStringMap registry slots
-    TokTableSlot* slot = nullptr;
-    int first_empty = -1;
-    for (uint32_t i = 0u; i < kMaxTokTables; ++i) {
-        const uint8_t* t = g_tok_slots[i].table.load(std::memory_order_acquire);
-        if (t == table) {
-            slot = &g_tok_slots[i];
-            break;
-        }
-        if (t == nullptr && first_empty < 0) {
-            first_empty = static_cast<int>(i);
+    // Restrict hash-snapshot caching strictly to the append-only global CTokenTable singleton;
+    // non-singleton CStringMap instances (18+ in stellaris.exe) can be cleared/rebuilt in-place
+    // and must never serve a cached snapshot (prevents ABA stale-pointer UAF).
+    const uint8_t* singleton = g_tok_singleton.load(std::memory_order_acquire);
+    if (!singleton && g_fn_get_toktable) {
+        singleton = g_fn_get_toktable();
+        if (singleton) {
+            g_tok_singleton.store(singleton, std::memory_order_release);
         }
     }
-    if (!slot && first_empty >= 0) {
-        for (uint32_t i = static_cast<uint32_t>(first_empty); i < kMaxTokTables; ++i) {
-            const uint8_t* expected = nullptr;
-            if (g_tok_slots[i].table.compare_exchange_strong(
-                    expected, table, std::memory_order_acq_rel, std::memory_order_acquire) ||
-                expected == table) {
-                slot = &g_tok_slots[i];
-                break;
-            }
-        }
-    }
-    if (!slot) {
+    if (!singleton || table != singleton) {
         return g_orig_toktable_lkp(table, str);
     }
 
+    TokTableSlot* slot = &g_tok_singleton_slot;
     const TokHashSnapshot* snap = slot->snap.load(std::memory_order_acquire);
     bool want_rebuild = false;
     if (snap && snap->table == table && snap->root == root) {
         if (snap->tok_count == cur_cnt) {
             return ProbeTokHashSnapshot(snap, str);
         }
-        const uint8_t* singleton = g_tok_singleton.load(std::memory_order_acquire);
-        if (!singleton && g_fn_get_toktable) {
-            singleton = g_fn_get_toktable();
-            if (singleton) {
-                g_tok_singleton.store(singleton, std::memory_order_release);
-            }
-        }
-        if (table == singleton && cur_cnt > snap->tok_count) {
+        if (cur_cnt > snap->tok_count) {
             // Global CTokenTable is append-only: HIT in snapshot is immediately exact
             if (void* hit = ProbeTokHashSnapshot(snap, str)) {
                 return hit;
             }
-            want_rebuild = (cur_cnt - snap->tok_count >= 512);
+            // Geometric growth threshold (12.5%, min 512) prevents exhausting kMaxRetiredSnaps
+            // on large 250k+ token modpacks while keeping miss rate tiny.
+            const int32_t min_delta = (snap->tok_count >= 4096) ? (snap->tok_count >> 3) : 512;
+            want_rebuild = (cur_cnt - snap->tok_count >= min_delta);
         } else {
             want_rebuild = true;
         }
@@ -396,26 +377,24 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
             } else if (slot->stable_hits.fetch_add(1u, std::memory_order_relaxed) == 64u) {
                 uint32_t expected = 0u;
                 if (slot->building.compare_exchange_strong(expected, 1u, std::memory_order_acquire)) {
-                    if (slot->table.load(std::memory_order_acquire) == table) {
-                        const TokHashSnapshot* old_snap = slot->snap.load(std::memory_order_relaxed);
-                        if (old_snap == nullptr ||
-                            g_tok_retired_cnt.load(std::memory_order_relaxed) < kMaxRetiredSnaps) {
-                            if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) == 0u &&
-                                *reinterpret_cast<const volatile int32_t*>(table + 0x14u) == cur_cnt &&
-                                *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
-                                const TokHashSnapshot* built = BuildTokHashSnapshot(table, root, cur_cnt);
-                                if (built) {
-                                    // Verify table did not mutate mid-walk before publishing
-                                    if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) == 0u &&
-                                        *reinterpret_cast<const volatile int32_t*>(table + 0x14u) == cur_cnt &&
-                                        *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
-                                        if (old_snap) {
-                                            RetireTokHashSnapshot(old_snap);
-                                        }
-                                        slot->snap.store(built, std::memory_order_release);
-                                    } else {
-                                        DestroyTokHashSnapshot(built);
+                    const TokHashSnapshot* old_snap = slot->snap.load(std::memory_order_relaxed);
+                    if (old_snap == nullptr ||
+                        g_tok_retired_cnt.load(std::memory_order_relaxed) < kMaxRetiredSnaps) {
+                        if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) == 0u &&
+                            *reinterpret_cast<const volatile int32_t*>(table + 0x14u) == cur_cnt &&
+                            *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
+                            const TokHashSnapshot* built = BuildTokHashSnapshot(table, root, cur_cnt);
+                            if (built) {
+                                // Verify table did not mutate mid-walk before publishing
+                                if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) == 0u &&
+                                    *reinterpret_cast<const volatile int32_t*>(table + 0x14u) == cur_cnt &&
+                                    *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
+                                    if (old_snap) {
+                                        RetireTokHashSnapshot(old_snap);
                                     }
+                                    slot->snap.store(built, std::memory_order_release);
+                                } else {
+                                    DestroyTokHashSnapshot(built);
                                 }
                             }
                         }
@@ -473,7 +452,7 @@ __forceinline void SetLexerTokenString(uint8_t* lexer, const char* src, int32_t 
         g_fn_bytearr_reserve(lexer + 0x20u, need);
     }
     char* dst = *reinterpret_cast<char**>(lexer + 0x28u);
-    if (len > 0) std::memcpy(dst, src, static_cast<size_t>(len));
+    if (src && len > 0) std::memcpy(dst, src, static_cast<size_t>(len));
     dst[len] = '\0';
     *reinterpret_cast<int32_t*>(lexer + 0x34u) = need;
 }
@@ -539,8 +518,9 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
 
         const int32_t delim_id = SingleDelimTokId(ch);
 
-        // Comment ('#' or ';'): skip until '\n' or EOF, then loop
+        // Comment ('#' or ';'): set token type = 9 (matching vanilla 0x1D7BC3D), skip until '\n' or EOF, then loop
         if (delim_id == 9) {
+            *reinterpret_cast<int32_t*>(lexer + 0x18u) = 9;
             if (unget == 0u && lastc != '\n') {
                 // Fast memchr scan to '\n' directly in RAM!
                 if (pos < fsize) {
@@ -571,16 +551,18 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                 const int32_t start = pos;
                 bool has_bs = false;
                 int32_t scan = start;
+                int32_t scan_line = line;
                 while (scan < fsize) {
                     const uint8_t c = fdata[scan];
                     if (c == '"') break;
                     if (c == '\\') { has_bs = true; break; }
-                    if (c == '\n') ++line;
+                    if (c == '\n') ++scan_line;
                     ++scan;
                 }
                 if (!has_bs && scan < fsize && fdata[scan] == '"') {
                     // Pure unescaped quoted string (99.8% of all quoted tokens!)
                     const int32_t slen = scan - start;
+                    line  = scan_line;
                     if (lastc == '\n') ++line;
                     pos   = scan + 1;
                     lastc = '"';
@@ -697,7 +679,7 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                     if (tok_len > 1) std::memcpy(small_tok + 1, fdata + (start_idx + 1), static_cast<size_t>(tok_len - 1));
                     tok_src = small_tok;
                 } else {
-                    SetLexerTokenString(lexer, "", tok_len, 0, 0u);
+                    SetLexerTokenString(lexer, nullptr, tok_len, 0, 0u);
                     char* dst = *reinterpret_cast<char**>(lexer + 0x28u);
                     dst[0] = static_cast<char>(ch);
                     std::memcpy(dst + 1, fdata + (start_idx + 1), static_cast<size_t>(tok_len - 1));
@@ -1654,9 +1636,10 @@ void __fastcall DetourReaderGetString(uint8_t* reader, uint8_t* out_cstr, uint8_
         return;
     }
 
-    const size_t len = static_cast<size_t>(p - src);
-    const uint64_t cap = *reinterpret_cast<const uint64_t*>(out_cstr + 0x28u);
-    if (len <= cap) {
+    const size_t   len   = static_cast<size_t>(p - src);
+    const uint32_t flags = *reinterpret_cast<const uint32_t*>(out_cstr);
+    const uint64_t cap   = *reinterpret_cast<const uint64_t*>(out_cstr + 0x28u);
+    if (flags != 1u && len <= cap) {
         char* const dst = (cap >= 16ULL)
             ? *reinterpret_cast<char**>(out_cstr + 0x10u)
             : reinterpret_cast<char*>(out_cstr + 0x10u);
@@ -2295,29 +2278,6 @@ void NotifySessionReset() noexcept {
     }
     g_tok_retired_prev.clear();
     g_tok_retired_prev.swap(g_tok_retired_cur);
-
-    // Reclaim non-singleton CStringMap slots so repeated save reloads never exhaust all 16 slots
-    const uint8_t* singleton = g_tok_singleton.load(std::memory_order_acquire);
-    for (uint32_t i = 0u; i < kMaxTokTables; ++i) {
-        auto& slot = g_tok_slots[i];
-        const uint8_t* t = slot.table.load(std::memory_order_acquire);
-        if (!t || t == singleton) continue;
-        uint32_t expected = 0u;
-        if (slot.building.compare_exchange_strong(expected, 1u, std::memory_order_acquire)) {
-            const TokHashSnapshot* old_snap = slot.snap.exchange(nullptr, std::memory_order_acq_rel);
-            slot.seen_root.store(nullptr, std::memory_order_relaxed);
-            slot.seen_cnt.store(0, std::memory_order_relaxed);
-            slot.stable_hits.store(0u, std::memory_order_relaxed);
-            slot.table.store(nullptr, std::memory_order_release);
-            slot.building.store(0u, std::memory_order_release);
-            if (old_snap) {
-                try {
-                    g_tok_retired_prev.push_back(old_snap);
-                } catch (...) {
-                }
-            }
-        }
-    }
     g_tok_retired_cnt.store(0u, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_tok_retire_lock);
 }

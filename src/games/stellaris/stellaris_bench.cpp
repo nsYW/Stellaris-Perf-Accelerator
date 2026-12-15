@@ -21,13 +21,16 @@
 #include "hook_util.h"
 #include "slab_alloc.h"
 #include "os_tune.h"
+#include "fpu_guard.h"
 #include "async_log.h"
 #include "x64_len_dec.h"
+#include "merkle_oos_hasher.h"
 #include "zlib_ng_bridge.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace stellaris_bench {
@@ -37,12 +40,15 @@ namespace {
 using FnDailyUpdate = void(__fastcall*)(void* game_state);
 FnDailyUpdate g_orig_daily_update = nullptr;
 
-bool     g_log_bench      = true;
-uint32_t g_auto_exit_days = 0;
+bool     g_log_bench          = true;
+bool     g_merkle_oos_enabled = false;
+uint32_t g_auto_exit_days     = 0;
 char     g_dll_dir[MAX_PATH]{};
-uint32_t g_csv_ch         = eng::log::kInvalidChannel;
-bool     g_drain_started  = false;
-void   (*g_on_first_tick)() = nullptr;
+uint32_t g_csv_ch             = eng::log::kInvalidChannel;
+bool     g_drain_started      = false;
+void   (*g_on_first_tick)()   = nullptr;
+std::unique_ptr<ckit::oos::MerkleOosLocator> g_merkle_oos;
+ckit::oos::DayMerkleSnapshot                 g_last_merkle_snap{};
 
 double   g_plugin_init_ms  = 0.0;
 double   g_first_tick_ms   = 0.0;
@@ -93,12 +99,17 @@ void __fastcall DetourDailyUpdate(void* game_state) {
             stellaris_ultra::NotifySessionReset();
             stellaris_frame::NotifySessionReset();
             stellaris_io::NotifySessionReset();
+            if (g_merkle_oos) {
+                g_merkle_oos->Reset();
+                g_last_merkle_snap = ckit::oos::DayMerkleSnapshot{};
+            }
         }
         g_last_gs_ptr    = game_state;
         g_last_date_days = date_days;
     }
 
     const double t0 = stellaris_frame::NowMs();
+    eng::fpu::EnsureDeterministicMxcsr();
     if (g_first_tick_ms <= 0.0) {
         g_first_tick_ms = t0;
         g_prev_tick_end = t0;
@@ -139,13 +150,38 @@ void __fastcall DetourDailyUpdate(void* game_state) {
         g_day_work_samples.push_back(work_ms);
     }
 
+    if (g_merkle_oos && game_state) {
+        struct CanonicalDayStamp {
+            int32_t  date_days;
+            uint32_t pad;
+            uint64_t day_seq;
+        } stamp{ date_days, 0u, day_num };
+        g_merkle_oos->UpdateEntity(ckit::oos::SubsysId::TriggersEvents, 0u, &stamp, sizeof(stamp));
+        // Hash safe scalar date/tick block at game_state+0xC0 (32 bytes, pointer-free header)
+        uint8_t gs_hdr[32]{};
+        if (eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(game_state) + 0xC0u, gs_hdr, sizeof(gs_hdr))) {
+            g_merkle_oos->UpdateEntity(ckit::oos::SubsysId::RngState, 0u, gs_hdr, sizeof(gs_hdr));
+        }
+        g_last_merkle_snap = g_merkle_oos->CommitDay(date_days >= 0 ? date_days : static_cast<int32_t>(day_num));
+    }
+
     if (g_log_bench && g_csv_ch != eng::log::kInvalidChannel) {
-        char line[128];
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%d,%.3f,%.3f",
-                    static_cast<unsigned long long>(day_num),
-                    is_month1 ? 1 : 0,
-                    wall_ms,
-                    work_ms);
+        char line[192];
+        if (g_merkle_oos) {
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%d,%.3f,%.3f,%016llX%016llX",
+                        static_cast<unsigned long long>(day_num),
+                        is_month1 ? 1 : 0,
+                        wall_ms,
+                        work_ms,
+                        static_cast<unsigned long long>(g_last_merkle_snap.root.hi),
+                        static_cast<unsigned long long>(g_last_merkle_snap.root.lo));
+        } else {
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "%llu,%d,%.3f,%.3f",
+                        static_cast<unsigned long long>(day_num),
+                        is_month1 ? 1 : 0,
+                        wall_ms,
+                        work_ms);
+        }
         eng::log::AppendLine(g_csv_ch, line);
     }
 
@@ -159,11 +195,17 @@ void __fastcall DetourDailyUpdate(void* game_state) {
 } // namespace
 
 bool InitDailyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms) {
-    g_log_bench      = cfg.log_bench;
-    g_auto_exit_days = cfg.auto_exit_days;
-    g_plugin_init_ms = plugin_init_ms;
-    g_on_first_tick  = cfg.on_first_tick;
+    g_log_bench          = cfg.log_bench;
+    g_merkle_oos_enabled = cfg.merkle_oos_locator;
+    g_auto_exit_days     = cfg.auto_exit_days;
+    g_plugin_init_ms     = plugin_init_ms;
+    g_on_first_tick      = cfg.on_first_tick;
     strncpy_s(g_dll_dir, sizeof(g_dll_dir), cfg.dll_dir ? cfg.dll_dir : "", _TRUNCATE);
+
+    if (g_merkle_oos_enabled && !g_merkle_oos) {
+        g_merkle_oos = std::make_unique<ckit::oos::MerkleOosLocator>();
+        g_merkle_oos->Reset();
+    }
 
     if (g_log_bench && g_dll_dir[0]) {
         char csv_path[MAX_PATH]{};
@@ -171,7 +213,8 @@ bool InitDailyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_i
         DeleteFileA(csv_path);
         g_csv_ch = eng::log::RegisterChannel(csv_path);
         if (g_csv_ch != eng::log::kInvalidChannel) {
-            eng::log::AppendLine(g_csv_ch, "day,is_month1,wall_ms,daily_work_ms");
+            eng::log::AppendLine(g_csv_ch, g_merkle_oos ? "day,is_month1,wall_ms,daily_work_ms,merkle_root128"
+                                                        : "day,is_month1,wall_ms,daily_work_ms");
         }
     }
 
@@ -286,7 +329,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
                  static_cast<unsigned long long>(fg.mapicons_skipped),
                  static_cast<unsigned long long>(fg.uigrid_skipped),
                  static_cast<unsigned long long>(fg.midtick_blocked));
-    std::fprintf(f, "  Sim Accel        : qpc_patched=%u mod_get=%llu econ_1e5=%llu econ_twin=%llu moddef_neg=%llu rvar=%llu dref_skip=%llu rh192=%llu trig_fast=%llu scope_elided=%llu\n",
+    std::fprintf(f, "  Sim Accel        : qpc_patched=%u mod_get=%llu econ_1e5=%llu econ_twin=%llu moddef_neg=%llu rvar=%llu dref_skip=%llu rh192=%llu trig_fast=%llu scope_elided=%llu varval_uaf_guard=%d varval_uaf_nulled=%llu\n",
                  sim.qpc_sites_patched,
                  static_cast<unsigned long long>(sim.mod_getvalue_calls),
                  static_cast<unsigned long long>(sim.econ_1e5_calls),
@@ -296,7 +339,9 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
                  static_cast<unsigned long long>(sim.deferred_ref_fast_skips),
                  static_cast<unsigned long long>(sim.rh192_calls),
                  static_cast<unsigned long long>(sim.trigger_fast_evals),
-                 static_cast<unsigned long long>(sim.trigger_scope_elided));
+                 static_cast<unsigned long long>(sim.trigger_scope_elided),
+                 sim.varval_uaf_guard_hooked ? 1 : 0,
+                 static_cast<unsigned long long>(sim.varval_uaf_nulled));
     std::fprintf(f, "  4-Algo & W^X JIT : jit(compiled=%llu hits=%llu dual=%d) sfold(flat=%llu mtth_c=%llu mtth_e=%llu) jzmc_rej=%llu kswi(bloom=%llu flags=%llu)\n",
                  static_cast<unsigned long long>(sim.trigger_jit_compiled),
                  static_cast<unsigned long long>(sim.trigger_jit_hits),
@@ -359,6 +404,13 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     std::fprintf(f, "  Hooks (W^X)      : near5=%zu abs14=%zu patches=%zu wx_sealed=%d\n",
                  hst.inline_near5_hooks, hst.inline_abs14_hooks,
                  hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
+    if (g_merkle_oos) {
+        std::fprintf(f, "  Merkle OOS (4L)  : active=1 hw_pclmul=%d last_day=%d root=%016llX%016llX\n",
+                     ckit::oos::HasHardwareCrc32cPclmul() ? 1 : 0,
+                     g_last_merkle_snap.day,
+                     static_cast<unsigned long long>(g_last_merkle_snap.root.hi),
+                     static_cast<unsigned long long>(g_last_merkle_snap.root.lo));
+    }
     std::fprintf(f, "============================================================\n");
     std::fclose(f);
 }

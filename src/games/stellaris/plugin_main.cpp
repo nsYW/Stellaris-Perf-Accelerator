@@ -5,6 +5,7 @@
 #include "stellaris_sigs.h"
 #include "stellaris_startup.h"
 #include "stellaris_save_accel.h"
+#include "stellaris_mp_accel.h"
 #include "stellaris_threadpool.h"
 #include "stellaris_frame_gov.h"
 #include "stellaris_sim_accel.h"
@@ -322,6 +323,17 @@ void InitPlugin(HMODULE hMod) {
     save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
     const bool save_ok = stellaris_save::InitSaveAccel(host_base, save_cfg);
 
+    stellaris_mp::MpAccelConfig mp_cfg{};
+    mp_cfg.enabled         = GetPrivateProfileIntA("mp_transfer", "enabled", 1, ini) != 0;
+    mp_cfg.steam_chunk_kb  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_chunk_kb", 64, ini));
+    mp_cfg.nakama_chunk_kb = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_chunk_kb", 64, ini));
+    mp_cfg.steam_window    = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_window", 10, ini));
+    mp_cfg.nakama_window   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_window", 24, ini));
+    mp_cfg.timeout_sec     = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "timeout_sec", 3, ini));
+    mp_cfg.log_channel     = g_log_ch;
+    const bool mp_ok = stellaris_mp::InitMpAccel(host_base, mp_cfg);
+    (void)mp_ok;
+
     stellaris_tp::ThreadPoolConfig tp_cfg{};
     tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
     tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
@@ -366,6 +378,10 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.parfor_wait_backoff    = GetPrivateProfileIntA("sim_accel", "parfor_wait_backoff", 1, ini) != 0;
     sim_cfg.fast_isqrt64_accel     = GetPrivateProfileIntA("sim_accel", "fast_isqrt64_accel", 1, ini) != 0;
     sim_cfg.mapicon_prune_o_n      = GetPrivateProfileIntA("sim_accel", "mapicon_prune_o_n", 1, ini) != 0;
+    sim_cfg.varval_uaf_guard       = GetPrivateProfileIntA(
+        "general", "varval_uaf_guard",
+        GetPrivateProfileIntA("sim_accel", "varval_uaf_guard", 1, ini), ini) != 0;
+    sim_cfg.log_channel            = g_log_ch;
     if (GetPrivateProfileIntA("sim_accel", "iat_dblclick_cache", 1, ini) != 0) {
         (void)eng::os::InstallGetDoubleClickTimeIatCache(host_base, s.iat_get_dblclick);
     }
@@ -566,8 +582,9 @@ void InitPlugin(HMODULE hMod) {
     }
 
     stellaris_bench::BenchConfig b_cfg{};
-    b_cfg.log_bench      = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
-    b_cfg.auto_exit_days = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_days", 0, ini));
+    b_cfg.log_bench          = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
+    b_cfg.merkle_oos_locator = GetPrivateProfileIntA("general", "merkle_oos_locator", 0, ini) != 0;
+    b_cfg.auto_exit_days     = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_days", 0, ini));
     b_cfg.dll_dir        = g_dll_dir;
     b_cfg.on_first_tick  = &ReclaimStartupVfsOnFirstTick;
     const bool bench_ok = stellaris_bench::InitDailyBench(host_base, b_cfg, stellaris_frame::NowMs());
@@ -579,6 +596,23 @@ void InitPlugin(HMODULE hMod) {
 
     eng::patch::EndHookBatch();
     eng::patch::SealNearPool();
+
+    const size_t n_conflicts = eng::patch::GetHookConflictCount();
+    for (size_t ci = 0; ci < n_conflicts; ++ci) {
+        eng::patch::HookConflict cf{};
+        if (eng::patch::GetHookConflict(ci, &cf)) {
+            char cmsg[320]{};
+            _snprintf_s(cmsg, sizeof(cmsg), _TRUNCATE,
+                        "[WARN] [HOOK-GUARD] Skipped overlapping hook '%s' (RVA 0x%llX, len %zu): overlaps active '%s' (RVA 0x%llX, len %zu)",
+                        cf.rejected_name ? cf.rejected_name : "<unnamed>",
+                        static_cast<unsigned long long>(cf.rejected_addr >= host_base ? (cf.rejected_addr - host_base) : cf.rejected_addr),
+                        cf.rejected_len,
+                        cf.existing_name ? cf.existing_name : "<unnamed>",
+                        static_cast<unsigned long long>(cf.existing_addr >= host_base ? (cf.existing_addr - host_base) : cf.existing_addr),
+                        cf.existing_len);
+            LogLine(cmsg);
+        }
+    }
 
     const auto hst = eng::patch::GetHookStats();
     const auto sst = stellaris_startup::GetStartupAccelStats();
@@ -595,7 +629,7 @@ void InitPlugin(HMODULE hMod) {
     const auto lgextst = stellaris_lgext::GetLateGameExtStats();
     const auto ultrast = stellaris_ultra::GetUltraAccelStats();
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) radg=%d bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu wx=%d)",
+                "[READY] %s v%s active: mimalloc=%d vfs=%d seq=%d ff=%d startup=%d(shd=%d pfs=%d neg=%d/%d spin=%d pump=%d pref=%d/%d) save=%d zng=%u tp=%d(wg=%d/%d) fg=%d(dc=%u ff=%d) sim=%d(qpc=%u mod=%d jzmc=%u econ=%d/%d mdef=%d/%d rh192=%d trig=%u mtth=%d/%d kswi=%d atom=%u clog=%d rvar=%d dref=%d sidx=%d/%u/%d prem=%d hl=%d loc=%u pf=%u sqrt=%u) lg=%d(fc=%u mesi=%u cm=%u tech=%d sa=%d csf=%d aabb=%d rot=%d dhs=%d lf=%u rel=%d ss=%d clk=%d aura=%d sc=%d sfs=%u/%d) dp=%d(sd=%u sv=%u ec=%u wh=%d au=%d cp=%d op=%d/%u cb=%u mh=%u sn=%d fc=%u sm=%u am=%d dpr=%d ob=%u qd=%u tk=%d l2=%d) eng=%d(fc=%u cmv=%d err=%d/%d/%u mch=%u bfs=%d tch=%d tw=%u red=%u mfw=%d fxm=%u iv=%u sc=%d rst=%u sr=%u ep=%u cr=%d) sd=%d(mn=%u vv=%u sl=%u gd=%u hl=%d ps=%u ch=%u go=%u a2=%d loc=%d gui=%d gd5=%d tm6=%d) io=%d(lex=%d tt=%d wr=%u/%u rd=%u/%u bin=%u) m23=%d(eb=%u gp=%d gr=%u au=%u gpos=%u ent=%d m8=%u mi=%u eig=%u/%u) w23=%d(op=%u cb=%u dec=%d/%d vis=%u sc=%u sm=%u ko=%u kr=%d rg=%d spy=%d/%d sb=%d clk=%d rw=%d) ext=%u ultra=%u/%u(dv=%u) radg=%d varval_uaf_guard=%d bench=%d | off=%u/6 dlt=0x%X/0x%X | hooks(near5=%zu abs14=%zu patch=%zu dup=%zu wx=%d)",
                 STELLARIS_PERF_PRODUCT_NAME, STELLARIS_PERF_VERSION_STR,
                 slab_ok ? 1 : 0, vfs_ok ? 1 : 0, seq_ok ? 1 : 0, ff_ok ? 1 : 0, startup_ok ? 1 : 0,
                 sst.shader_cache_active ? 1 : 0, sst.physfs_buf_hooked ? 1 : 0,
@@ -662,10 +696,10 @@ void InitPlugin(HMODULE hMod) {
                 w23st.w11_modnode_rw_hooked ? 1 : 0,
                 lgextst.hooks_installed,
                 ultrast.hooks_installed, ultrast.patches_installed, ultrast.u11_devirt_sites,
-                rad_guard_ok ? 1 : 0, bench_ok ? 1 : 0,
+                rad_guard_ok ? 1 : 0, simst.varval_uaf_guard_hooked ? 1 : 0, bench_ok ? 1 : 0,
                 s.struct_offsets_resolved, s.off_country_hi_delta, s.off_ship_alive_vslot,
                 hst.inline_near5_hooks, hst.inline_abs14_hooks,
-                hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
+                hst.code_bytes_patches, hst.duplicate_rejected, hst.pool_is_wx_sealed ? 1 : 0);
     LogLine(msg);
     eng::log::FlushAll();
 }
@@ -679,6 +713,7 @@ void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
     if (no_thread_join) {
         eng::log::NotifyProcessTerminating();
     }
+    stellaris_mp::ShutdownMpAccel(no_thread_join);
     stellaris_save::ShutdownSaveAccel(no_thread_join);
     const uint64_t rad_prevented = g_rad_crashes_prevented.load(std::memory_order_relaxed);
     if (rad_prevented > 0u) {
@@ -687,6 +722,14 @@ void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
                     "[GUARD] remove_all_districts empty-array guard prevented %llu vanilla crash(es)",
                     static_cast<unsigned long long>(rad_prevented));
         LogLine(gmsg);
+    }
+    const auto final_simst = stellaris_sim::GetSimAccelStats();
+    if (final_simst.varval_uaf_nulled > 0u) {
+        char umsg[160]{};
+        _snprintf_s(umsg, sizeof(umsg), _TRUNCATE,
+                    "[GUARD] varval_uaf_guard neutralized %llu dangling CVariableValue deferred modifier link(s)",
+                    static_cast<unsigned long long>(final_simst.varval_uaf_nulled));
+        LogLine(umsg);
     }
     stellaris_bench::WriteSummaryReport(g_dll_dir, g_pe_summary);
     eng::log::FlushAll();

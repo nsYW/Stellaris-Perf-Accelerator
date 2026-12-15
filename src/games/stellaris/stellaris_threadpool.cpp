@@ -8,7 +8,9 @@
 #include "stellaris_sim_accel.h"
 #include "hook_util.h"
 #include "os_tune.h"
+#include "fpu_guard.h"
 #include "threadpool_tamer.h"
+#include "shadow_soa.h"
 #include "waitpkg_wait.h"
 #include "async_log.h"
 #include "x64_len_dec.h"
@@ -518,8 +520,13 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
             auto* lane_scouting = reinterpret_cast<volatile long*>(lane + g_off_lane_scouting);
             LaneHoldGuard guard;
             if (guard.TryAcquire(g_lane_holding[idx].count, lane_scouting, kMaxLaneScouts)) {
+                thread_local algo_core::AdaptiveSpinController t_spin_ctrl{};
+                const uint64_t hard_cap_tsc    = (g_spin_hold_perf_tsc > 0ULL)
+                                                     ? g_spin_hold_perf_tsc
+                                                     : (350ULL * g_tsc_per_us);
+                const uint64_t budget_tsc      = t_spin_ctrl.NextBudgetTsc(g_tsc_per_us, hard_cap_tsc, g_has_waitpkg);
+                const uint64_t spin_deadline   = enter_tsc + budget_tsc;
                 const uint64_t fast_phase_end  = enter_tsc + (200ULL * g_tsc_per_us);
-                const uint64_t non_waitpkg_end = enter_tsc + g_spin_hold_perf_tsc;
                 const uint64_t chunk25_tsc     = 25ULL * g_tsc_per_us;
                 const uint64_t chunk100_tsc    = 100ULL * g_tsc_per_us;
                 uint32_t       slow_rounds     = 0u;
@@ -528,6 +535,10 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                 while (*stop_flag != 2u) {
                     if ((HasQueuedItems(local_head, local_tail) || HasQueuedItems(glob_head, glob_tail)) &&
                         TryFastPopOnce(lane, local_q, global_q, local_head, local_tail, glob_head, glob_tail, out_task, true)) {
+                        const uint64_t hit_tsc = __rdtsc();
+                        if (hit_tsc >= enter_tsc) {
+                            t_spin_ctrl.RecordSuccess(hit_tsc - enter_tsc);
+                        }
                         if (local_spins != 0u) {
                             BatchIncCounter(t_waitpkg_spins_acc, local_spins, g_waitpkg_spins);
                         }
@@ -538,12 +549,13 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                     lane_active = *lane_active_ptr;
                     hot         = is_hot(now_tsc);
                     if (!hot && lane_active <= 0) {
+                        t_spin_ctrl.RecordTimeout();
                         break;
                     }
-                    // Enforce worker_spin_hold_us strictly on non-WAITPKG CPUs so scouts never
-                    // spin-burn through long serial DailyUpdate phases.
-                    if ((!g_has_waitpkg || !glob_head) &&
-                        static_cast<int64_t>(now_tsc - non_waitpkg_end) >= 0) {
+                    // Strictly enforce AdaptiveSpinController Ski-Rental horizon (capped by worker_spin_hold_us)
+                    // on BOTH WAITPKG and non-WAITPKG CPUs so scouts never spin-burn through long serial phases.
+                    if (static_cast<int64_t>(now_tsc - spin_deadline) >= 0) {
+                        t_spin_ctrl.RecordTimeout();
                         break;
                     }
 
@@ -605,6 +617,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
 // 3. WorkerEntry Hybrid P/E Core Soft Affinity (SetThreadSelectedCpuSets)
 uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
+    eng::fpu::EnsureDeterministicMxcsr();
     if (g_cfg.pin_hybrid_cores && worker_ctx && eng::os::IsAsymmetricTopology()) {
         const int32_t prio = *reinterpret_cast<const int32_t*>(
             reinterpret_cast<const uint8_t*>(worker_ctx) + g_off_worker_prio);

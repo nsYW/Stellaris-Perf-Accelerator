@@ -56,10 +56,11 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
     return ep ? ep : 1ull;
 }
 
-// Epoch for HasHostileFleetFor: omits ParForMtEpoch so nested ParFor transitions do not thrash it
+// Read-only phase epoch: omits ParForMtEpoch and preserves warm caches across inner sub-ParFors
+// inside read-only AI/Focus windows (invalidated on daily tick, session reset, Focus mutation, and outer barriers).
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
-    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetDeepEpoch());
+    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
     const uint64_t ep = (e1 << 32u) | e2;
     return ep ? ep : 1ull;
 }
@@ -1008,7 +1009,7 @@ FnHasModifierTrig      g_orig_has_modifier_trig      = nullptr;
 bool                   g_tech_check_pot_fast_ok      = false;
 bool                   g_tech_check_pot_trigger_ok   = false;
 
-L2SeqlockCache<TechCountKey, int32_t, 64u>  g_l2_tech_count;
+L2SeqlockCache<TechCountKey, int32_t, 256u> g_l2_tech_count;
 L2SeqlockCache<TechPotKey,   uint8_t, 256u> g_l2_tech_pot;
 
 // 2-generation double-buffered lock-free per-country 2-bit atomic bitmap for CTechnology::CheckPotential
@@ -2795,9 +2796,9 @@ FnRulesHasBorders  g_orig_rules_has_borders  = nullptr;
 FnRulesUncappedHab g_orig_rules_uncapped_hab = nullptr;
 FnRulesFollowIdeo  g_orig_rules_follow_ideo  = nullptr;
 
-L2SeqlockCache<RulesPtr2Key, uint8_t, 64u> g_l2_has_borders;
-L2SeqlockCache<RulesHabKey,  uint8_t, 64u> g_l2_uncapped_hab;
-L2SeqlockCache<RulesPtr2Key, uint8_t, 64u> g_l2_follow_ideo;
+L2SeqlockCache<RulesPtr2Key, uint8_t, 256u> g_l2_has_borders;
+L2SeqlockCache<RulesHabKey,  uint8_t, 256u> g_l2_uncapped_hab;
+L2SeqlockCache<RulesPtr2Key, uint8_t, 256u> g_l2_follow_ideo;
 
 uint8_t __fastcall DetourRulesHasBorders(void* rules, const void* country) noexcept {
     if (!stellaris_deep::IsInReadOnlyParForContext() || !stellaris_sim::IsScriptProfilerOffExport()) {
@@ -2805,7 +2806,7 @@ uint8_t __fastcall DetourRulesHasBorders(void* rules, const void* country) noexc
     }
 
     ExtTlsState* tls = GetExtTls();
-    const uint64_t ep = GetCacheEpoch();
+    const uint64_t ep = GetHostileCacheEpoch();
     const RulesPtr2Key key{rules, country};
     const uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(rules) ^
                                   (reinterpret_cast<uintptr_t>(country) * 0x9E3779B97F4A7C15ULL));
@@ -2841,7 +2842,7 @@ uint8_t __fastcall DetourRulesUncappedHab(void* rules,
     }
 
     ExtTlsState* tls = GetExtTls();
-    const uint64_t ep = GetCacheEpoch();
+    const uint64_t ep = GetHostileCacheEpoch();
     const RulesHabKey key{rules, species_id, planet_id, country_id, 0u};
     const uint64_t h = SplitMix64(
         reinterpret_cast<uintptr_t>(rules) ^
@@ -2874,7 +2875,7 @@ uint8_t __fastcall DetourRulesFollowIdeo(void* rules, const void* pop_group) noe
     }
 
     ExtTlsState* tls = GetExtTls();
-    const uint64_t ep = GetCacheEpoch();
+    const uint64_t ep = GetHostileCacheEpoch();
     const RulesPtr2Key key{rules, pop_group};
     const uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(rules) ^
                                   (reinterpret_cast<uintptr_t>(pop_group) * 0x9E3779B97F4A7C15ULL));
@@ -3049,7 +3050,7 @@ using FnHasValidCivic = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t*
 FnHasPrereqs    g_orig_has_prereqs    = nullptr;
 FnHasValidCivic g_orig_has_valid_civic = nullptr;
 
-L2SeqlockCache<PrereqKey, uint8_t,  64u> g_l2_prereqs;
+L2SeqlockCache<PrereqKey, uint8_t, 256u> g_l2_prereqs;
 L2SeqlockCache<CivicKey,  uint8_t, 512u> g_l2_valid_civic;
 
 uint8_t __fastcall DetourHasPrereqs(const uint8_t* prereqs,
@@ -3073,7 +3074,7 @@ uint8_t __fastcall DetourHasPrereqs(const uint8_t* prereqs,
 
     if (in_parfor) {
         tls = GetExtTls();
-        ep  = GetCacheEpoch();
+        ep  = GetHostileCacheEpoch();
         h   = SplitMix64(reinterpret_cast<uintptr_t>(prereqs) ^
                          (reinterpret_cast<uintptr_t>(tech_mgr) * 0x9E3779B97F4A7C15ULL));
         uint8_t cached = 0u;
@@ -3143,7 +3144,7 @@ uint8_t __fastcall DetourHasValidCivicEval(const uint8_t* self, const uint8_t* s
         return g_orig_has_valid_civic(self, scope);
     }
 
-    const uint64_t ep = GetCacheEpoch();
+    const uint64_t ep = GetHostileCacheEpoch();
     const uint64_t h  = SplitMix64(reinterpret_cast<uintptr_t>(country) ^
                                    (reinterpret_cast<uintptr_t>(self) * 0x9E3779B97F4A7C15ULL));
 
@@ -3694,7 +3695,7 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
     return null_fl;
 }
 
-L2SeqlockCache<HostileFleetKey, const void*, 64u> g_l2_hostile_fleet;
+L2SeqlockCache<HostileFleetKey, const void*, 256u> g_l2_hostile_fleet;
 
 const void* __fastcall DetourHasHostileFleetFor(const void* sys,
                                                 uint32_t rel_type,

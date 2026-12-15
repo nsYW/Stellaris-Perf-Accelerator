@@ -858,6 +858,11 @@ struct ResolvedSigs {
     uint32_t rva_rad_get_target_fn        = 0;
     uint32_t rva_mapicon_pool_insert_fn   = 0;
 
+    // Vanilla CVariableValue Deferred Modifier Link UAF Guard (variable_value.cpp)
+    uint32_t rva_varval_dtor                     = 0; // CVariableValue::~CVariableValue
+    uint32_t rva_deferred_varval_mod_links_slot  = 0; // Global g_pDeferredModifierLinks slot
+    uint32_t rva_clear_deferred_varval_mod_links = 0; // ClearDeferredModifierLinks
+
     // Legacy scalar zlib 1.2.8 cluster
     uint32_t rva_zlib_deflate_init2   = 0;
     uint32_t rva_zlib_deflate         = 0;
@@ -1292,7 +1297,9 @@ struct ResolvedSigs {
     uint8_t near_any_system_trig_fn       = 0;
     uint8_t near_filter_sys_cands_fn      = 0;
     uint8_t near_find_sys_fleet_act_fn    = 0;
-    uint8_t near_remove_all_districts_fn  = 0;
+    uint8_t near_remove_all_districts_fn          = 0;
+    uint8_t near_varval_dtor                      = 0;
+    uint8_t near_clear_deferred_varval_mod_links  = 0;
 
     uint32_t body_contracts_checked       = 0;
     uint32_t body_contracts_slept         = 0;

@@ -6,6 +6,7 @@
 #include "stellaris_sim_deep_accel.h"
 #include "stellaris_common.h"
 #include "stellaris_sigs.h"
+#include "dbsp_zero_alloc.h"
 #include "fixed_point.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -135,8 +136,20 @@ __forceinline void AcquireWriteSpinTTAS(volatile long* lock) noexcept {
     }
 }
 
-alignas(64) std::atomic<uint32_t> g_parent_inval_gen[4096]{};
+alignas(64) std::atomic<uint32_t> g_parent_inval_gen[65536]{};
 alignas(64) std::atomic<uint32_t> g_mod_edge_session_gen{1u};
+
+// Per-parent Scope-Mask Early Cutoff cache guarded by ClosedSourceIvmGuard (zero extra locks:
+// all reads/writes execute strictly under the parent node's existing exclusive rwlock at +0x124).
+struct ParentDepMaskSlot {
+    uint32_t                       parent_id  = 0xFFFFFFFFu;
+    uint32_t                       union_mask = 0xFFFFFFFFu;
+    uint32_t                       sess_gen   = 0u;
+    uint32_t                       pad        = 0u;
+    ckit::dbsp::ClosedSourceIvmGuard guard{};
+};
+ParentDepMaskSlot g_parent_dep_masks[65536]{};
+alignas(64) std::atomic<uint64_t> g_modnode_scope_early_cutoffs{0ULL};
 
 struct ModEdgeCacheSlot {
     uint32_t parent_id   = 0xFFFFFFFFu;
@@ -161,12 +174,17 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
     AcquireWriteSpinTTAS(rwlock);
 
     const uint32_t parent_id   = *reinterpret_cast<const uint32_t*>(node + 0x08u);
-    const uint32_t gen_slot    = parent_id & 0xFFFu;
-    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_acq_rel); // ODD while erasing
+    const uint32_t gen_slot    = parent_id & 0xFFFFu;
+    const uint32_t cur_sess    = g_mod_edge_session_gen.load(std::memory_order_acquire);
 
     int32_t* count_ptr = reinterpret_cast<int32_t*>(node + 0x138u);
-    if (*count_ptr <= 0) {
-        g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_release); // EVEN
+    const int32_t init_cnt = *count_ptr;
+    if (init_cnt <= 0) {
+        auto& pms = g_parent_dep_masks[gen_slot];
+        pms.parent_id  = parent_id;
+        pms.union_mask = 0u;
+        pms.sess_gen   = cur_sess;
+        pms.guard.Capture(nullptr, 0u, 8u, cur_sess);
         _InterlockedAnd(rwlock, ~1L);
         return;
     }
@@ -175,26 +193,58 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
     const uint32_t mask_sz = *reinterpret_cast<const uint32_t*>(node + 0x13Cu);
     const uint8_t  max_psl = *(node + 0x140u);
     const int64_t  end_idx = static_cast<int64_t>(mask_sz) + 1LL + static_cast<int64_t>(max_psl);
-    uint8_t* const end_ptr = entries + (end_idx << 3);
 
+    // Whole-node O(1) Scope-Mask Early Cutoff (Book 23 Sec 2.3):
+    // When mask != 0xFFFFFFFF (non-wildcard) and NO dependent's allow_mask overlaps `mask`,
+    // verified fail-closed by ClosedSourceIvmGuard over the live dependent Robin Hood table!
+    auto& pms = g_parent_dep_masks[gen_slot];
+    if (mask != 0xFFFFFFFFu &&
+        pms.parent_id == parent_id &&
+        pms.sess_gen == cur_sess &&
+        (pms.union_mask & mask) == 0u &&
+        pms.guard.Matches(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(init_cnt))) {
+        g_modnode_scope_early_cutoffs.fetch_add(1u, std::memory_order_relaxed);
+        _InterlockedAnd(rwlock, ~1L);
+        return;
+    }
+
+    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_acq_rel); // ODD while erasing
+
+    uint8_t* const end_ptr = entries + (end_idx << 3);
+    const uint8_t* const mgr = *reinterpret_cast<const uint8_t* const*>(g_modmgr_ptr_va);
+    const uint32_t mgr_cap   = mgr ? *reinterpret_cast<const uint32_t*>(mgr + 0x14u) : 0u;
+    const uint8_t* const mgr_arr = mgr ? *reinterpret_cast<const uint8_t* const*>(mgr + 0x08u) : nullptr;
+
+    uint32_t surviving_union = 0u;
     uint8_t* cur = entries;
     while (cur < end_ptr) {
         if (cur[0] == 0u) {
             cur += 8;
             continue;
         }
+        if (cur + 32 < end_ptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(cur + 32), _MM_HINT_T0);
+        }
         const uint32_t handle = *reinterpret_cast<const uint32_t*>(cur + 4u);
         const uint32_t idx    = handle & 0xFFFFFu;
-        const uint8_t* mgr    = *reinterpret_cast<const uint8_t* const*>(g_modmgr_ptr_va);
 
         bool should_remove = true;
-        if (mgr && idx < *reinterpret_cast<const uint32_t*>(mgr + 0x14u)) {
-            const uint8_t* arr  = *reinterpret_cast<const uint8_t* const*>(mgr + 0x08u);
-            const uint8_t* slot = arr + static_cast<size_t>(idx) * 24u;
+        uint32_t dep_eff_mask = 0xFFFFFFFFu;
+        if (mgr_arr && idx < mgr_cap) {
+            const uint8_t* slot = mgr_arr + static_cast<size_t>(idx) * 24u;
             if (*reinterpret_cast<const uint32_t*>(slot) == handle) {
-                void* dep = *reinterpret_cast<void* const*>(slot + 8u);
+                uint8_t* dep = *reinterpret_cast<uint8_t* const*>(slot + 8u);
                 if (dep) {
-                    should_remove = (g_fn_modnode_mark_rec(dep, mask) != 0u);
+                    // Exact binary-verified Scope-Mask Early Cutoff (matches stellaris.exe 0x2D404F..0x2D406B):
+                    // allow_mask==0 or mask==0xFFFFFFFF are wildcards; otherwise (allow_mask & mask)==0 skips call!
+                    const uint32_t dep_allow = *reinterpret_cast<const uint32_t*>(dep + 0xFCu);
+                    dep_eff_mask = (dep_allow == 0u) ? 0xFFFFFFFFu : dep_allow;
+                    if (dep_allow != 0u && mask != 0xFFFFFFFFu && (dep_allow & mask) == 0u) {
+                        should_remove = false;
+                        g_modnode_scope_early_cutoffs.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        should_remove = (g_fn_modnode_mark_rec(dep, mask) != 0u);
+                    }
                 }
             }
         }
@@ -214,8 +264,14 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
             // Do NOT advance `cur` because backward-shift pulled `cur + 8` into `cur`!
             continue;
         }
+        surviving_union |= dep_eff_mask;
         cur += 8;
     }
+
+    pms.parent_id  = parent_id;
+    pms.union_mask = surviving_union;
+    pms.sess_gen   = cur_sess;
+    pms.guard.Capture(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(*count_ptr));
 
     g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_release); // EVEN
     _InterlockedAnd(rwlock, ~1L);
@@ -226,7 +282,7 @@ void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
     const uint32_t parent_id = *reinterpret_cast<const uint32_t*>(parent + 0x08u);
     if (parent_id == 0xFFFFFFFFu) return;
     const uint32_t child_id = *reinterpret_cast<const uint32_t*>(child + 0x08u);
-    const uint32_t gen_slot = parent_id & 0xFFFu;
+    const uint32_t gen_slot = parent_id & 0xFFFFu;
     const uint32_t edge_idx = ((parent_id * 2654435761u) ^ (child_id * 2246822519u)) & ModEdgeCacheTls::kMask;
 
     const uint32_t sess0 = g_mod_edge_session_gen.load(std::memory_order_acquire);
@@ -274,6 +330,21 @@ void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
     if (!handled) {
         uint8_t out_pair[16];
         g_fn_modsys_dirty_ins(tbl, out_pair, h, &child_id);
+    }
+
+    // Update parent's Scope-Mask Early Cutoff union mask under parent's exclusive rwlock
+    {
+        auto& pms = g_parent_dep_masks[gen_slot];
+        if (pms.parent_id == parent_id) {
+            const uint32_t child_allow = *reinterpret_cast<const uint32_t*>(child + 0xFCu);
+            pms.union_mask |= (child_allow == 0u) ? 0xFFFFFFFFu : child_allow;
+            uint8_t* const new_entries = *reinterpret_cast<uint8_t* const*>(tbl + 0x08u);
+            const uint32_t new_cnt     = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
+            const uint32_t new_mask_sz = *reinterpret_cast<const uint32_t*>(tbl + 0x14u);
+            const uint8_t  new_max_psl = *(tbl + 0x18u);
+            const uint32_t new_end_idx = new_mask_sz + 1u + static_cast<uint32_t>(new_max_psl);
+            pms.guard.Capture(new_entries, new_end_idx, 8u, new_cnt);
+        }
     }
 
     const uint32_t sess2 = g_mod_edge_session_gen.load(std::memory_order_acquire);
@@ -595,8 +666,8 @@ struct DistL1Slot {
 
 thread_local DistL1Slot t_dist_l1[kDistL1Size]{};
 
-constexpr size_t kDistL2Shards    = 64u;
-constexpr size_t kDistL2SlotsPer  = 64u;
+constexpr size_t kDistL2Shards    = 256u;
+constexpr size_t kDistL2SlotsPer  = 128u;
 struct DistL2Slot {
     uintptr_t     galaxy;
     uint64_t      epoch;
@@ -658,7 +729,7 @@ GalaxyDistVal* __fastcall DetourGalaxyGetDist(uint8_t* galaxy, GalaxyDistVal* ou
         const uint32_t s1 = sh.seq.load(std::memory_order_acquire);
         if ((s1 & 1u) == 0u) {
             std::atomic_thread_fence(std::memory_order_acquire);
-            const DistL2Slot& e = sh.slots[(h >> 16) & (kDistL2SlotsPer - 1u)];
+            const DistL2Slot& e = sh.slots[(h >> 18) & (kDistL2SlotsPer - 1u)];
             const uintptr_t eg = e.galaxy;
             const uint64_t  ee = e.epoch;
             const uint64_t  ek = e.key;
@@ -696,7 +767,7 @@ GalaxyDistVal* __fastcall DetourGalaxyGetDist(uint8_t* galaxy, GalaxyDistVal* ou
             const uint32_t s = sh.seq.load(std::memory_order_relaxed);
             sh.seq.store(s + 1u, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_acq_rel);
-            DistL2Slot& e = sh.slots[(h >> 16) & (kDistL2SlotsPer - 1u)];
+            DistL2Slot& e = sh.slots[(h >> 18) & (kDistL2SlotsPer - 1u)];
             e.galaxy = gva;
             e.epoch  = ep2;
             e.key    = key;
