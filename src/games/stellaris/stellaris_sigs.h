@@ -942,6 +942,14 @@ struct ResolvedSigs {
     uint32_t off_rad_flag          = 0; // CRemoveAllDistrictsEffect::m_bEnabled (0xC0)
     uint32_t off_rad_data          = 0; // CPlanet::m_Districts.data (0x88)
     uint32_t off_rad_count         = 0; // CPlanet::m_Districts.count (0x94)
+    uint32_t tok_writer_int32      = 0;
+    uint32_t tok_writer_float      = 0;
+    uint32_t tok_writer_bool       = 0;
+    uint32_t tok_writer_string     = 0;
+    uint32_t tok_writer_uint32     = 0;
+    uint32_t tok_writer_fixedq15   = 0;
+    uint32_t tok_writer_uint64     = 0;
+    uint32_t tok_writer_int64      = 0;
     uint32_t struct_offsets_resolved = 0;
 
     // Safe Near-5 prologue lengths (verified instruction-boundary safe)

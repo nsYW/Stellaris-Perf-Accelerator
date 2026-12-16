@@ -78,6 +78,20 @@ using FnBinLexerNext   = int32_t(__fastcall*)(uint8_t* lexer);
 uintptr_t        g_memfile_getchar_va = 0u;
 uintptr_t        g_memfile_getsize_va = 0u;
 uintptr_t        g_ctoken_arr_vtbl    = 0u;
+uint32_t         g_tok_int32          = 0u;
+uint32_t         g_tok_float          = 0u;
+uint32_t         g_tok_bool           = 0u;
+uint32_t         g_tok_string         = 0u;
+uint32_t         g_tok_uint32         = 0u;
+uint32_t         g_tok_fixedq15       = 0u;
+uint32_t         g_tok_uint64         = 0u;
+uint32_t         g_tok_int64          = 0u;
+
+__forceinline bool AllPayloadTokensResolved() noexcept {
+    return g_tok_int32 != 0u && g_tok_float != 0u && g_tok_bool != 0u &&
+           g_tok_string != 0u && g_tok_uint32 != 0u && g_tok_fixedq15 != 0u &&
+           g_tok_uint64 != 0u && g_tok_int64 != 0u;
+}
 FnMemFileGetSize g_fn_memfile_getsize = nullptr;
 FnByteArrReserve g_fn_bytearr_reserve = nullptr;
 FnGetTokenTable  g_fn_get_toktable    = nullptr;
@@ -809,18 +823,22 @@ void __fastcall DetourWriteKeywordTok(uint8_t* writer, int32_t tok_id) {
         return;
     }
     if (tok_id >= 0x10 && tok_id <= 0x12) return;
-    const bool is_payload_tag =
-        (tok_id == 0x0C || tok_id == 0x0D || tok_id == 0x0E || tok_id == 0x0F ||
-         tok_id == 0x14 || tok_id == 0x167 || tok_id == 0x29C || tok_id == 0x414);
-    if (!is_payload_tag && tok_id > 0 && tok_id <= 0xFFFF && g_fn_get_toktable) {
-        const uint8_t* tt = g_fn_get_toktable();
-        if (tt) {
-            const int32_t dyn_lo = *reinterpret_cast<const int32_t*>(tt + 0x84u);
-            const int32_t dyn_hi = *reinterpret_cast<const int32_t*>(tt + 0x80u);
-            if (!(tok_id > dyn_lo && tok_id < dyn_hi)) {
-                const uint16_t id16 = static_cast<uint16_t>(tok_id);
-                StreamWriteBytes(stream, &id16, 2);
-                return;
+    if (AllPayloadTokensResolved() && tok_id > 0 && tok_id <= 0xFFFF && g_fn_get_toktable) {
+        const uint32_t uid = static_cast<uint32_t>(tok_id);
+        const bool is_payload_tag =
+            (uid == g_tok_int32 || uid == g_tok_float || uid == g_tok_bool ||
+             uid == g_tok_string || uid == g_tok_uint32 || uid == g_tok_fixedq15 ||
+             uid == g_tok_uint64 || uid == g_tok_int64);
+        if (!is_payload_tag) {
+            const uint8_t* tt = g_fn_get_toktable();
+            if (tt) {
+                const int32_t dyn_lo = *reinterpret_cast<const int32_t*>(tt + 0x84u);
+                const int32_t dyn_hi = *reinterpret_cast<const int32_t*>(tt + 0x80u);
+                if (!(tok_id > dyn_lo && tok_id < dyn_hi)) {
+                    const uint16_t id16 = static_cast<uint16_t>(tok_id);
+                    StreamWriteBytes(stream, &id16, 2);
+                    return;
+                }
             }
         }
     }
@@ -830,8 +848,13 @@ void __fastcall DetourWriteKeywordTok(uint8_t* writer, int32_t tok_id) {
 void __fastcall DetourWriteInt32(uint8_t* writer, int32_t val) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_int32 == 0u) {
+            g_orig_w_i32(writer, val);
+            return;
+        }
         uint8_t buf[6];
-        buf[0] = 0x0Cu; buf[1] = 0x00u;
+        const uint16_t tag = static_cast<uint16_t>(g_tok_int32);
+        std::memcpy(buf, &tag, 2u);
         std::memcpy(buf + 2, &val, 4u);
         StreamWriteBytes(stream, buf, 6);
         return;
@@ -844,8 +867,13 @@ void __fastcall DetourWriteInt32(uint8_t* writer, int32_t val) {
 void __fastcall DetourWriteUInt32(uint8_t* writer, uint32_t val) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_uint32 == 0u) {
+            g_orig_w_u32(writer, val);
+            return;
+        }
         uint8_t buf[6];
-        buf[0] = 0x14u; buf[1] = 0x00u;
+        const uint16_t tag = static_cast<uint16_t>(g_tok_uint32);
+        std::memcpy(buf, &tag, 2u);
         std::memcpy(buf + 2, &val, 4u);
         StreamWriteBytes(stream, buf, 6);
         return;
@@ -858,8 +886,13 @@ void __fastcall DetourWriteUInt32(uint8_t* writer, uint32_t val) {
 void __fastcall DetourWriteInt64(uint8_t* writer, int64_t val) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_int64 == 0u) {
+            g_orig_w_i64(writer, val);
+            return;
+        }
         uint8_t buf[10];
-        buf[0] = 0x14u; buf[1] = 0x04u; // 0x0414
+        const uint16_t tag = static_cast<uint16_t>(g_tok_int64);
+        std::memcpy(buf, &tag, 2u);
         std::memcpy(buf + 2, &val, 8u);
         StreamWriteBytes(stream, buf, 10);
         return;
@@ -872,8 +905,13 @@ void __fastcall DetourWriteInt64(uint8_t* writer, int64_t val) {
 void __fastcall DetourWriteUInt64(uint8_t* writer, uint64_t val) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_uint64 == 0u) {
+            g_orig_w_u64(writer, val);
+            return;
+        }
         uint8_t buf[10];
-        buf[0] = 0x9Cu; buf[1] = 0x02u; // 0x029C
+        const uint16_t tag = static_cast<uint16_t>(g_tok_uint64);
+        std::memcpy(buf, &tag, 2u);
         std::memcpy(buf + 2, &val, 8u);
         StreamWriteBytes(stream, buf, 10);
         return;
@@ -887,8 +925,13 @@ void __fastcall DetourWriteFixedQ15(uint8_t* writer, const int64_t* vptr) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     const int64_t raw = *vptr;
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_fixedq15 == 0u) {
+            g_orig_w_fq15(writer, vptr);
+            return;
+        }
         uint8_t buf[10];
-        buf[0] = 0x67u; buf[1] = 0x01u; // 0x0167
+        const uint16_t tag = static_cast<uint16_t>(g_tok_fixedq15);
+        std::memcpy(buf, &tag, 2u);
         std::memcpy(buf + 2, &raw, 8u);
         StreamWriteBytes(stream, buf, 10);
         return;
@@ -901,7 +944,14 @@ void __fastcall DetourWriteFixedQ15(uint8_t* writer, const int64_t* vptr) {
 void __fastcall DetourWriteBool(uint8_t* writer, uint8_t val) {
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
-        const uint8_t buf[3] = {0x0Eu, 0x00u, static_cast<uint8_t>(val ? 1u : 0u)};
+        if (g_tok_bool == 0u) {
+            g_orig_w_bool(writer, val);
+            return;
+        }
+        uint8_t buf[3];
+        const uint16_t tag = static_cast<uint16_t>(g_tok_bool);
+        std::memcpy(buf, &tag, 2u);
+        buf[2] = static_cast<uint8_t>(val ? 1u : 0u);
         StreamWriteBytes(stream, buf, 3);
         return;
     }
@@ -913,7 +963,7 @@ void __fastcall DetourWriteBool(uint8_t* writer, uint8_t val) {
 }
 
 uint8_t* __fastcall DetourTokFromFixed(uint8_t* dst, const int64_t* vptr) {
-    *reinterpret_cast<uint32_t*>(dst + 0x00u)  = 0x0Du;
+    *reinterpret_cast<uint32_t*>(dst + 0x00u)  = g_tok_float;
     *reinterpret_cast<uint8_t*>(dst + 0x04u)   = 0u;
     *reinterpret_cast<uintptr_t*>(dst + 0x08u) = g_ctoken_arr_vtbl;
     char* inline_buf = reinterpret_cast<char*>(dst + 0x20u);
@@ -925,8 +975,13 @@ uint8_t* __fastcall DetourTokFromFixed(uint8_t* dst, const int64_t* vptr) {
 }
 
 void __fastcall DetourWriteFixedPoint1e5(uint8_t* writer, int32_t tok_id, int64_t val) {
+    const bool is_bin = (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u);
+    if (is_bin && g_tok_int64 == 0u) {
+        g_orig_w_f1e5(writer, tok_id, val);
+        return;
+    }
     g_fn_w_key_eq(writer, tok_id);
-    if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+    if (is_bin) {
         DetourWriteInt64(writer, val);
     } else {
         uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
@@ -1339,12 +1394,16 @@ void __fastcall DetourWriteKeyAndEquals(uint8_t* writer, int32_t tok_id) {
                 return;
             }
         }
-    } else {
+    } else if (AllPayloadTokensResolved()) {
         const int32_t dyn_lo = *reinterpret_cast<const int32_t*>(tt + 0x84u);
         const int32_t dyn_hi = *reinterpret_cast<const int32_t*>(tt + 0x80u);
         const bool is_dyn = (tok_id > dyn_lo && tok_id < dyn_hi);
-        if (!is_dyn && tok_id > 0x17 && tok_id <= 0xFFFF &&
-            tok_id != 0x167 && tok_id != 0x29C && tok_id != 0x414) {
+        const uint32_t uid = static_cast<uint32_t>(tok_id);
+        const bool is_payload_tag =
+            (uid == g_tok_int32 || uid == g_tok_float || uid == g_tok_bool ||
+             uid == g_tok_string || uid == g_tok_uint32 || uid == g_tok_fixedq15 ||
+             uid == g_tok_uint64 || uid == g_tok_int64);
+        if (!is_dyn && !is_payload_tag && tok_id > 0x17 && tok_id <= 0xFFFF) {
             uint16_t pair[2] = {static_cast<uint16_t>(tok_id), 1u};
             StreamWriteBytes(stream, pair, 4);
             return;
@@ -1366,9 +1425,10 @@ void __fastcall DetourWriteStringToken(uint8_t* writer, const uint8_t* cstr) {
         }
         return;
     }
-    if (slen <= 508u) {
+    if (g_tok_string != 0u && slen <= 508u) {
         uint8_t buf[512];
-        buf[0] = 0x0Fu; buf[1] = 0x00u;
+        const uint16_t tag = static_cast<uint16_t>(g_tok_string);
+        std::memcpy(buf, &tag, 2u);
         const uint16_t len16 = static_cast<uint16_t>(slen);
         std::memcpy(buf + 2, &len16, 2u);
         if (slen > 0u) std::memcpy(buf + 4, sptr, slen);
@@ -1435,6 +1495,10 @@ void __fastcall DetourWriteCloseBlock(uint8_t* writer) {
 
 void __fastcall DetourWriteFixedPoint(uint8_t* writer, const int64_t* val) {
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) {
+        if (g_tok_int64 == 0u) {
+            g_orig_w_fixed(writer, val);
+            return;
+        }
         DetourWriteInt64(writer, *val);
         return;
     }
@@ -1792,42 +1856,42 @@ int32_t __fastcall DetourBinLexerNextToken(uint8_t* lexer) {
     }
 
     uint8_t* const tok = lexer + 0x18u;
-    switch (tag) {
-    case 0x0Cu: { // int32
+    const uint32_t utag = static_cast<uint32_t>(tag);
+    if (utag == g_tok_int32) {
         int32_t v = 0;
-        *reinterpret_cast<uint32_t*>(tok) = 0x0Cu;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_int32;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &v, 4);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         (void)FormatInt32Fast(v, buf);
         return 1;
     }
-    case 0x14u: { // uint32 (sets type = 0x0C, exact match to 0x1D7355F)
+    if (utag == g_tok_uint32) {
         uint32_t v = 0u;
-        *reinterpret_cast<uint32_t*>(tok) = 0x0Cu;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_int32;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &v, 4);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         (void)FormatUInt32Fast(v, buf);
         return 1;
     }
-    case 0x0Eu: { // bool
+    if (utag == g_tok_bool) {
         uint8_t b = 0u;
-        *reinterpret_cast<uint32_t*>(tok) = 0x0Eu;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_bool;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &b, 1);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         if (b) { buf[0] = 'y'; buf[1] = 'e'; buf[2] = 's'; buf[3] = '\0'; }
         else   { buf[0] = 'n'; buf[1] = 'o'; buf[2] = '\0'; }
         return 1;
     }
-    case 0x0Fu: { // string
+    if (utag == g_tok_string) {
         uint16_t slen = 0u;
-        *reinterpret_cast<uint32_t*>(tok) = 0x0Fu;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_string;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &slen, 2);
         char* const buf = FastEnsureTokBuf(tok, static_cast<int32_t>(slen) + 1);
         if (slen > 0u) (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, buf, slen);
         buf[slen] = '\0';
         return 1;
     }
-    case 0x17u: { // dynamic keyword string
+    if (utag == 0x17u) {
         uint16_t slen = 0u;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &slen, 2);
         char* const buf = FastEnsureTokBuf(tok, static_cast<int32_t>(slen) + 1);
@@ -1836,52 +1900,48 @@ int32_t __fastcall DetourBinLexerNextToken(uint8_t* lexer) {
         *reinterpret_cast<int32_t*>(tok) = g_fn_tok_lookup_cstr(*reinterpret_cast<const char* const*>(tok + 0x10u));
         return 1;
     }
-    case 0x0Du: { // float %.3f
+    if (utag == g_tok_float) {
         float f = 0.0f;
-        *reinterpret_cast<uint32_t*>(tok) = 0x0Du;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_float;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &f, 4);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         std::snprintf(buf, 0x100, "%.3f", static_cast<double>(f));
         return 1;
     }
-    case 0x167u:
-    case 0x414u: { // int64
+    if (utag == g_tok_fixedq15 || utag == g_tok_int64) {
         int64_t v = 0LL;
-        *reinterpret_cast<uint32_t*>(tok) = tag;
+        *reinterpret_cast<uint32_t*>(tok) = utag;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &v, 8);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         (void)FormatInt64Fast(v, buf);
         return 1;
     }
-    case 0x29Cu: { // uint64
+    if (utag == g_tok_uint64) {
         uint64_t v = 0ULL;
-        *reinterpret_cast<uint32_t*>(tok) = 0x29Cu;
+        *reinterpret_cast<uint32_t*>(tok) = g_tok_uint64;
         (*reinterpret_cast<const FnStreamReadB*>(svt + 0x20u))(stream, &v, 8);
         char* const buf = FastEnsureTokBuf(tok, 0x100);
         (void)FormatUInt64Fast(v, buf);
         return 1;
     }
-    default: { // Static keyword token ID -> lookup id_to_str
-        *reinterpret_cast<uint32_t*>(tok) = tag;
-        uint8_t* const tt = g_fn_get_toktable();
-        const int32_t cnt = *reinterpret_cast<const int32_t*>(tt + 0x7Cu);
-        if (tag > 0u && static_cast<int32_t>(tag) < cnt) {
-            const uint8_t* const cstr = *reinterpret_cast<const uint8_t* const*>(tt + 0x70u) +
-                                        static_cast<size_t>(tag) * 0x30u;
-            const uint32_t slen = *reinterpret_cast<const uint32_t*>(cstr + 0x20u);
-            const char* const sptr = (*reinterpret_cast<const uint64_t*>(cstr + 0x28u) >= 16ULL)
-                ? *reinterpret_cast<const char* const*>(cstr + 0x10u)
-                : reinterpret_cast<const char*>(cstr + 0x10u);
-            char* const buf = FastEnsureTokBuf(tok, static_cast<int32_t>(slen) + 1);
-            if (slen > 0u) std::memcpy(buf, sptr, slen);
-            buf[slen] = '\0';
-        } else {
-            char* const buf = FastEnsureTokBuf(tok, 1);
-            buf[0] = '\0';
-        }
-        return 1;
+    *reinterpret_cast<uint32_t*>(tok) = tag;
+    uint8_t* const tt = g_fn_get_toktable();
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(tt + 0x7Cu);
+    if (tag > 0u && static_cast<int32_t>(tag) < cnt) {
+        const uint8_t* const cstr = *reinterpret_cast<const uint8_t* const*>(tt + 0x70u) +
+                                    static_cast<size_t>(tag) * 0x30u;
+        const uint32_t slen = *reinterpret_cast<const uint32_t*>(cstr + 0x20u);
+        const char* const sptr = (*reinterpret_cast<const uint64_t*>(cstr + 0x28u) >= 16ULL)
+            ? *reinterpret_cast<const char* const*>(cstr + 0x10u)
+            : reinterpret_cast<const char*>(cstr + 0x10u);
+        char* const buf = FastEnsureTokBuf(tok, static_cast<int32_t>(slen) + 1);
+        if (slen > 0u) std::memcpy(buf, sptr, slen);
+        buf[slen] = '\0';
+    } else {
+        char* const buf = FastEnsureTokBuf(tok, 1);
+        buf[0] = '\0';
     }
-    }
+    return 1;
 }
 
 void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
@@ -1890,7 +1950,7 @@ void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
     const char* const s   = *reinterpret_cast<const char* const*>(tok + 0x10u);
 
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) == 0u) {
-        if (ttype == 0x167u) {
+        if (g_tok_fixedq15 != 0u && ttype == g_tok_fixedq15) {
             int64_t raw = 0LL;
             if (ParseInt64Fast(s, &raw) == 1) {
                 char buf[32];
@@ -1924,27 +1984,34 @@ void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
         return;
     }
 
-    if (ttype >= 0x10u && ttype <= 0x12u) return; // skip whitespace in binary mode
+    if (ttype >= 0x10u && ttype <= 0x12u) return;
 
-    if (ttype == 0x0Cu) { // int32 (%d)
+    if (!AllPayloadTokensResolved()) {
+        g_orig_w_token(writer, tok);
+        return;
+    }
+
+    if (ttype == g_tok_int32) {
         int32_t v = 0;
         if (ParseInt32Fast(s, &v) == 1) {
             uint8_t buf[6];
-            buf[0] = 0x0Cu; buf[1] = 0x00u;
+            const uint16_t t16 = static_cast<uint16_t>(g_tok_int32);
+            std::memcpy(buf, &t16, 2u);
             std::memcpy(buf + 2, &v, 4u);
             StreamWriteBytes(stream, buf, 6);
             return;
         }
-    } else if (ttype == 0x14u) { // uint32 (%u)
+    } else if (ttype == g_tok_uint32) {
         uint32_t v = 0u;
         if (ParseUInt32Fast(s, &v) == 1) {
             uint8_t buf[6];
-            buf[0] = 0x14u; buf[1] = 0x00u;
+            const uint16_t t16 = static_cast<uint16_t>(g_tok_uint32);
+            std::memcpy(buf, &t16, 2u);
             std::memcpy(buf + 2, &v, 4u);
             StreamWriteBytes(stream, buf, 6);
             return;
         }
-    } else if (ttype == 0x414u || ttype == 0x167u) { // int64
+    } else if (ttype == g_tok_int64 || ttype == g_tok_fixedq15) {
         int64_t v = 0LL;
         if (ParseInt64Fast(s, &v) == 1) {
             uint8_t buf[10];
@@ -1954,29 +2021,36 @@ void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
             StreamWriteBytes(stream, buf, 10);
             return;
         }
-    } else if (ttype == 0x0Eu) { // bool
+    } else if (ttype == g_tok_bool) {
         if (s && s[0] == 'y' && s[1] == 'e' && s[2] == 's' && s[3] == '\0') {
-            const uint8_t buf[3] = {0x0Eu, 0x00u, 1u};
+            uint8_t buf[3];
+            const uint16_t t16 = static_cast<uint16_t>(g_tok_bool);
+            std::memcpy(buf, &t16, 2u);
+            buf[2] = 1u;
             StreamWriteBytes(stream, buf, 3);
             return;
         }
         if (s && s[0] == 'n' && s[1] == 'o' && s[2] == '\0') {
-            const uint8_t buf[3] = {0x0Eu, 0x00u, 0u};
+            uint8_t buf[3];
+            const uint16_t t16 = static_cast<uint16_t>(g_tok_bool);
+            std::memcpy(buf, &t16, 2u);
+            buf[2] = 0u;
             StreamWriteBytes(stream, buf, 3);
             return;
         }
-    } else if (ttype == 0x0Fu) { // string
+    } else if (ttype == g_tok_string) {
         const size_t slen = std::strlen(s);
         if (slen <= 508u) {
             uint8_t buf[512];
-            buf[0] = 0x0Fu; buf[1] = 0x00u;
+            const uint16_t t16 = static_cast<uint16_t>(g_tok_string);
+            std::memcpy(buf, &t16, 2u);
             const uint16_t l16 = static_cast<uint16_t>(slen);
             std::memcpy(buf + 2, &l16, 2u);
             if (slen > 0u) std::memcpy(buf + 4, s, slen);
             StreamWriteBytes(stream, buf, static_cast<int32_t>(4u + slen));
             return;
         }
-    } else if (ttype != 0x29Cu && ttype != 0x0Du) { // plain keyword tag
+    } else if (ttype != g_tok_uint64 && ttype != g_tok_float) {
         const uint16_t t16 = static_cast<uint16_t>(ttype);
         StreamWriteBytes(stream, &t16, 2);
         return;
@@ -2000,6 +2074,14 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
     if (s.rva_bytearr_reserve_fn) g_fn_bytearr_reserve = reinterpret_cast<FnByteArrReserve>(host_base + s.rva_bytearr_reserve_fn);
     if (s.rva_get_token_table_fn) g_fn_get_toktable    = reinterpret_cast<FnGetTokenTable>(host_base + s.rva_get_token_table_fn);
     if (s.rva_ctoken_arr_vtbl)    g_ctoken_arr_vtbl    = host_base + s.rva_ctoken_arr_vtbl;
+    g_tok_int32    = s.tok_writer_int32;
+    g_tok_float    = s.tok_writer_float;
+    g_tok_bool     = s.tok_writer_bool;
+    g_tok_string   = s.tok_writer_string;
+    g_tok_uint32   = s.tok_writer_uint32;
+    g_tok_fixedq15 = s.tok_writer_fixedq15;
+    g_tok_uint64   = s.tok_writer_uint64;
+    g_tok_int64    = s.tok_writer_int64;
 
     bool any_ok = false;
 
@@ -2072,7 +2154,7 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
                    s.near_writer_bool_fn, reinterpret_cast<void*>(&DetourWriteBool), &orig)) {
             g_orig_w_bool = reinterpret_cast<FnWriterBool>(orig); ++cnt;
         }
-        if (g_ctoken_arr_vtbl) {
+        if (g_ctoken_arr_vtbl && g_tok_float != 0u) {
             orig = nullptr;
             if (HookFn("STELLARIS_CToken_FromFixed", host_base, s.rva_tok_from_fixed_fn,
                        s.near_tok_from_fixed_fn, reinterpret_cast<void*>(&DetourTokFromFixed), &orig)) {
@@ -2247,7 +2329,8 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
                    s.near_reader_get_fixed_fn, reinterpret_cast<void*>(&DetourReaderGetFixed), &orig)) {
             g_orig_r_get_fixed = reinterpret_cast<FnReaderGetFixed>(orig); ++cnt;
         }
-        if (s.rva_bin_lexer_next_fn && s.rva_tok_reserve_fn && s.rva_tok_lookup_cstr_fn && g_fn_get_toktable) {
+        if (AllPayloadTokensResolved() &&
+            s.rva_bin_lexer_next_fn && s.rva_tok_reserve_fn && s.rva_tok_lookup_cstr_fn && g_fn_get_toktable) {
             g_fn_tok_reserve     = reinterpret_cast<FnTokReserve>(host_base + s.rva_tok_reserve_fn);
             g_fn_tok_lookup_cstr = reinterpret_cast<FnTokLookupCStr>(host_base + s.rva_tok_lookup_cstr_fn);
             orig = nullptr;
@@ -2256,7 +2339,7 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
                 g_orig_bin_lexer_next = reinterpret_cast<FnBinLexerNext>(orig); ++cnt;
             }
         }
-        if (s.rva_writer_token_fn && g_fn_get_toktable) {
+        if (AllPayloadTokensResolved() && s.rva_writer_token_fn && g_fn_get_toktable) {
             orig = nullptr;
             if (HookFn("STELLARIS_I7_WriteToken", host_base, s.rva_writer_token_fn,
                        s.near_writer_token_fn, reinterpret_cast<void*>(&DetourWriteToken), &orig)) {

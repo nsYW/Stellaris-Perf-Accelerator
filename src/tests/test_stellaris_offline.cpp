@@ -2853,6 +2853,21 @@ void TestLiveBinarySigs(const char* exe_path) {
               s_warm.rva_lexer_next_token_fn == s.rva_lexer_next_token_fn &&
               s_warm.rva_toktable_lookup_fn == s.rva_toktable_lookup_fn &&
               s_warm.rva_writer_indent_fn == s.rva_writer_indent_fn &&
+              s_warm.rva_writer_int32_fn == s.rva_writer_int32_fn &&
+              s_warm.rva_writer_uint32_fn == s.rva_writer_uint32_fn &&
+              s_warm.rva_writer_int64_fn == s.rva_writer_int64_fn &&
+              s_warm.rva_writer_uint64_fn == s.rva_writer_uint64_fn &&
+              s_warm.rva_writer_fixedq15_fn == s.rva_writer_fixedq15_fn &&
+              s_warm.rva_writer_float_fn == s.rva_writer_float_fn &&
+              s_warm.rva_writer_bool_fn == s.rva_writer_bool_fn &&
+              s_warm.tok_writer_int32 == s.tok_writer_int32 && s.tok_writer_int32 != 0u &&
+              s_warm.tok_writer_float == s.tok_writer_float && s.tok_writer_float != 0u &&
+              s_warm.tok_writer_bool == s.tok_writer_bool && s.tok_writer_bool != 0u &&
+              s_warm.tok_writer_string == s.tok_writer_string && s.tok_writer_string != 0u &&
+              s_warm.tok_writer_uint32 == s.tok_writer_uint32 && s.tok_writer_uint32 != 0u &&
+              s_warm.tok_writer_fixedq15 == s.tok_writer_fixedq15 && s.tok_writer_fixedq15 != 0u &&
+              s_warm.tok_writer_uint64 == s.tok_writer_uint64 && s.tok_writer_uint64 != 0u &&
+              s_warm.tok_writer_int64 == s.tok_writer_int64 && s.tok_writer_int64 != 0u &&
               s_warm.rva_writer_fixed1e5_fn == s.rva_writer_fixed1e5_fn &&
               s_warm.rva_writer_string_fn == s.rva_writer_string_fn &&
               s_warm.rva_tok_get_fixed_fn == s.rva_tok_get_fixed_fn &&
@@ -5055,12 +5070,26 @@ int main(int argc, char** argv) {
               osigs.off_task_impl, osigs.off_worker_prio);
         CHECK(stellaris_sigs::IsSubsystemForceDisabled("threadpool") &&
               stellaris_sigs::IsSubsystemForceDisabled("SCRIPT_ACCEL") &&
-              !stellaris_sigs::IsSubsystemForceDisabled("render"),
+              !stellaris_sigs::IsSubsystemForceDisabled("render") &&
+              !stellaris_sigs::IsSubsystemForceDisabled("all"),
               "IsSubsystemForceDisabled mismatch");
+
+        const std::string json_all =
+            std::string("{\"status\": \"VERIFIED\", \"size_of_image\": \"0x5000\", \"pe_sha256\": \"") + hdr_hex +
+            "\", \"force_disable_subsystems\": [\"ALL\"]}";
+        sig_engine::OverrideTable tbl_all{};
+        CHECK(tbl_all.ParseFromString(json_all.c_str(), json_all.size(), fp, &syn_pe),
+              "OverrideTable failed to parse ALL kill-switch JSON");
+        stellaris_sigs::ApplyOverrideTable(syn_pe, tbl_all, osigs);
+        CHECK(stellaris_sigs::IsSubsystemForceDisabled("all") &&
+              stellaris_sigs::IsSubsystemForceDisabled("render") &&
+              stellaris_sigs::IsSubsystemForceDisabled("threadpool"),
+              "Master ALL kill-switch failed");
 
         sig_engine::OverrideTable empty_tbl{};
         stellaris_sigs::ApplyOverrideTable(syn_pe, empty_tbl, osigs);
-        CHECK(!stellaris_sigs::IsSubsystemForceDisabled("threadpool"),
+        CHECK(!stellaris_sigs::IsSubsystemForceDisabled("threadpool") &&
+              !stellaris_sigs::IsSubsystemForceDisabled("all"),
               "Override state failed to clear after test");
 
         std::printf("[PASS] AutoWildcard fallback (mutated unique rescue + ambiguous reject) & OverrideTable (fingerprint guard, sym/off/force_disable)\n");

@@ -270,7 +270,14 @@ void InitPlugin(HMODULE hMod) {
         }
     }
 
+    if (stellaris_sigs::IsSubsystemForceDisabled("all")) {
+        LogLine("[OVERRIDE] Master kill-switch (\"all\") active; aborting all hook and patch installation.");
+        eng::log::FlushAll();
+        return;
+    }
+
     auto sub_disabled = [](const char* a, const char* b = nullptr) noexcept -> bool {
+        if (stellaris_sigs::IsSubsystemForceDisabled("all")) return true;
         return stellaris_sigs::IsSubsystemForceDisabled(a) ||
                (b && stellaris_sigs::IsSubsystemForceDisabled(b));
     };

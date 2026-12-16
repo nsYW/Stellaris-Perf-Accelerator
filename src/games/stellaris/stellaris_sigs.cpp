@@ -30,7 +30,7 @@ std::vector<std::string> g_force_disabled_subsystems;
 std::vector<std::string> g_override_log_lines;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "stellaris_perf_accel_v110_0rva_parfor_grain_20261215";
+    static constexpr char kTag[] = "stellaris_perf_accel_v111_0rva_dyn_writer_toks_20261216";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1u);
 }
 
@@ -3911,6 +3911,12 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             out.rva_toktable_lookup_fn = find_unique(kTtl, sizeof(kTtl));
         }
 
+        auto match_cstr_at_rva = [&](uint32_t srva, const char* expected) -> bool {
+            const size_t elen = std::strlen(expected);
+            const uint8_t* sp = pe.RvaToPtr(srva, static_cast<uint32_t>(elen + 1u));
+            return sp && std::memcmp(sp, expected, elen + 1u) == 0;
+        };
+
         // CWriter Save-Game Serialization Suite
         {
             static constexpr uint8_t kWi[40] = {
@@ -3929,33 +3935,107 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             };
             out.rva_writer_kw_tok_fn = find_unique(kWkw, sizeof(kWkw));
 
-            auto find_writer_tok_fn = [&](uint32_t tok_id) -> uint32_t {
-                uint8_t pat[24] = {
-                    0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u, 0x57u, 0x48u, 0x81u, 0xECu, 0x40u,
-                    0x01u, 0x00u, 0x00u, 0x48u, 0x8Bu, 0xD9u, 0xC7u, 0x44u, 0x24u, 0x20u,
-                    0x00u, 0x00u, 0x00u, 0x00u
-                };
-                std::memcpy(pat + 20u, &tok_id, 4u);
-                return find_unique(pat, sizeof(pat));
+            // Dynamically classify all primitive CWriter::Write* functions by format string
+            // and extract each binary CToken ID from `mov dword ptr [rsp+0x20], imm32`.
+            static constexpr uint8_t kWriterPrefix[20] = {
+                0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u, 0x57u, 0x48u, 0x81u, 0xECu, 0x40u,
+                0x01u, 0x00u, 0x00u, 0x48u, 0x8Bu, 0xD9u, 0xC7u, 0x44u, 0x24u, 0x20u
             };
-            out.rva_writer_int32_fn    = find_writer_tok_fn(0x0Cu);
-            out.rva_writer_uint32_fn   = find_writer_tok_fn(0x14u);
-            out.rva_writer_int64_fn    = find_writer_tok_fn(0x414u);
-            out.rva_writer_uint64_fn   = find_writer_tok_fn(0x29Cu);
-            out.rva_writer_fixedq15_fn = find_writer_tok_fn(0x167u);
-            out.rva_writer_bool_fn     = find_writer_tok_fn(0x0Eu);
+            struct WriterSlot {
+                uint32_t rva = 0u;
+                uint32_t tok = 0u;
+                uint32_t hits = 0u;
+            };
+            WriterSlot ws_i32{}, ws_u32{}, ws_i64{}, ws_u64{}, ws_fq15{}, ws_flt{}, ws_bool{};
+            auto record_slot = [](WriterSlot& slot, uint32_t rva, uint32_t tok) {
+                ++slot.hits;
+                if (slot.hits == 1u) {
+                    slot.rva = rva;
+                    slot.tok = tok;
+                } else {
+                    slot.rva = 0u;
+                    slot.tok = 0u;
+                }
+            };
+            for_each_match(kWriterPrefix, nullptr, sizeof(kWriterPrefix), [&](uint32_t i) -> bool {
+                if (i + 0x90u > ts) return true;
+                uint32_t tok_id = 0u;
+                std::memcpy(&tok_id, text + i + 20u, 4u);
+                if (tok_id == 0u || tok_id > 0xFFFFu) return true;
+                const uint32_t cand = tv + i;
+                uint32_t fmt_rva = 0u;
+                bool saw_deref_r8_rdx = false;
+                bool saw_mov_r8_rdx   = false;
+                bool saw_yes          = false;
+                bool saw_no           = false;
+                ForEachInsnFrom(pe, cand, 0x80u, [&](uint32_t j, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                    if (j < 0x48u) return true;
+                    if (info.len == 3u && ip[0] == 0x4Cu && ip[1] == 0x8Bu && ip[2] == 0x02u) {
+                        saw_deref_r8_rdx = true;
+                    } else if (info.len == 3u && ip[0] == 0x4Cu && ip[1] == 0x8Bu && ip[2] == 0xC2u) {
+                        saw_mov_r8_rdx = true;
+                    } else if (info.len == 7u && (ip[0] == 0x48u || ip[0] == 0x4Cu) &&
+                               ip[1] == 0x8Du && (ip[2] & 0xC7u) == 0x05u) {
+                        const uint32_t tgt = DecodeRel32Target(pe, cand + j, 3u, 7u, false);
+                        if (ip[0] == 0x48u && ip[2] == 0x15u) {
+                            fmt_rva = tgt;
+                        } else if (match_cstr_at_rva(tgt, "yes")) {
+                            saw_yes = true;
+                        } else if (match_cstr_at_rva(tgt, "no")) {
+                            saw_no = true;
+                        }
+                    }
+                    return true;
+                });
+                if (!fmt_rva) return true;
+                if (match_cstr_at_rva(fmt_rva, "%d")) {
+                    record_slot(ws_i32, cand, tok_id);
+                } else if (match_cstr_at_rva(fmt_rva, "%u")) {
+                    record_slot(ws_u32, cand, tok_id);
+                } else if (match_cstr_at_rva(fmt_rva, "%lld")) {
+                    if (saw_deref_r8_rdx && !saw_mov_r8_rdx) {
+                        record_slot(ws_fq15, cand, tok_id);
+                    } else if (saw_mov_r8_rdx && !saw_deref_r8_rdx) {
+                        record_slot(ws_i64, cand, tok_id);
+                    }
+                } else if (match_cstr_at_rva(fmt_rva, "%llu")) {
+                    record_slot(ws_u64, cand, tok_id);
+                } else if (match_cstr_at_rva(fmt_rva, "%f")) {
+                    record_slot(ws_flt, cand, tok_id);
+                } else if (match_cstr_at_rva(fmt_rva, "%s") && saw_yes && saw_no) {
+                    record_slot(ws_bool, cand, tok_id);
+                }
+                return true;
+            });
+            out.rva_writer_int32_fn    = ws_i32.rva;
+            out.tok_writer_int32       = ws_i32.tok;
+            out.rva_writer_uint32_fn   = ws_u32.rva;
+            out.tok_writer_uint32      = ws_u32.tok;
+            out.rva_writer_int64_fn    = ws_i64.rva;
+            out.tok_writer_int64       = ws_i64.tok;
+            out.rva_writer_uint64_fn   = ws_u64.rva;
+            out.tok_writer_uint64      = ws_u64.tok;
+            out.rva_writer_fixedq15_fn = ws_fq15.rva;
+            out.tok_writer_fixedq15    = ws_fq15.tok;
+            out.rva_writer_float_fn    = ws_flt.rva;
+            out.tok_writer_float       = ws_flt.tok;
+            out.rva_writer_bool_fn     = ws_bool.rva;
+            out.tok_writer_bool        = ws_bool.tok;
 
-            static constexpr uint8_t kTff[32] = {
-                0x48u, 0x89u, 0x5Cu, 0x24u, 0x18u, 0x48u, 0x89u, 0x6Cu, 0x24u, 0x20u,
-                0x48u, 0x89u, 0x4Cu, 0x24u, 0x08u, 0x56u, 0x57u, 0x41u, 0x56u, 0x48u,
-                0x83u, 0xECu, 0x30u, 0x48u, 0x8Bu, 0xF9u, 0xC7u, 0x01u, 0x0Du, 0x00u, 0x00u, 0x00u
-            };
-            const uint32_t tff = find_unique(kTff, sizeof(kTff));
-            if (tff) {
-                out.rva_tok_from_fixed_fn = tff;
-                const uint8_t* p = pe.RvaToPtr(tff, 0x40u);
-                if (p && p[0x33u] == 0x48u && p[0x34u] == 0x8Du && p[0x35u] == 0x05u) {
-                    out.rva_ctoken_arr_vtbl = DecodeRel32Target(pe, tff + 0x33u, 3u, 7u, false);
+            if (out.tok_writer_float != 0u) {
+                uint8_t kTff[32] = {
+                    0x48u, 0x89u, 0x5Cu, 0x24u, 0x18u, 0x48u, 0x89u, 0x6Cu, 0x24u, 0x20u,
+                    0x48u, 0x89u, 0x4Cu, 0x24u, 0x08u, 0x56u, 0x57u, 0x41u, 0x56u, 0x48u,
+                    0x83u, 0xECu, 0x30u, 0x48u, 0x8Bu, 0xF9u, 0xC7u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u
+                };
+                std::memcpy(kTff + 28u, &out.tok_writer_float, 4u);
+                const uint32_t tff = find_unique(kTff, sizeof(kTff));
+                if (tff) {
+                    out.rva_tok_from_fixed_fn = tff;
+                    const uint8_t* p = pe.RvaToPtr(tff, 0x40u);
+                    if (p && p[0x33u] == 0x48u && p[0x34u] == 0x8Du && p[0x35u] == 0x05u) {
+                        out.rva_ctoken_arr_vtbl = DecodeRel32Target(pe, tff + 0x33u, 3u, 7u, false);
+                    }
                 }
             }
 
@@ -4023,11 +4103,6 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
         }
 
         // Deep Simulation, Script, Distance-Cache, Combat-Mod, Parser & UI (0-RVA)
-        auto match_cstr_at_rva = [&](uint32_t srva, const char* expected) -> bool {
-            const size_t elen = std::strlen(expected);
-            const uint8_t* sp = pe.RvaToPtr(srva, static_cast<uint32_t>(elen + 1u));
-            return sp && std::memcmp(sp, expected, elen + 1u) == 0;
-        };
 
         // CModifierNode::InvalidateDependents (0x002D2070) + CModifierSystem::MarkNodeDirty (0x002D3300)
         {
@@ -4382,6 +4457,24 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             if (p && p[0x43u] == 0xE8u && p[0x57u] == 0xE8u) {
                 out.rva_toktable_rebuild_fn = DecodeRel32Target(pe, out.rva_writer_key_eq_fn + 0x43u, 1u, 5u, true);
                 out.rva_writer_str_tok_fn   = DecodeRel32Target(pe, out.rva_writer_key_eq_fn + 0x57u, 1u, 5u, true);
+                if (out.rva_writer_str_tok_fn) {
+                    uint32_t str_tok_val = 0u;
+                    uint32_t str_tok_hits = 0u;
+                    ForEachInsnFrom(pe, out.rva_writer_str_tok_fn, 0x80u,
+                                    [&](uint32_t, const uint8_t* ip, const sig_x64::InsnInfo& info) -> bool {
+                        if (info.len == 8u && ip[0] == 0xC7u && ip[1] == 0x44u &&
+                            ip[2] == 0x24u && ip[3] == 0x20u) {
+                            uint32_t imm = 0u;
+                            std::memcpy(&imm, ip + 4u, 4u);
+                            if (imm > 0u && imm <= 0xFFFFu) {
+                                ++str_tok_hits;
+                                str_tok_val = (str_tok_hits == 1u) ? imm : 0u;
+                            }
+                        }
+                        return true;
+                    });
+                    out.tok_writer_string = str_tok_val;
+                }
             }
         }
 
@@ -4466,12 +4559,6 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
                 0x48u, 0x8Bu, 0xD9u, 0x80u, 0x79u, 0x18u, 0x00u, 0x74u, 0x10u, 0x48u, 0x8Bu, 0x12u
             };
             out.rva_writer_fixed_fn = find_unique(kI6c, sizeof(kI6c));
-
-            static constexpr uint8_t kI6d[24] = {
-                0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u, 0x57u, 0x48u, 0x81u, 0xECu, 0x40u, 0x01u, 0x00u, 0x00u,
-                0x48u, 0x8Bu, 0xD9u, 0xC7u, 0x44u, 0x24u, 0x20u, 0x0Du, 0x00u, 0x00u, 0x00u
-            };
-            out.rva_writer_float_fn = find_unique(kI6d, sizeof(kI6d));
         }
 
         // Bulk array readers, CFixedPoint::FromString, GetFixedPoint, CBinaryLexer::NextToken, WriteToken
@@ -6987,7 +7074,7 @@ void ResolveParForGrainSites(const sig_engine::PeView& pe, ResolvedSigs& out) {
 }
 
 constexpr uint32_t kRvaCount = 726u;
-constexpr uint32_t kOffCount = 34u;
+constexpr uint32_t kOffCount = 42u;
 constexpr uint32_t kNearLensBytes = 384u;
 constexpr uint32_t kExtraBytes = sizeof(DeadQpcSite) * kMaxDeadQpcSites +
                                  sizeof(ParForWaitSite) * kMaxParForSites +
@@ -7279,7 +7366,9 @@ void PackToCache(const ResolvedSigs& s,
         s.add_econ_invalid_id, s.hab_mod_id,
         s.off_country_hi_delta, s.off_ship_alive_vslot,
         s.off_rad_flag, s.off_rad_data, s.off_rad_count,
-        s.mapicon_prune_count
+        s.mapicon_prune_count,
+        s.tok_writer_int32, s.tok_writer_float, s.tok_writer_bool, s.tok_writer_string,
+        s.tok_writer_uint32, s.tok_writer_fixedq15, s.tok_writer_uint64, s.tok_writer_int64
     };
     uint32_t z[10] = {
         s.rva_zlib_deflate_init2, s.rva_zlib_deflate, s.rva_zlib_deflate_end,
@@ -8436,6 +8525,14 @@ bool UnpackFromCache(const std::vector<uint32_t>& rvas,
     s.off_rad_data         = offs[31];
     s.off_rad_count        = offs[32];
     s.mapicon_prune_count  = (offs[33] <= kMaxMapIconPruneSites) ? offs[33] : 0u;
+    s.tok_writer_int32     = offs[34];
+    s.tok_writer_float     = offs[35];
+    s.tok_writer_bool      = offs[36];
+    s.tok_writer_string    = offs[37];
+    s.tok_writer_uint32    = offs[38];
+    s.tok_writer_fixedq15  = offs[39];
+    s.tok_writer_uint64    = offs[40];
+    s.tok_writer_int64     = offs[41];
 
     size_t eo = 0u;
     std::memcpy(s.dead_qpc_sites,     extra + eo, sizeof(s.dead_qpc_sites));     eo += sizeof(s.dead_qpc_sites);
@@ -9407,7 +9504,7 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
 bool IsSubsystemForceDisabled(const char* name) noexcept {
     if (!name || !name[0]) return false;
     for (const auto& s : g_force_disabled_subsystems) {
-        if (_stricmp(s.c_str(), name) == 0) return true;
+        if (_stricmp(s.c_str(), "all") == 0 || _stricmp(s.c_str(), name) == 0) return true;
     }
     return false;
 }
@@ -9584,6 +9681,14 @@ void ApplyOverrideTable(const sig_engine::PeView& pe,
         STELLARIS_APPLY_OFF(off_rad_flag)
         STELLARIS_APPLY_OFF(off_rad_data)
         STELLARIS_APPLY_OFF(off_rad_count)
+        STELLARIS_APPLY_OFF(tok_writer_int32)
+        STELLARIS_APPLY_OFF(tok_writer_float)
+        STELLARIS_APPLY_OFF(tok_writer_bool)
+        STELLARIS_APPLY_OFF(tok_writer_string)
+        STELLARIS_APPLY_OFF(tok_writer_uint32)
+        STELLARIS_APPLY_OFF(tok_writer_fixedq15)
+        STELLARIS_APPLY_OFF(tok_writer_uint64)
+        STELLARIS_APPLY_OFF(tok_writer_int64)
 #undef STELLARIS_APPLY_OFF
 
         uint32_t off_cnt = 0u;

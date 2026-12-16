@@ -13,6 +13,7 @@ Verifies:
 
 import argparse
 import hashlib
+import json
 import pathlib
 import shutil
 import sys
@@ -25,6 +26,7 @@ RELEASE_DIR = ROOT / "release"
 VERSION_DLL = RELEASE_DIR / "version.dll"
 RELEASE_DLL = RELEASE_DIR / "stellaris_perf_accel.dll"
 RELEASE_INI = RELEASE_DIR / "stellaris_perf_accel.ini"
+RELEASE_OVERRIDES = RELEASE_DIR / "stellaris_overrides.json"
 INSTALL_TXT = RELEASE_DIR / "安装方法.txt"
 ZIP_PATH = RELEASE_DIR / "Stellaris-Perf-Accelerator-win64.zip"
 
@@ -91,6 +93,21 @@ def assert_ini_no_bom(path: pathlib.Path) -> None:
     print(f"[PASS] INI encoding verified (UTF-8 without BOM, {len(raw):,} B)")
 
 
+def _has_active_overrides(path: pathlib.Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    sym_ov = doc.get("sym_overrides") or doc.get("symbol_overrides") or doc.get("symbols") or doc.get("targets") or {}
+    off_ov = doc.get("off_overrides") or doc.get("offset_overrides") or doc.get("offsets") or {}
+    force_dis = doc.get("force_disable_subsystems") or []
+    return bool(sym_ov or off_ov or force_dis)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package Stellaris-Perf-Accelerator release archive.")
     parser.add_argument("--dll", type=pathlib.Path, default=None, help="Path to built stellaris_perf_accel.dll")
@@ -116,10 +133,14 @@ def main() -> int:
     shutil.copy2(CONFIG_INI, RELEASE_INI)
     INSTALL_TXT.write_text(INSTALL_GUIDE, encoding="utf-8", newline="\r\n")
 
+    include_overrides = _has_active_overrides(RELEASE_OVERRIDES)
+
     with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.write(VERSION_DLL, arcname="version.dll")
         zf.write(RELEASE_DLL, arcname="plugins/stellaris_perf_accel.dll")
         zf.write(RELEASE_INI, arcname="plugins/stellaris_perf_accel.ini")
+        if include_overrides:
+            zf.write(RELEASE_OVERRIDES, arcname="plugins/stellaris_overrides.json")
         zf.write(INSTALL_TXT, arcname="安装方法.txt")
 
     # SHA-256 consistency assertions across build/, release/, and zip!
@@ -133,10 +154,15 @@ def main() -> int:
         h_zip_ver = sha256_bytes(zf.read("version.dll"))
         h_zip_dll = sha256_bytes(zf.read("plugins/stellaris_perf_accel.dll"))
         h_zip_ini = sha256_bytes(zf.read("plugins/stellaris_perf_accel.ini"))
+        h_zip_ov = sha256_bytes(zf.read("plugins/stellaris_overrides.json")) if include_overrides else ""
 
     assert h_build_dll == h_rel_dll == h_zip_dll, "SHA-256 mismatch on stellaris_perf_accel.dll!"
     assert h_cfg_ini == h_rel_ini == h_zip_ini, "SHA-256 mismatch on stellaris_perf_accel.ini!"
     assert h_ver_dll == h_zip_ver, "SHA-256 mismatch on version.dll!"
+    if include_overrides:
+        h_rel_ov = sha256_file(RELEASE_OVERRIDES)
+        assert h_rel_ov == h_zip_ov, "SHA-256 mismatch on stellaris_overrides.json!"
+        print(f"[PASS] SHA-256 stellaris_overrides.json : {h_rel_ov} ({RELEASE_OVERRIDES.stat().st_size:,} B)")
 
     print(f"[PASS] SHA-256 stellaris_perf_accel.dll : {h_rel_dll} ({RELEASE_DLL.stat().st_size:,} B)")
     print(f"[PASS] SHA-256 version.dll              : {h_ver_dll} ({VERSION_DLL.stat().st_size:,} B)")
