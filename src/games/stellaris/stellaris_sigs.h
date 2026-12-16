@@ -5,7 +5,7 @@
 namespace sig_engine {
 struct PeView;
 struct OverrideTable;
-} // namespace sig_engine
+}
 
 namespace stellaris_sigs {
 
@@ -1325,13 +1325,10 @@ struct ResolvedSigs {
 
 extern ResolvedSigs g_sigs;
 
-// Returns true if the active stellaris_overrides.json force-disables the named subsystem.
 bool IsSubsystemForceDisabled(const char* name) noexcept;
 size_t GetOverrideAppliedLogCount() noexcept;
 const char* GetOverrideAppliedLogLine(size_t idx) noexcept;
 
-// Applies a validated OverrideTable (sym_overrides, off_overrides, force_disable_subsystems)
-// onto out_sigs with PE section/bounds validation and safe-prologue recomputation.
 void ApplyOverrideTable(const sig_engine::PeView& pe,
                         const sig_engine::OverrideTable& tbl,
                         ResolvedSigs& out_sigs);

@@ -586,8 +586,6 @@ struct ParallelRawAobCache {
             }
         }
 
-        // Pass 2 (zero overhead on unchanged builds): ONLY if Pass 1 left any 0-hit unique
-        // patterns, run sig_engine::BatchResolveAutoWildcardMisses and write rescued unique hits back.
         std::vector<size_t> miss_indices;
         std::vector<sig_engine::AutoWildcardBatchItem> miss_items;
         for (size_t i = 0u; i < entries.size(); ++i) {
@@ -10043,7 +10041,6 @@ void ApplyOverrideTable(const sig_engine::PeView& pe,
         STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_APPLY_CONTRACT_SYM)
 #undef STELLARIS_APPLY_CONTRACT_SYM
 
-        // Additional key executable & helper RVAs outside STELLARIS_BODY_CONTRACT_SLOTS
         apply_code_slot("swapchain_present", "rva_swapchain_present", out_sigs.rva_swapchain_present, &out_sigs.near_swapchain_present);
         apply_code_slot("physfs_open_read", "rva_physfs_open_read", out_sigs.rva_physfs_open_read, &out_sigs.near_physfs_open_read);
         apply_code_slot("physfs_platform_stat", "rva_physfs_platform_stat", out_sigs.rva_physfs_platform_stat, &out_sigs.near_physfs_platform_stat);
@@ -10073,7 +10070,6 @@ void ApplyOverrideTable(const sig_engine::PeView& pe,
         apply_code_slot("parfor_grain_faction_mode", "rva_parfor_grain_faction_mode", out_sigs.rva_parfor_grain_faction_mode, nullptr);
         apply_code_slot("parfor_grain_planet_mode", "rva_parfor_grain_planet_mode", out_sigs.rva_parfor_grain_planet_mode, nullptr);
 
-        // Key global data RVAs
         apply_data_slot("gamestate_ptr", "rva_gamestate_ptr", out_sigs.rva_gamestate_ptr);
         apply_data_slot("gamerules_ptr", "rva_gamerules_ptr", out_sigs.rva_gamerules_ptr);
         apply_data_slot("mod_def_db_ptr", "rva_mod_def_db_ptr", out_sigs.rva_mod_def_db_ptr);

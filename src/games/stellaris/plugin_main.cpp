@@ -412,7 +412,7 @@ void InitPlugin(HMODULE hMod) {
     if (!dis_render) {
         stellaris_frame::FrameGovConfig fg_cfg{};
         fg_cfg.fg_speed5_decouple           = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
-        fg_cfg.fg_invasive_scene_skip       = false; // Permanently OFF: pure render pacing only
+        fg_cfg.fg_invasive_scene_skip       = false;
         fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
         fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 16, ini));
         fg_cfg.fg_speed5_midtick_render_ms  = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_midtick_render_ms", 50, ini));
