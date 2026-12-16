@@ -76,47 +76,6 @@ inline void LogLine(const char* msg) noexcept {
     }
 }
 
-uint32_t FindUniqueStringRva(const sig_engine::PeView& pe, const char* needle) noexcept {
-    if (!pe.rdata.ptr || pe.rdata.SpanSize() == 0u || !needle) return 0u;
-    const size_t nlen = std::strlen(needle);
-    if (nlen == 0u || nlen > pe.rdata.SpanSize()) return 0u;
-    const uint8_t* p = pe.rdata.ptr;
-    const size_t sz  = pe.rdata.SpanSize();
-    uint32_t found   = 0u;
-    for (size_t i = 0u; i + nlen <= sz; ++i) {
-        if (p[i] == static_cast<uint8_t>(needle[0]) && std::memcmp(p + i, needle, nlen) == 0) {
-            if (found != 0u) return 0u; // non-unique
-            found = pe.rdata.va + static_cast<uint32_t>(i);
-        }
-    }
-    return found;
-}
-
-uint32_t FindUniqueTextXrefFunc(const sig_engine::PeView& pe, uint32_t target_rva) noexcept {
-    if (!target_rva || !pe.text.ptr || pe.text.SpanSize() < 7u) return 0u;
-    const uint8_t* code = pe.text.ptr;
-    const uint32_t sz   = pe.text.SpanSize();
-    uint32_t hit_fn     = 0u;
-    for (uint32_t i = 0u; i + 7u <= sz; ++i) {
-        // LEA reg, [rip + disp32] -> (48|4C) 8D (ModRM with mod=00 rm=101) disp32
-        if ((code[i] == 0x48u || code[i] == 0x4Cu) &&
-            code[i + 1u] == 0x8Du &&
-            (code[i + 2u] & 0xC7u) == 0x05u) {
-            int32_t disp = 0;
-            std::memcpy(&disp, code + i + 3u, 4u);
-            const int64_t dst = static_cast<int64_t>(pe.text.va + i + 7u) + static_cast<int64_t>(disp);
-            if (dst == static_cast<int64_t>(target_rva)) {
-                uint32_t fn_beg = 0u, fn_end = 0u;
-                if (pe.LookupFunction(pe.text.va + i, fn_beg, fn_end) && pe.IsTextRva(fn_beg)) {
-                    if (hit_fn != 0u && hit_fn != fn_beg) return 0u; // ambiguous across functions
-                    hit_fn = fn_beg;
-                }
-            }
-        }
-    }
-    return hit_fn;
-}
-
 bool FunctionReferencesRdataRva(const sig_engine::PeView& pe, uint32_t fn_rva, uint32_t target_rva) noexcept {
     uint32_t fn_beg = 0u, fn_end = 0u;
     if (!pe.LookupFunction(fn_rva, fn_beg, fn_end) || fn_end <= fn_beg) return false;
@@ -381,18 +340,20 @@ bool ProbeStellarisMpSigs(uintptr_t mapped_base,
     sig_engine::PeView pe{};
     if (!pe.InitFromMappedImage(mapped_base, is_live_relocated)) return false;
 
-    const uint32_t str_wrong_chunk = FindUniqueStringRva(pe, "About to send wrong chunk! ");
-    const uint32_t str_ack_timeout = FindUniqueStringRva(pe, "Failed to receive ack for sent chunk, resending! ");
-    const uint32_t str_rx_wrong    = FindUniqueStringRva(pe, "Received the wrong chunk! ");
-    const uint32_t str_blob_size   = FindUniqueStringRva(pe, "Sending blob size ");
-    const uint32_t str_steam_send  = FindUniqueStringRva(pe, "[PDX STEAM] - Tried to send packet without Steam being available");
-    const uint32_t str_nakama_send = FindUniqueStringRva(pe, "[PDX NAKAMA] Trying to send data that's larger than output buffer.  Will drop.");
+    static constexpr char kStrWrongChunk[] = "About to send wrong chunk! ";
+    static constexpr char kStrAckTimeout[] = "Failed to receive ack for sent chunk, resending! ";
+    static constexpr char kStrRxWrong[]    = "Received the wrong chunk! ";
+    static constexpr char kStrBlobSize[]   = "Sending blob size ";
+    static constexpr char kStrSteamSend[]  = "[PDX STEAM] - Tried to send packet without Steam being available";
+    static constexpr char kStrNakamaSend[] = "[PDX NAKAMA] Trying to send data that's larger than output buffer.  Will drop.";
 
-    out_sigs.rva_lf_send_next = FindUniqueTextXrefFunc(pe, str_wrong_chunk);
-    out_sigs.rva_lf_update    = FindUniqueTextXrefFunc(pe, str_ack_timeout);
-    out_sigs.rva_lf_receive   = FindUniqueTextXrefFunc(pe, str_rx_wrong);
-    out_sigs.rva_steam_send   = FindUniqueTextXrefFunc(pe, str_steam_send);
-    out_sigs.rva_nakama_send  = FindUniqueTextXrefFunc(pe, str_nakama_send);
+    const uint32_t str_blob_size = pe.FindUniqueStringRdata(kStrBlobSize, sizeof(kStrBlobSize) - 1u);
+
+    out_sigs.rva_lf_send_next = sig_engine::ResolveUniqueStringFn(pe, kStrWrongChunk, sizeof(kStrWrongChunk) - 1u, true);
+    out_sigs.rva_lf_update    = sig_engine::ResolveUniqueStringFn(pe, kStrAckTimeout, sizeof(kStrAckTimeout) - 1u, true);
+    out_sigs.rva_lf_receive   = sig_engine::ResolveUniqueStringFn(pe, kStrRxWrong,    sizeof(kStrRxWrong)    - 1u, true);
+    out_sigs.rva_steam_send   = sig_engine::ResolveUniqueStringFn(pe, kStrSteamSend,  sizeof(kStrSteamSend)  - 1u, true);
+    out_sigs.rva_nakama_send  = sig_engine::ResolveUniqueStringFn(pe, kStrNakamaSend, sizeof(kStrNakamaSend) - 1u, true);
 
     if (!out_sigs.rva_lf_send_next || !out_sigs.rva_lf_update) return false;
 
@@ -525,10 +486,6 @@ void ShutdownMpAccel(bool process_terminating) noexcept {
         g_mgr.Reset();
     }
     g_active = false;
-}
-
-ckit::mp::MpTransferStats GetMpAccelStats() {
-    return g_mgr.GetStats();
 }
 
 } // namespace stellaris_mp

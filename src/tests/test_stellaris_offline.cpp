@@ -35,7 +35,7 @@
 #include "kswi_v2.h"
 #include "radix_heap.h"
 #include "weighted_samplers.h"
-#include "dbsp_salsa.h"
+#include "dbsp_zero_alloc.h"
 #include "batch_coalescer.h"
 #include "os_tune.h"
 #include "sig_engine.h"
@@ -4445,10 +4445,10 @@ void TestSixEnginesV2MathParity() {
         alias.Build(wts, 4u);
         CHECK(alias.Size() == 4u && alias.Sample(rng()) < 4u, "DeterministicAliasTable fail");
 
-        ckit::inc::DbspZSet<uint32_t> zs;
-        zs.Insert(42u, +1); zs.Insert(42u, -1); zs.Insert(7u, +2);
-        zs.Consolidate();
-        CHECK(zs.Size() == 1u && zs.Weight(7u) == 2 && zs.Weight(42u) == 0, "DbspZSet annihilation fail");
+        ckit::dbsp::FlatIndexedZSet<uint32_t, uint32_t, 64u, 64u> zs;
+        zs.ApplyDelta(42u, 1u, +1); zs.ApplyDelta(42u, 1u, -1); zs.ApplyDelta(7u, 1u, +2);
+        CHECK(zs.LiveCount() == 1u && zs.LookupWeight(7u, 1u) == 2 && zs.LookupWeight(42u, 1u) == 0,
+              "FlatIndexedZSet annihilation fail");
 
         eng::os::CpuTopologyInfo topo{};
         topo.logical_cpus = 24u; topo.perf_cpu_set_count = 8u; topo.bg_cpu_set_count = 16u;

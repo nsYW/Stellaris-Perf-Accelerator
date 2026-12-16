@@ -35,6 +35,5 @@ bool ProbeStellarisMpSigs(uintptr_t mapped_base,
 
 bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg);
 void ShutdownMpAccel(bool process_terminating) noexcept;
-ckit::mp::MpTransferStats GetMpAccelStats();
 
 } // namespace stellaris_mp

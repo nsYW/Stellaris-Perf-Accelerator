@@ -4,6 +4,7 @@
 #include "stellaris_sigs.h"
 #include "stellaris_body_contracts.h"
 #include "sig_engine.h"
+#include "raw_aob_cache.h"
 #include "body_contract.h"
 #include "x64_len_dec.h"
 #include <algorithm>
@@ -12,7 +13,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -50,17 +50,10 @@ void ApplyBodyContracts(const sig_engine::PeView& pe,
         ++out.body_contracts_checked;
         sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
         if (!sig_engine::VerifyBodyContract(pe, rva, spec, mode)) {
-            near_len = 0u; // Fail-closed auto-sleep: keep rva intact for helpers, skip detour!
+            near_len = 0u;
             ++out.body_contracts_slept;
-            if (name && name_pos + 2u < sizeof(out.body_contract_slept_names)) {
-                if (name_pos > 0u) out.body_contract_slept_names[name_pos++] = ',';
-                const size_t nlen = std::strlen(name);
-                const size_t avail = sizeof(out.body_contract_slept_names) - 1u - name_pos;
-                const size_t cp = (nlen < avail) ? nlen : avail;
-                std::memcpy(out.body_contract_slept_names + name_pos, name, cp);
-                name_pos += cp;
-                out.body_contract_slept_names[name_pos] = '\0';
-            }
+            sig_engine::AppendSleptContractName(
+                out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
         }
     };
 #define STELLARIS_CHECK_CONTRACT(nm, rf, nf, dh1, dh2, bh1, bh2) \
@@ -70,7 +63,14 @@ void ApplyBodyContracts(const sig_engine::PeView& pe,
 }
 
 using sig_engine::ComputeSafeHookLen;
+using sig_engine::ContainsBytes;
+using sig_engine::ContainsImm32;
+using sig_engine::ContainsImm64;
 using sig_engine::DecodeRel32Target;
+using sig_engine::ForEachCallTo;
+using sig_engine::ForEachDataXrefTo;
+using sig_engine::ParallelRawAobCache;
+using sig_engine::PickByteRarityScore;
 using sig_engine::ResolveExportPrefix;
 using sig_engine::ResolveIatThunkCallers;
 using sig_engine::ResolveRootFunctionRva;
@@ -80,57 +80,6 @@ using sig_engine::ResolveVtableSibling;
 bool IsDataVirtualRva(const sig_engine::PeView& pe, int64_t rva, uint32_t sz = 4u) {
     return rva >= static_cast<int64_t>(pe.data.va) &&
            rva + sz <= static_cast<int64_t>(pe.data.va) + static_cast<int64_t>(pe.data.vsize);
-}
-
-bool ContainsBytes(const uint8_t* hay, size_t hay_len, const uint8_t* needle, size_t needle_len) noexcept {
-    if (!hay || !needle || needle_len == 0u || hay_len < needle_len) return false;
-    const uint8_t* cur = hay;
-    const uint8_t* const end = hay + (hay_len - needle_len) + 1u;
-    const uint8_t first = needle[0];
-    while (cur < end) {
-        const auto* hit = static_cast<const uint8_t*>(
-            std::memchr(cur, first, static_cast<size_t>(end - cur)));
-        if (!hit) return false;
-        if (needle_len == 1u || std::memcmp(hit, needle, needle_len) == 0) {
-            return true;
-        }
-        cur = hit + 1u;
-    }
-    return false;
-}
-
-bool ContainsImm32(const uint8_t* hay, size_t hay_len, uint32_t imm) noexcept {
-    uint8_t b[4];
-    std::memcpy(b, &imm, 4);
-    return ContainsBytes(hay, hay_len, b, 4);
-}
-
-bool ContainsImm64(const uint8_t* hay, size_t hay_len, uint64_t imm) noexcept {
-    uint8_t b[8];
-    std::memcpy(b, &imm, 8);
-    return ContainsBytes(hay, hay_len, b, 8);
-}
-
-uint32_t PickByteRarityScore(uint8_t b) noexcept {
-    switch (b) {
-        case 0x00u: case 0xFFu: case 0xCCu: case 0x90u: return 1u;
-        case 0x48u: case 0x8Bu: case 0x89u: case 0x24u:
-        case 0x4Cu: case 0x41u: case 0xE8u: case 0x0Fu:
-        case 0x83u: case 0x85u: case 0x44u: case 0x49u: return 3u;
-        case 0x74u: case 0x75u: case 0x8Du: case 0xC3u:
-        case 0x55u: case 0x57u: case 0x56u: case 0x53u:
-        case 0xECu: case 0x01u: case 0x08u: case 0x10u: return 6u;
-        default: return 12u;
-    }
-}
-
-unsigned CalcScanWorkers(const sig_engine::PeView& pe, size_t work_items) noexcept {
-    if (!pe.allow_parallel || work_items <= 1u) return 1u;
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0u) hw = 4u;
-    if (hw > 8u) hw = 8u;
-    if (work_items < static_cast<size_t>(hw)) hw = static_cast<unsigned>(work_items);
-    return (hw > 0u) ? hw : 1u;
 }
 
 // Compute and validate a direct rel32 branch/call target inside `.text`.
@@ -184,61 +133,6 @@ void ForEachCallInWindow(const sig_engine::PeView& pe,
 }
 
 template <typename Fn>
-void ForEachCallTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
-    if (!target_rva || !pe.text.ptr) return;
-    if (pe.code_index) {
-        const auto [lo, hi] = pe.code_index->FindRipXrefs(target_rva);
-        for (const auto* it = lo; it != hi; ++it) {
-            if (it->kind == sig_engine::kRipXrefCall && pe.IsTextRva(it->insn_rva, 5u)) {
-                if (!cb(it->insn_rva)) break;
-            }
-        }
-        return;
-    }
-    for (const auto& fn : pe.pdata_fns) {
-        if (fn.end_rva <= fn.begin_rva) continue;
-        const uint32_t sz = fn.end_rva - fn.begin_rva;
-        bool stop = false;
-        ForEachInsnFrom(pe, fn.begin_rva, sz, [&](uint32_t off, const uint8_t*, const sig_x64::InsnInfo& info) -> bool {
-            if (info.is_direct_call_rel32) {
-                const uint32_t dst = ValidDirectBranchTarget(pe, fn.begin_rva + off, info);
-                if (dst == target_rva) {
-                    if (!cb(fn.begin_rva + off)) {
-                        stop = true;
-                        return false;
-                    }
-                }
-            }
-            return true;
-        });
-        if (stop) break;
-    }
-}
-
-template <typename Fn>
-void ForEachDataXrefTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
-    if (!target_rva || !pe.text.ptr) return;
-    if (pe.code_index) {
-        const auto [lo, hi] = pe.code_index->FindRipXrefs(target_rva);
-        for (const auto* it = lo; it != hi; ++it) {
-            if (it->kind == sig_engine::kRipXrefData && pe.IsTextRva(it->insn_rva, 6u)) {
-                if (!cb(it->insn_rva, it->opcode)) break;
-            }
-        }
-        return;
-    }
-    std::vector<std::vector<sig_engine::RipXrefHit>> hits;
-    sig_engine::BatchFindRipXrefs(pe, &target_rva, 1u, hits);
-    if (!hits.empty()) {
-        for (const auto& h : hits[0]) {
-            if (pe.IsTextRva(h.insn_rva, 6u)) {
-                if (!cb(h.insn_rva, h.opcode)) break;
-            }
-        }
-    }
-}
-
-template <typename Fn>
 void ForEachImm32PrimaryFn(const sig_engine::PeView& pe, uint32_t imm32, Fn&& cb) {
     if (pe.code_index) {
         const auto [lo, hi] = pe.code_index->FindImm32Refs(imm32);
@@ -265,387 +159,18 @@ void ForEachImm32PrimaryFn(const sig_engine::PeView& pe, uint32_t imm32, Fn&& cb
     }
 }
 
-uint32_t FastFindUniqueRaw(const sig_engine::PeView& pe,
-                           const uint8_t* pat,
-                           const uint8_t* mask,
-                           size_t len,
-                           bool allow_auto_wildcard = true) {
-    if (!pe.text.ptr || !pat || len == 0u) return 0u;
-    const uint8_t* const text = pe.text.ptr;
-    const uint32_t tv = pe.text.va;
-    const uint32_t ts = pe.text.SpanSize();
-    if (len > ts) return 0u;
-
-    size_t best_off = 0u;
-    uint32_t best_score = 0u;
-    bool has_anchor = false;
-    for (size_t j = 0u; j < len; ++j) {
-        if (mask && mask[j] == 0u) continue;
-        const uint32_t sc = PickByteRarityScore(pat[j]);
-        if (!has_anchor || sc > best_score) {
-            best_score = sc;
-            best_off = j;
-            has_anchor = true;
-        }
+uint32_t FindUniqueRawTracked(const sig_engine::PeView& pe,
+                              const uint8_t* pat,
+                              const uint8_t* mask,
+                              size_t len,
+                              bool allow_auto_wildcard = true) {
+    uint32_t rescued = 0u;
+    const uint32_t r = sig_engine::FastFindUniqueRaw(pe, pat, mask, len, allow_auto_wildcard, &rescued);
+    if (rescued != 0u) {
+        g_standalone_aw_rescued.fetch_add(rescued, std::memory_order_relaxed);
     }
-    if (!has_anchor) return 0u;
-
-    const uint8_t anchor = pat[best_off];
-    const uint32_t max_start = ts - static_cast<uint32_t>(len);
-    const size_t chunk_sz = 1024u * 1024u;
-    const size_t num_chunks = (static_cast<size_t>(max_start) + chunk_sz) / chunk_sz;
-    const unsigned nthreads = CalcScanWorkers(pe, num_chunks);
-
-    auto scan_range = [&](uint32_t beg_start, uint32_t end_start_incl, uint32_t& out_first, uint32_t& out_cnt) {
-        out_first = 0u;
-        out_cnt = 0u;
-        if (beg_start > end_start_incl) return;
-        const uint8_t* cur = text + beg_start + best_off;
-        const uint8_t* const end_ptr = text + end_start_incl + best_off + 1u;
-        while (cur < end_ptr) {
-            const auto* hit = static_cast<const uint8_t*>(
-                std::memchr(cur, anchor, static_cast<size_t>(end_ptr - cur)));
-            if (!hit) break;
-            const uint32_t s = static_cast<uint32_t>((hit - text) - static_cast<ptrdiff_t>(best_off));
-            bool ok = true;
-            if (!mask) {
-                ok = (std::memcmp(text + s, pat, len) == 0);
-            } else {
-                for (size_t j = 0u; j < len; ++j) {
-                    if (mask[j] && text[s + j] != pat[j]) { ok = false; break; }
-                }
-            }
-            if (ok) {
-                if (out_cnt == 0u) out_first = tv + s;
-                ++out_cnt;
-                if (out_cnt > 1u) return;
-            }
-            cur = hit + 1u;
-        }
-    };
-
-    if (nthreads <= 1u) {
-        uint32_t first = 0u, cnt = 0u;
-        scan_range(0u, max_start, first, cnt);
-        if (cnt == 1u) return first;
-        if (cnt == 0u && allow_auto_wildcard) {
-            bool used_fb = false;
-            const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
-                pe, pat, len, mask, &used_fb, sig_engine::AutoWildcardScanMode::TextExactRva);
-            if (rescued != 0u && used_fb) {
-                g_standalone_aw_rescued.fetch_add(1u, std::memory_order_relaxed);
-            }
-            return rescued;
-        }
-        return 0u;
-    }
-
-    std::vector<uint32_t> firsts(nthreads, 0u);
-    std::vector<uint32_t> cnts(nthreads, 0u);
-    std::vector<std::thread> workers;
-    workers.reserve(nthreads - 1u);
-    for (unsigned t = 1u; t < nthreads; ++t) {
-        const uint32_t b = static_cast<uint32_t>((static_cast<uint64_t>(max_start + 1u) * t) / nthreads);
-        const uint32_t e = static_cast<uint32_t>((static_cast<uint64_t>(max_start + 1u) * (t + 1u)) / nthreads);
-        workers.emplace_back([&, t, b, e]() {
-            if (b < e) {
-                scan_range(b, e - 1u, firsts[t], cnts[t]);
-            }
-        });
-    }
-    const uint32_t e0 = static_cast<uint32_t>((static_cast<uint64_t>(max_start + 1u)) / nthreads);
-    if (e0 > 0u) {
-        scan_range(0u, e0 - 1u, firsts[0], cnts[0]);
-    }
-    for (auto& w : workers) {
-        if (w.joinable()) w.join();
-    }
-
-    uint32_t tot = 0u;
-    uint32_t ans = 0u;
-    for (unsigned t = 0u; t < nthreads; ++t) {
-        tot += cnts[t];
-        if (cnts[t] > 0u && ans == 0u) ans = firsts[t];
-    }
-    if (tot == 1u) return ans;
-    if (tot == 0u && allow_auto_wildcard) {
-        bool used_fb = false;
-        const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
-            pe, pat, len, mask, &used_fb, sig_engine::AutoWildcardScanMode::TextExactRva);
-        if (rescued != 0u && used_fb) {
-            g_standalone_aw_rescued.fetch_add(1u, std::memory_order_relaxed);
-        }
-        return rescued;
-    }
-    return 0u;
+    return r;
 }
-
-struct ParallelRawAobCache {
-    static constexpr uint32_t kNil      = 0xFFFFFFFFu;
-    static constexpr uint32_t kUnmasked = 0xFFFFFFFFu;
-
-    uint32_t auto_wildcard_rescued = 0u;
-
-    struct Entry {
-        uint64_t hash_key    = 0u;
-        uint32_t data_off    = 0u;
-        uint32_t mask_off    = kUnmasked;
-        uint16_t len         = 0u;
-        uint16_t anchor_off  = 0u;
-        uint32_t hit_count   = 0u;
-        uint32_t first_rva   = 0u;
-        bool     collect_all = false;
-        std::vector<uint32_t> all_rvas;
-    };
-
-    std::vector<uint8_t> arena;
-    std::vector<Entry>   entries;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> by_hash;
-
-    static uint64_t ComputeHash(const uint8_t* pat, const uint8_t* mask, size_t len) noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        const uint8_t mflag = mask ? 1u : 0u;
-        h ^= static_cast<uint64_t>(len);
-        h *= 1099511628211ULL;
-        h ^= mflag;
-        h *= 1099511628211ULL;
-        for (size_t i = 0u; i < len; ++i) {
-            const uint8_t mv = mask ? (mask[i] ? 1u : 0u) : 1u;
-            const uint8_t bv = mv ? pat[i] : 0u;
-            h ^= bv;
-            h *= 1099511628211ULL;
-            if (mask) {
-                h ^= mv;
-                h *= 1099511628211ULL;
-            }
-        }
-        return h;
-    }
-
-    bool EntryMatches(const Entry& e, const uint8_t* pat, const uint8_t* mask, size_t len) const noexcept {
-        if (e.len != len) return false;
-        const bool e_masked = (e.mask_off != kUnmasked);
-        if (e_masked != (mask != nullptr)) return false;
-        const uint8_t* ep = arena.data() + e.data_off;
-        if (!mask) {
-            return std::memcmp(ep, pat, len) == 0;
-        }
-        const uint8_t* em = arena.data() + e.mask_off;
-        for (size_t i = 0u; i < len; ++i) {
-            const uint8_t mv = mask[i] ? 1u : 0u;
-            if (em[i] != mv) return false;
-            if (mv && ep[i] != pat[i]) return false;
-        }
-        return true;
-    }
-
-    void Add(const uint8_t* pat, const uint8_t* mask, size_t len, bool collect_all = false) {
-        if (!pat || len == 0u || len > 0xFFFFu) return;
-        const uint64_t h = ComputeHash(pat, mask, len);
-        auto& bucket = by_hash[h];
-        for (uint32_t idx : bucket) {
-            if (EntryMatches(entries[idx], pat, mask, len)) {
-                if (collect_all) entries[idx].collect_all = true;
-                return;
-            }
-        }
-        Entry e{};
-        e.hash_key    = h;
-        e.len         = static_cast<uint16_t>(len);
-        e.data_off    = static_cast<uint32_t>(arena.size());
-        e.collect_all = collect_all;
-        arena.insert(arena.end(), pat, pat + len);
-        if (mask) {
-            e.mask_off = static_cast<uint32_t>(arena.size());
-            arena.reserve(arena.size() + len);
-            for (size_t i = 0u; i < len; ++i) {
-                arena.push_back(mask[i] ? 1u : 0u);
-            }
-        }
-        uint16_t best_off = 0u;
-        uint32_t best_sc  = 0u;
-        bool found_pair   = false;
-        for (uint16_t i = 0u; i + 1u < e.len; ++i) {
-            if (mask && (mask[i] == 0u || mask[i + 1u] == 0u)) continue;
-            const uint32_t sc = PickByteRarityScore(pat[i]) + PickByteRarityScore(pat[i + 1u]) +
-                                ((pat[i] != pat[i + 1u]) ? 2u : 0u);
-            if (!found_pair || sc > best_sc) {
-                best_sc = sc;
-                best_off = i;
-                found_pair = true;
-            }
-        }
-        e.anchor_off = found_pair ? best_off : 0xFFFFu;
-        const uint32_t idx = static_cast<uint32_t>(entries.size());
-        entries.push_back(e);
-        bucket.push_back(idx);
-    }
-
-    void ScanParallel(const sig_engine::PeView& pe) {
-        if (!pe.text.ptr || entries.empty()) return;
-        const uint8_t* const text = pe.text.ptr;
-        const uint32_t tv = pe.text.va;
-        const uint32_t ts = pe.text.SpanSize();
-        if (ts < 2u) return;
-
-        const size_t n = entries.size();
-        std::vector<uint32_t> head(65536u, kNil);
-        std::vector<uint32_t> next(n, kNil);
-        std::vector<uint32_t> fallback;
-
-        for (uint32_t i = 0u; i < static_cast<uint32_t>(n); ++i) {
-            const Entry& e = entries[i];
-            if (e.anchor_off != 0xFFFFu && e.len >= 2u) {
-                const uint8_t* pb = arena.data() + e.data_off;
-                const uint16_t key = static_cast<uint16_t>(pb[e.anchor_off]) |
-                                     (static_cast<uint16_t>(pb[e.anchor_off + 1u]) << 8u);
-                next[i] = head[key];
-                head[key] = i;
-            } else {
-                fallback.push_back(i);
-            }
-        }
-
-        static constexpr uint32_t kChunkBytes = 1024u * 1024u;
-        const size_t num_chunks = (static_cast<size_t>(ts - 1u) + kChunkBytes - 1u) / kChunkBytes;
-        const unsigned nthreads = CalcScanWorkers(pe, num_chunks);
-
-        struct Hit { uint32_t idx; uint32_t rva; };
-        std::vector<std::vector<Hit>> chunk_hits(num_chunks);
-        std::atomic<size_t> next_chunk{0u};
-
-        auto worker = [&]() {
-            const uint8_t* const adata = arena.data();
-            for (;;) {
-                const size_t c = next_chunk.fetch_add(1u, std::memory_order_relaxed);
-                if (c >= num_chunks) break;
-                const uint32_t c_beg = static_cast<uint32_t>(c * kChunkBytes);
-                uint32_t c_end = c_beg + kChunkBytes;
-                if (c_end > ts - 1u) c_end = ts - 1u;
-
-                auto& out_h = chunk_hits[c];
-                for (uint32_t pos = c_beg; pos < c_end; ++pos) {
-                    const uint16_t key = static_cast<uint16_t>(text[pos]) |
-                                         (static_cast<uint16_t>(text[pos + 1u]) << 8u);
-                    uint32_t idx = head[key];
-                    if (idx == kNil) continue;
-                    for (; idx != kNil; idx = next[idx]) {
-                        const Entry& e = entries[idx];
-                        if (pos < e.anchor_off) continue;
-                        const uint32_t start = pos - e.anchor_off;
-                        if (start + e.len > ts) continue;
-                        const uint8_t* pb = adata + e.data_off;
-                        if (e.mask_off == kUnmasked) {
-                            if (std::memcmp(text + start, pb, e.len) != 0) continue;
-                        } else {
-                            const uint8_t* pm = adata + e.mask_off;
-                            bool ok = true;
-                            for (uint16_t j = 0u; j < e.len; ++j) {
-                                if (pm[j] && text[start + j] != pb[j]) { ok = false; break; }
-                            }
-                            if (!ok) continue;
-                        }
-                        out_h.push_back(Hit{idx, tv + start});
-                    }
-                }
-            }
-        };
-
-        if (nthreads <= 1u) {
-            worker();
-        } else {
-            std::vector<std::thread> threads;
-            threads.reserve(nthreads - 1u);
-            for (unsigned t = 1u; t < nthreads; ++t) {
-                threads.emplace_back(worker);
-            }
-            worker();
-            for (auto& th : threads) {
-                if (th.joinable()) th.join();
-            }
-        }
-
-        for (size_t c = 0u; c < num_chunks; ++c) {
-            for (const Hit& h : chunk_hits[c]) {
-                Entry& e = entries[h.idx];
-                if (e.hit_count == 0u) e.first_rva = h.rva;
-                ++e.hit_count;
-                if (e.collect_all && e.all_rvas.size() < 4096u) {
-                    e.all_rvas.push_back(h.rva);
-                }
-            }
-        }
-        for (uint32_t idx : fallback) {
-            Entry& e = entries[idx];
-            const uint8_t* pb = arena.data() + e.data_off;
-            const uint8_t* pm = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
-            const uint32_t r = FastFindUniqueRaw(pe, pb, pm, e.len, false);
-            if (r != 0u) {
-                e.first_rva = r;
-                e.hit_count = 1u;
-            }
-        }
-
-        std::vector<size_t> miss_indices;
-        std::vector<sig_engine::AutoWildcardBatchItem> miss_items;
-        for (size_t i = 0u; i < entries.size(); ++i) {
-            const Entry& e = entries[i];
-            if (!e.collect_all && e.hit_count == 0u && e.len > 0u) {
-                sig_engine::AutoWildcardBatchItem item{};
-                item.pat           = arena.data() + e.data_off;
-                item.existing_mask = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
-                item.len           = e.len;
-                item.hit_rva       = 0u;
-                item.hit_count     = 0u;
-                item.used_fallback = false;
-                miss_indices.push_back(i);
-                miss_items.push_back(item);
-            }
-        }
-        if (!miss_items.empty()) {
-            const size_t rescued = sig_engine::BatchResolveAutoWildcardMisses(
-                pe, miss_items.data(), miss_items.size(),
-                sig_engine::AutoWildcardScanMode::TextExactRva);
-            if (rescued > 0u) {
-                for (size_t k = 0u; k < miss_items.size(); ++k) {
-                    if (miss_items[k].hit_count == 1u && miss_items[k].hit_rva != 0u) {
-                        Entry& e = entries[miss_indices[k]];
-                        e.first_rva = miss_items[k].hit_rva;
-                        e.hit_count = 1u;
-                        ++auto_wildcard_rescued;
-                    }
-                }
-            }
-        }
-    }
-
-    bool LookupUnique(const uint8_t* pat, const uint8_t* mask, size_t len, uint32_t& out_rva) const {
-        if (!pat || len == 0u || len > 0xFFFFu) return false;
-        const uint64_t h = ComputeHash(pat, mask, len);
-        const auto it = by_hash.find(h);
-        if (it == by_hash.end()) return false;
-        for (uint32_t idx : it->second) {
-            if (EntryMatches(entries[idx], pat, mask, len)) {
-                out_rva = (entries[idx].hit_count == 1u) ? entries[idx].first_rva : 0u;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    const std::vector<uint32_t>* LookupAll(const uint8_t* pat, const uint8_t* mask, size_t len) const {
-        if (!pat || len == 0u || len > 0xFFFFu) return nullptr;
-        const uint64_t h = ComputeHash(pat, mask, len);
-        const auto it = by_hash.find(h);
-        if (it == by_hash.end()) return nullptr;
-        for (uint32_t idx : it->second) {
-            if (EntryMatches(entries[idx], pat, mask, len) && entries[idx].collect_all) {
-                return &entries[idx].all_rvas;
-            }
-        }
-        return nullptr;
-    }
-};
 
 // 1. CTask::Wait (IAT!SwitchToThread thunk caller with PAUSE + 0x200)
 uint32_t ResolveTaskWait(const sig_engine::PeView& pe,
@@ -1498,7 +1023,7 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
     // PhysFS open_read (0x1D1D6D0) + TLS error offset (0x350)
     {
         static constexpr uint8_t kModeMask[8] = {0xB9u, 0x01u, 0x00u, 0x42u, 0x00u, 0x0Fu, 0xA3u, 0xC1u};
-        const uint32_t hit_rva = FastFindUniqueRaw(pe, kModeMask, nullptr, sizeof(kModeMask));
+        const uint32_t hit_rva = FindUniqueRawTracked(pe, kModeMask, nullptr, sizeof(kModeMask));
         const uint32_t matched = hit_rva ? ResolveRootFunctionRva(pe, hit_rva) : 0u;
         if (matched) {
             out.rva_physfs_open_read = matched;
@@ -1680,7 +1205,7 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
             out.rva_atomic_xadd_site_a = 0u;
             out.rva_atomic_xadd_site_b = 0u;
         }
-        out.rva_atomic_xchg_site = FastFindUniqueRaw(pe, kXchg, nullptr, sizeof(kXchg));
+        out.rva_atomic_xchg_site = FindUniqueRawTracked(pe, kXchg, nullptr, sizeof(kXchg));
     }
 
     // CLog::Write O(N^2) '\n' -> "\r\n" replacement loop (0x1CFA690)
@@ -1737,7 +1262,7 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
             0xF0u, 0x41u, 0x0Fu, 0xBAu, 0x28u, 0x00u, 0x73u, 0x0Bu, 0xF3u, 0x90u,
             0xF0u, 0x41u, 0x0Fu, 0xBAu, 0x28u, 0x00u, 0x72u
         };
-        const uint32_t hit_rva = FastFindUniqueRaw(pe, kBtsSpin, nullptr, sizeof(kBtsSpin));
+        const uint32_t hit_rva = FindUniqueRawTracked(pe, kBtsSpin, nullptr, sizeof(kBtsSpin));
         const uint32_t matched = hit_rva ? ResolveRootFunctionRva(pe, hit_rva) : 0u;
         if (matched) {
             out.rva_asset_cache_lookup = matched;
@@ -2402,8 +1927,8 @@ void ResolveExtendedHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
             0x45u, 0x85u, 0xDBu, 0x0Fu, 0x8Eu, 0x9Eu, 0x00u, 0x00u, 0x00u,
             0x4Cu, 0x8Bu, 0x7Du, 0x40u
         };
-        const uint32_t add_site = FastFindUniqueRaw(pe, kLocAddPat, nullptr, sizeof(kLocAddPat));
-        const uint32_t dup_site = FastFindUniqueRaw(pe, kLocDupPat, nullptr, sizeof(kLocDupPat));
+        const uint32_t add_site = FindUniqueRawTracked(pe, kLocAddPat, nullptr, sizeof(kLocAddPat));
+        const uint32_t dup_site = FindUniqueRawTracked(pe, kLocDupPat, nullptr, sizeof(kLocDupPat));
         if (add_site) {
             out.rva_loc_add_scan_site = add_site;
             const uint8_t* p = pe.RvaToPtr(add_site, 0x40u);
@@ -2595,7 +2120,7 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             }
             uint32_t cached = 0u;
             if (aob_cache.LookupUnique(pat, nullptr, plen, cached)) return cached;
-            return FastFindUniqueRaw(pe, pat, nullptr, plen);
+            return FindUniqueRawTracked(pe, pat, nullptr, plen);
         };
         auto find_masked = [&](const uint8_t* pat, const uint8_t* mask, size_t len) -> uint32_t {
             if (collect_only) {
@@ -2604,7 +2129,7 @@ void ResolveExtendedLateCluster(const sig_engine::PeView& pe,
             }
             uint32_t cached = 0u;
             if (aob_cache.LookupUnique(pat, mask, len, cached)) return cached;
-            return FastFindUniqueRaw(pe, pat, mask, len);
+            return FindUniqueRawTracked(pe, pat, mask, len);
         };
         auto for_each_match = [&](const uint8_t* pat, const uint8_t* mask, size_t len, auto&& cb) {
             if (collect_only) {
@@ -9358,6 +8883,8 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     ResolveExtendedHotspots(pe, out);
     {
         ParallelRawAobCache aob_cache;
+        aob_cache.max_collect_all    = 4096u;
+        aob_cache.rescue_collect_all = false;
         auto scratch_out = std::make_unique<ResolvedSigs>(out);
         ResolveExtendedLateCluster(pe, *scratch_out, aob_cache, true);
         aob_cache.ScanParallel(pe);
@@ -9749,72 +9276,6 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     return out.iat_heap_alloc != 0u;
 }
 
-std::wstring JoinOverridePath(const wchar_t* dir_w) {
-    if (!dir_w || !dir_w[0]) return {};
-    std::wstring path(dir_w);
-    const wchar_t back = path.back();
-    if (back != L'\\' && back != L'/') {
-        path.push_back(L'\\');
-    }
-    path += L"stellaris_overrides.json";
-    return path;
-}
-
-bool FileExistsNonDirW(const wchar_t* path) noexcept {
-    if (!path || !path[0]) return false;
-    const DWORD attrs = GetFileAttributesW(path);
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
-}
-
-bool TryLoadOverrideTable(const sig_engine::PeView& pe,
-                          const wchar_t* cache_dir_w,
-                          bool is_live_host,
-                          sig_engine::OverrideTable& out_tbl) {
-    out_tbl = sig_engine::OverrideTable{};
-    std::vector<std::wstring> candidates;
-
-    if (is_live_host) {
-        HMODULE self_mod = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&TryLoadOverrideTable),
-                               &self_mod) && self_mod) {
-            wchar_t mod_path[MAX_PATH]{};
-            const DWORD n = GetModuleFileNameW(self_mod, mod_path, MAX_PATH);
-            if (n > 0u && n < MAX_PATH) {
-                wchar_t* sl = wcsrchr(mod_path, L'\\');
-                if (sl) {
-                    *(sl + 1) = L'\0';
-                    candidates.push_back(JoinOverridePath(mod_path));
-                }
-            }
-        }
-    }
-    if (cache_dir_w && cache_dir_w[0]) {
-        std::wstring cpath = JoinOverridePath(cache_dir_w);
-        bool dup = false;
-        for (const auto& existing : candidates) {
-            if (_wcsicmp(existing.c_str(), cpath.c_str()) == 0) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) candidates.push_back(std::move(cpath));
-    }
-
-    for (const auto& cand : candidates) {
-        if (!FileExistsNonDirW(cand.c_str())) continue;
-        sig_engine::PeFingerprint fp{};
-        if (!sig_engine::ComputePeFingerprint(pe, fp, is_live_host, nullptr)) {
-            return false;
-        }
-        if (out_tbl.LoadFromFile(cand.c_str(), fp, &pe)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
                               bool use_disk_cache,
                               const wchar_t* cache_dir_w,
@@ -9829,7 +9290,13 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
     g_override_log_lines.clear();
 
     sig_engine::OverrideTable override_tbl{};
-    const bool has_override = TryLoadOverrideTable(pe, cache_dir_w, is_live_host, override_tbl);
+    const bool has_override = sig_engine::LoadOverrideTableFromSearchDirs(
+        pe,
+        L"stellaris_overrides.json",
+        cache_dir_w,
+        is_live_host ? reinterpret_cast<const void*>(&ResolveStellarisSigs) : nullptr,
+        false,
+        override_tbl);
 
     uint64_t schema_hash = ComputeSchemaHash();
     if (has_override && override_tbl.matched_pe && override_tbl.override_hash != 0ULL) {
@@ -10178,46 +9645,21 @@ bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
     if (!pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(image_buf), is_mapped_image)) {
         return false;
     }
-    FILE* fp = nullptr;
-    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
-
-    fprintf(fp, "#pragma once\n");
-    fprintf(fp, "#include <cstdint>\n\n");
-    fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for Stellaris.\n");
-    fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
-    fprintf(fp, "// Refresh after any Stellaris game update via:\n");
-    fprintf(fp, "//   test_stellaris_offline.exe --dump-contracts <path/to/stellaris.exe> <out_header.h>\n");
-    fprintf(fp, "// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
-    fprintf(fp, "#define STELLARIS_BODY_CONTRACT_SLOTS(X) \\\n");
-
-    struct Row { const char* name; const char* rf; const char* nf; uint32_t rva; uint64_t dh1; uint64_t dh2; uint64_t bh1; uint64_t bh2; };
-    std::vector<Row> rows;
+    std::vector<sig_engine::BodyContractDumpRow> rows;
 #define STELLARIS_COLLECT_SLOT(nm, rf, nf, dh1, dh2, bh1, bh2) \
-    rows.push_back(Row{nm, #rf, #nf, s.rf, dh1, dh2, bh1, bh2});
+    rows.push_back(sig_engine::BodyContractDumpRow{            \
+        .name = nm, .binding_expr = #rf ", " #nf, .rva = s.rf, \
+        .max_bytes = 0u, .prev_disp_h1 = dh1, .prev_body_h1 = bh1, \
+        .prev_disp_h2 = dh2, .prev_body_h2 = bh2});
     STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_COLLECT_SLOT)
 #undef STELLARIS_COLLECT_SLOT
 
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const auto& r = rows[i];
-        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
-                             : sig_engine::BodyContractDigest{};
-        const uint64_t sec_dh = (r.dh1 != 0ULL && r.dh1 != d.disp_hash)
-                                    ? r.dh1
-                                    : ((r.dh2 != 0ULL && r.dh2 != d.disp_hash) ? r.dh2 : 0ULL);
-        const uint64_t sec_bh = (r.bh1 != 0ULL && r.bh1 != d.body_hash)
-                                    ? r.bh1
-                                    : ((r.bh2 != 0ULL && r.bh2 != d.body_hash) ? r.bh2 : 0ULL);
-        const char* cont = (i + 1u < rows.size()) ? " \\" : "";
-        fprintf(fp, "    X(\"%s\", %s, %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
-                r.name, r.rf, r.nf,
-                static_cast<unsigned long long>(d.disp_hash),
-                static_cast<unsigned long long>(sec_dh),
-                static_cast<unsigned long long>(d.body_hash),
-                static_cast<unsigned long long>(sec_bh),
-                cont);
-    }
-    fclose(fp);
-    return true;
+    sig_engine::BodyContractDumpOptions opts{};
+    opts.game_label     = "Stellaris";
+    opts.macro_name     = "STELLARIS_BODY_CONTRACT_SLOTS";
+    opts.refresh_cmd    = "test_stellaris_offline.exe --dump-contracts <path/to/stellaris.exe> <out_header.h>";
+    opts.format_comment = "X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)";
+    return sig_engine::DumpBodyContractsHeader(pe, rows.data(), rows.size(), out_header_path, opts);
 }
 
 } // namespace stellaris_sigs

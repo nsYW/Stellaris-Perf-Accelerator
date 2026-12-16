@@ -107,7 +107,6 @@ uint64_t g_recent_work_window_tsc      = 0ULL;
 uint64_t g_last_work_update_stride_tsc = 0ULL;
 bool     g_has_waitpkg                 = false;
 
-thread_local bool     t_is_ecore_worker    = false;
 thread_local uint64_t t_last_work_tsc      = 0ULL;
 thread_local uint32_t t_wait_calls_acc     = 0u;
 thread_local uint32_t t_wait_fast_hits_acc = 0u;
@@ -138,24 +137,6 @@ bool g_fast_pop_enabled   = false;
 bool g_wake_fn_hooked     = false;
 bool g_worker_hooked      = false;
 bool g_add_workers_hooked = false;
-
-uint64_t CalibrateTscPerUs() noexcept {
-    LARGE_INTEGER freq{}, q0{}, q1{};
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 3500ULL;
-    QueryPerformanceCounter(&q0);
-    const uint64_t t0 = __rdtsc();
-    const int64_t target_qpc = q0.QuadPart + (freq.QuadPart / 500LL);
-    do {
-        _mm_pause();
-        QueryPerformanceCounter(&q1);
-    } while (q1.QuadPart < target_qpc);
-    const uint64_t t1 = __rdtsc();
-    const double us = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000000.0 /
-                      static_cast<double>(freq.QuadPart);
-    if (us <= 10.0 || t1 <= t0) return 3500ULL;
-    const uint64_t per_us = static_cast<uint64_t>(static_cast<double>(t1 - t0) / us);
-    return std::clamp<uint64_t>(per_us, 1000ULL, 10000ULL);
-}
 
 inline bool HasQueuedItems(const volatile int32_t* head, const volatile int32_t* tail) noexcept {
     return static_cast<int32_t>(static_cast<uint32_t>(*head) - static_cast<uint32_t>(*tail)) > 0;
@@ -651,7 +632,6 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
         const int32_t prio = *reinterpret_cast<const int32_t*>(
             reinterpret_cast<const uint8_t*>(worker_ctx) + g_off_worker_prio);
         if (prio == 0) {
-            t_is_ecore_worker = true;
             eng::os::SteerBackgroundThreadToEfficiencyCores();
             g_pinned_eff.fetch_add(1u, std::memory_order_relaxed);
         } else {
@@ -661,11 +641,9 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
                                      ? g_high_worker_seq.fetch_add(1u, std::memory_order_relaxed)
                                      : g_normal_worker_seq.fetch_add(1u, std::memory_order_relaxed);
             if (seq < g_perf_normal_slots) {
-                t_is_ecore_worker = false;
                 eng::os::SteerSimThreadToPerfCores(false);
                 g_pinned_perf.fetch_add(1u, std::memory_order_relaxed);
             } else {
-                t_is_ecore_worker = true;
                 eng::os::SteerBackgroundThreadToEfficiencyCores();
                 g_pinned_eff.fetch_add(1u, std::memory_order_relaxed);
             }
@@ -755,12 +733,15 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     };
 
+    eng::os::InitOsTune();
     const auto& topo = eng::os::GetTopologyInfo();
     if (topo.perf_cpu_set_count >= 4u) {
         g_perf_normal_slots = topo.perf_cpu_set_count - 1u;
     }
 
-    g_tsc_per_us                  = CalibrateTscPerUs();
+    g_tsc_per_us                  = (topo.tsc_khz >= 500000ULL && topo.tsc_khz <= 20000000ULL)
+                                        ? std::clamp<uint64_t>(topo.tsc_khz / 1000ULL, 1000ULL, 10000ULL)
+                                        : 3500ULL;
     g_has_waitpkg                 = eng::waitpkg::HasWaitpkg();
     g_spin_hold_perf_tsc          = (cfg.worker_spin_hold_us > 0u)
                                         ? (static_cast<uint64_t>(cfg.worker_spin_hold_us) * g_tsc_per_us)
@@ -932,10 +913,6 @@ void SetDailyTickActive(bool active) noexcept {
     if (!active) {
         g_last_work_tsc.store(__rdtsc(), std::memory_order_relaxed);
     }
-}
-
-bool IsCurrentThreadECoreWorker() noexcept {
-    return t_is_ecore_worker;
 }
 
 ThreadPoolStats GetThreadPoolStats() noexcept {

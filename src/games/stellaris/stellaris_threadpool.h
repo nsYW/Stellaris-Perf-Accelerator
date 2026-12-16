@@ -39,7 +39,6 @@ struct ThreadPoolStats {
 
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_ch);
 void SetDailyTickActive(bool active) noexcept;
-bool IsCurrentThreadECoreWorker() noexcept;
 ThreadPoolStats GetThreadPoolStats() noexcept;
 
 uint32_t AtomicQueueSwizzleIndex(uint32_t idx) noexcept;
