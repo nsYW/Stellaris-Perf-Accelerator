@@ -252,20 +252,66 @@ void InitPlugin(HMODULE hMod) {
         }
         LogLine(msg);
     }
+    if (s.auto_wildcard_rescued > 0u) {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[SIGS] auto_wildcard_rescued=%u", s.auto_wildcard_rescued);
+        LogLine(msg);
+    }
+    if (s.override_loaded) {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[OVERRIDE] stellaris_overrides.json active: syms=%u offs=%u disabled_subsystems=%u",
+                    s.override_syms_applied, s.override_offs_applied, s.override_subsystems_disabled);
+        LogLine(msg);
+        const size_t n_ov = stellaris_sigs::GetOverrideAppliedLogCount();
+        for (size_t oi = 0u; oi < n_ov; ++oi) {
+            if (const char* line = stellaris_sigs::GetOverrideAppliedLogLine(oi)) {
+                LogLine(line);
+            }
+        }
+    }
+
+    auto sub_disabled = [](const char* a, const char* b = nullptr) noexcept -> bool {
+        return stellaris_sigs::IsSubsystemForceDisabled(a) ||
+               (b && stellaris_sigs::IsSubsystemForceDisabled(b));
+    };
+    const bool dis_threadpool   = sub_disabled("threadpool");
+    const bool dis_mt_parfor    = sub_disabled("mt_parfor");
+    const bool dis_startup      = sub_disabled("startup", "loading");
+    const bool dis_save         = sub_disabled("save", "saving");
+    const bool dis_mp           = sub_disabled("mp", "mp_transfer");
+    const bool dis_render       = sub_disabled("render", "frame_governor");
+    const bool dis_sim_cache    = sub_disabled("sim_cache", "sim_accel");
+    const bool dis_script_accel = sub_disabled("script_accel");
+    const bool dis_modifier     = sub_disabled("modifier");
+    const bool dis_lategame     = sub_disabled("lategame", "lategame_accel");
+    const bool dis_deep         = sub_disabled("deep", "deep_accel");
+    const bool dis_engine       = sub_disabled("engine", "engine_accel");
+    const bool dis_sim_deep     = sub_disabled("sim_deep", "sim_deep_accel");
+    const bool dis_io           = sub_disabled("io", "io_accel");
+    const bool dis_main2322     = sub_disabled("main2322", "lategame_2322_main");
+    const bool dis_worker2322   = sub_disabled("worker2322", "lategame_2322_worker");
+    const bool dis_lgext        = sub_disabled("lategame_ext", "lategame_ext_accel");
+    const bool dis_ultra        = sub_disabled("ultra", "ultra_accel");
+    const bool dis_zlib         = sub_disabled("zlib", "compression");
+    const bool dis_bench        = sub_disabled("bench");
+    const bool dis_memory       = sub_disabled("memory", "mimalloc");
+    const bool dis_crash_guard  = sub_disabled("crash_guard");
 
     // Pin main simulation thread to P-Cores early + disable Win11 EcoQoS timer throttling
-    const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;
+    const bool pin_hybrid = !dis_threadpool &&
+                            (GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0);
     if (pin_hybrid && eng::os::IsAsymmetricTopology()) {
         eng::os::SteerSimThreadToPerfCores(true);
     }
-    if (GetPrivateProfileIntA("threadpool", "anti_bg_throttle", 1, ini) != 0 &&
+    if (!dis_threadpool &&
+        GetPrivateProfileIntA("threadpool", "anti_bg_throttle", 1, ini) != 0 &&
         !eng::os::GetTopologyInfo().is_wine_proton) {
         eng::os::DisableBackgroundTimerThrottleAndBoostPriority();
     }
 
     // Zero-signature mimalloc v2.1.9 Auto-IAT + ntdll!Rtl*Heap shield (opt-in; 0 = Windows native LFH)
     bool slab_ok = false;
-    if (GetPrivateProfileIntA("memory", "mimalloc_slab", 0, ini) != 0) {
+    if (!dis_memory && GetPrivateProfileIntA("memory", "mimalloc_slab", 0, ini) != 0) {
         slab_ok = eng::slab::InitSlabAllocatorAutoIat(host_base, "stellaris.exe", "stellaris", log_path);
     }
 
@@ -273,24 +319,28 @@ void InitPlugin(HMODULE hMod) {
     bool vfs_ok = false;
     bool seq_ok = false;
     bool ff_ok  = false;
-    if (GetPrivateProfileIntA("loading", "startup_vfs_cache", 1, ini) != 0) {
-        g_startup_vfs_cache = new ckit::vfs::PhysfsVfsCache();
-        ckit::vfs::VfsPathPolicy pol{};
-        char game_dir[MAX_PATH]{};
-        strncpy_s(game_dir, sizeof(game_dir), host_path, _TRUNCATE);
-        if (char* sl = strrchr(game_dir, '\\')) *(sl + 1) = '\0';
-        pol.game_dir_lower     = game_dir;
-        pol.workshop_marker    = "\\workshop\\content\\281990\\";
-        pol.user_mod_marker    = "\\stellaris\\mod\\";
-        pol.user_root_marker   = "\\stellaris\\";
-        pol.allow_readonly_dds = true;
-        g_startup_vfs_cache->Configure(pol);
-        vfs_ok = ckit::vfs::InstallStartupFileAttrCacheIat(host_base, g_startup_vfs_cache, true);
-        if (GetPrivateProfileIntA("loading", "startup_seq_read_hint", 1, ini) != 0) {
-            seq_ok = ckit::vfs::InstallStartupSeqReadHintIat(host_base, g_startup_vfs_cache, true);
-        }
-        if (GetPrivateProfileIntA("loading", "startup_findfirst_accel", 1, ini) != 0) {
-            ff_ok = ckit::vfs::InstallStartupFindFirstAccelIat(host_base, g_startup_vfs_cache, true);
+    if (!dis_startup && GetPrivateProfileIntA("loading", "startup_vfs_cache", 1, ini) != 0) {
+        if (dis_bench || s.rva_daily_update == 0u || s.near_daily_update < 5u) {
+            LogLine("[STARTUP] daily_update unavailable -> disabling startup_vfs_cache to prevent memory retention");
+        } else {
+            g_startup_vfs_cache = new ckit::vfs::PhysfsVfsCache();
+            ckit::vfs::VfsPathPolicy pol{};
+            char game_dir[MAX_PATH]{};
+            strncpy_s(game_dir, sizeof(game_dir), host_path, _TRUNCATE);
+            if (char* sl = strrchr(game_dir, '\\')) *(sl + 1) = '\0';
+            pol.game_dir_lower     = game_dir;
+            pol.workshop_marker    = "\\workshop\\content\\281990\\";
+            pol.user_mod_marker    = "\\stellaris\\mod\\";
+            pol.user_root_marker   = "\\stellaris\\";
+            pol.allow_readonly_dds = true;
+            g_startup_vfs_cache->Configure(pol);
+            vfs_ok = ckit::vfs::InstallStartupFileAttrCacheIat(host_base, g_startup_vfs_cache, true);
+            if (GetPrivateProfileIntA("loading", "startup_seq_read_hint", 1, ini) != 0) {
+                seq_ok = ckit::vfs::InstallStartupSeqReadHintIat(host_base, g_startup_vfs_cache, true);
+            }
+            if (GetPrivateProfileIntA("loading", "startup_findfirst_accel", 1, ini) != 0) {
+                ff_ok = ckit::vfs::InstallStartupFindFirstAccelIat(host_base, g_startup_vfs_cache, true);
+            }
         }
     }
 
@@ -302,95 +352,111 @@ void InitPlugin(HMODULE hMod) {
     strncpy_s(host_exe_dir, sizeof(host_exe_dir), host_path, _TRUNCATE);
     if (char* sl = strrchr(host_exe_dir, '\\')) *(sl + 1) = '\0';
 
-    stellaris_startup::StartupAccelConfig st_cfg{};
-    st_cfg.shader_disk_cache      = GetPrivateProfileIntA("loading", "shader_disk_cache", 1, ini) != 0;
-    st_cfg.physfs_adaptive_buffer = GetPrivateProfileIntA("loading", "physfs_adaptive_buffer", 1, ini) != 0;
-    st_cfg.physfs_freeze_config   = GetPrivateProfileIntA("loading", "physfs_freeze_config", 0, ini) != 0;
-    st_cfg.physfs_neg_vfs_cache   = GetPrivateProfileIntA("loading", "physfs_neg_vfs_cache", 1, ini) != 0;
-    st_cfg.asset_spinlock_backoff = GetPrivateProfileIntA("loading", "asset_spinlock_backoff", 1, ini) != 0;
-    st_cfg.loading_pump_throttle  = GetPrivateProfileIntA("loading", "loading_pump_throttle", 1, ini) != 0;
-    st_cfg.startup_prefetch       = GetPrivateProfileIntA("loading", "startup_prefetch", 1, ini) != 0;
-    st_cfg.dll_dir_a              = g_dll_dir;
-    st_cfg.dll_dir_w              = wdir;
-    st_cfg.host_exe_dir_a         = host_exe_dir;
-    st_cfg.log_path_a             = log_path;
-    st_cfg.pe_timestamp           = s.pe_timestamp;
-    st_cfg.pe_size_of_image       = s.pe_size_of_image;
-    st_cfg.vfs_cache              = g_startup_vfs_cache;
-    const bool startup_ok = stellaris_startup::InitStartupAccel(host_base, st_cfg);
+    bool startup_ok = false;
+    if (!dis_startup) {
+        stellaris_startup::StartupAccelConfig st_cfg{};
+        st_cfg.shader_disk_cache      = GetPrivateProfileIntA("loading", "shader_disk_cache", 1, ini) != 0;
+        st_cfg.physfs_adaptive_buffer = GetPrivateProfileIntA("loading", "physfs_adaptive_buffer", 1, ini) != 0;
+        st_cfg.physfs_freeze_config   = GetPrivateProfileIntA("loading", "physfs_freeze_config", 0, ini) != 0;
+        st_cfg.physfs_neg_vfs_cache   = GetPrivateProfileIntA("loading", "physfs_neg_vfs_cache", 1, ini) != 0;
+        st_cfg.asset_spinlock_backoff = GetPrivateProfileIntA("loading", "asset_spinlock_backoff", 1, ini) != 0;
+        st_cfg.loading_pump_throttle  = GetPrivateProfileIntA("loading", "loading_pump_throttle", 1, ini) != 0;
+        st_cfg.startup_prefetch       = GetPrivateProfileIntA("loading", "startup_prefetch", 1, ini) != 0;
+        st_cfg.dll_dir_a              = g_dll_dir;
+        st_cfg.dll_dir_w              = wdir;
+        st_cfg.host_exe_dir_a         = host_exe_dir;
+        st_cfg.log_path_a             = log_path;
+        st_cfg.pe_timestamp           = s.pe_timestamp;
+        st_cfg.pe_size_of_image       = s.pe_size_of_image;
+        st_cfg.vfs_cache              = g_startup_vfs_cache;
+        startup_ok = stellaris_startup::InitStartupAccel(host_base, st_cfg);
+    }
 
-    stellaris_save::SaveAccelConfig save_cfg{};
-    save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
-    const bool save_ok = stellaris_save::InitSaveAccel(host_base, save_cfg);
+    bool save_ok = false;
+    if (!dis_save) {
+        stellaris_save::SaveAccelConfig save_cfg{};
+        save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+        save_ok = stellaris_save::InitSaveAccel(host_base, save_cfg);
+    }
 
-    stellaris_mp::MpAccelConfig mp_cfg{};
-    mp_cfg.enabled         = GetPrivateProfileIntA("mp_transfer", "enabled", 1, ini) != 0;
-    mp_cfg.steam_chunk_kb  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_chunk_kb", 64, ini));
-    mp_cfg.nakama_chunk_kb = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_chunk_kb", 64, ini));
-    mp_cfg.steam_window    = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_window", 10, ini));
-    mp_cfg.nakama_window   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_window", 24, ini));
-    mp_cfg.timeout_sec     = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "timeout_sec", 3, ini));
-    mp_cfg.log_channel     = g_log_ch;
-    const bool mp_ok = stellaris_mp::InitMpAccel(host_base, mp_cfg);
+    bool mp_ok = false;
+    if (!dis_mp) {
+        stellaris_mp::MpAccelConfig mp_cfg{};
+        mp_cfg.enabled         = GetPrivateProfileIntA("mp_transfer", "enabled", 1, ini) != 0;
+        mp_cfg.steam_chunk_kb  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_chunk_kb", 64, ini));
+        mp_cfg.nakama_chunk_kb = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_chunk_kb", 64, ini));
+        mp_cfg.steam_window    = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "steam_window", 10, ini));
+        mp_cfg.nakama_window   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "nakama_window", 24, ini));
+        mp_cfg.timeout_sec     = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "timeout_sec", 3, ini));
+        mp_cfg.log_channel     = g_log_ch;
+        mp_ok = stellaris_mp::InitMpAccel(host_base, mp_cfg);
+    }
     (void)mp_ok;
 
-    stellaris_tp::ThreadPoolConfig tp_cfg{};
-    tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
-    tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
-    tp_cfg.worker_wake_gate    = GetPrivateProfileIntA("threadpool", "worker_wake_gate", 1, ini) != 0;
-    tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 120, ini));
-    tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
-    tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
-    tp_cfg.pin_hybrid_cores    = pin_hybrid;
-    tp_cfg.parfor_grain_refine = GetPrivateProfileIntA("threadpool", "parfor_grain_refine", 1, ini) != 0;
-    const bool tp_ok = stellaris_tp::InitThreadPoolAccel(host_base, tp_cfg, g_log_ch);
+    bool tp_ok = false;
+    if (!dis_threadpool) {
+        stellaris_tp::ThreadPoolConfig tp_cfg{};
+        tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
+        tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
+        tp_cfg.worker_wake_gate    = GetPrivateProfileIntA("threadpool", "worker_wake_gate", 1, ini) != 0;
+        tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 120, ini));
+        tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
+        tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
+        tp_cfg.pin_hybrid_cores    = pin_hybrid;
+        tp_cfg.parfor_grain_refine = !dis_mt_parfor &&
+                                     (GetPrivateProfileIntA("threadpool", "parfor_grain_refine", 1, ini) != 0);
+        tp_ok = stellaris_tp::InitThreadPoolAccel(host_base, tp_cfg, g_log_ch);
+    }
 
-    stellaris_frame::FrameGovConfig fg_cfg{};
-    fg_cfg.fg_speed5_decouple           = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
-    fg_cfg.fg_invasive_scene_skip       = false; // Permanently OFF: pure render pacing only
-    fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 16, ini));
-    fg_cfg.fg_speed5_midtick_render_ms  = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_midtick_render_ms", 50, ini));
-    fg_cfg.fg_input_grace_ms            = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_input_grace_ms", 300, ini));
-    fg_cfg.bg_render_interval_ms        = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
-    fg_cfg.startup_skip_vsync             = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
-    fg_cfg.enable_fastfwd_render_throttle = GetPrivateProfileIntA("frame_governor", "fastfwd_render_throttle", 1, ini) != 0;
-    const bool fg_ok = stellaris_frame::InitFrameGovernor(host_base, fg_cfg);
+    bool fg_ok = false;
+    if (!dis_render) {
+        stellaris_frame::FrameGovConfig fg_cfg{};
+        fg_cfg.fg_speed5_decouple           = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
+        fg_cfg.fg_invasive_scene_skip       = false; // Permanently OFF: pure render pacing only
+        fg_cfg.fg_speed5_render_ms          = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
+        fg_cfg.fg_speed5_lategame_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_lategame_render_ms", 16, ini));
+        fg_cfg.fg_speed5_midtick_render_ms  = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_midtick_render_ms", 50, ini));
+        fg_cfg.fg_input_grace_ms            = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_input_grace_ms", 300, ini));
+        fg_cfg.bg_render_interval_ms        = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
+        fg_cfg.startup_skip_vsync             = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
+        fg_cfg.enable_fastfwd_render_throttle = GetPrivateProfileIntA("frame_governor", "fastfwd_render_throttle", 1, ini) != 0;
+        fg_ok = stellaris_frame::InitFrameGovernor(host_base, fg_cfg);
+    }
 
     stellaris_sim::SimAccelConfig sim_cfg{};
     sim_cfg.qpc_dead_store_bypass  = GetPrivateProfileIntA("sim_accel", "qpc_dead_store_bypass", 1, ini) != 0;
-    sim_cfg.modifier_getvalue_simd = GetPrivateProfileIntA("sim_accel", "modifier_getvalue_simd", 1, ini) != 0;
-    sim_cfg.jzmc_modifier_shadow   = GetPrivateProfileIntA("sim_accel", "jzmc_modifier_shadow", 1, ini) != 0;
-    sim_cfg.econ_mod_1e5_simd      = GetPrivateProfileIntA("sim_accel", "econ_mod_1e5_simd", 1, ini) != 0;
-    sim_cfg.econ_mod_twin_simd     = GetPrivateProfileIntA("sim_accel", "econ_mod_twin_simd", 1, ini) != 0;
-    sim_cfg.moddef_lookup_index    = GetPrivateProfileIntA("sim_accel", "moddef_lookup_index", 1, ini) != 0;
-    sim_cfg.register_moddef_index  = GetPrivateProfileIntA("sim_accel", "register_moddef_index", 1, ini) != 0;
+    sim_cfg.modifier_getvalue_simd = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "modifier_getvalue_simd", 1, ini) != 0);
+    sim_cfg.jzmc_modifier_shadow   = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "jzmc_modifier_shadow", 1, ini) != 0);
+    sim_cfg.econ_mod_1e5_simd      = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "econ_mod_1e5_simd", 1, ini) != 0);
+    sim_cfg.econ_mod_twin_simd     = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "econ_mod_twin_simd", 1, ini) != 0);
+    sim_cfg.moddef_lookup_index    = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "moddef_lookup_index", 1, ini) != 0);
+    sim_cfg.register_moddef_index  = !dis_modifier && (GetPrivateProfileIntA("sim_accel", "register_moddef_index", 1, ini) != 0);
     sim_cfg.robin_hood_192_accel   = GetPrivateProfileIntA("sim_accel", "robin_hood_192_accel", 1, ini) != 0;
-    sim_cfg.trigger_jit_accel      = GetPrivateProfileIntA("sim_accel", "trigger_jit_accel", 1, ini) != 0;
-    sim_cfg.mtth_sfold_accel       = GetPrivateProfileIntA("sim_accel", "mtth_sfold_accel", 1, ini) != 0;
-    sim_cfg.kswi_flag_sse2         = GetPrivateProfileIntA("sim_accel", "kswi_flag_sse2", 1, ini) != 0;
+    sim_cfg.trigger_jit_accel      = !dis_script_accel && (GetPrivateProfileIntA("sim_accel", "trigger_jit_accel", 1, ini) != 0);
+    sim_cfg.mtth_sfold_accel       = !dis_script_accel && (GetPrivateProfileIntA("sim_accel", "mtth_sfold_accel", 1, ini) != 0);
+    sim_cfg.kswi_flag_sse2         = !dis_script_accel && (GetPrivateProfileIntA("sim_accel", "kswi_flag_sse2", 1, ini) != 0);
     sim_cfg.atomic_zero_skip       = GetPrivateProfileIntA("sim_accel", "atomic_zero_skip", 1, ini) != 0;
     sim_cfg.clog_fast_newline      = GetPrivateProfileIntA("sim_accel", "clog_fast_newline", 1, ini) != 0;
-    sim_cfg.reader_var_index       = GetPrivateProfileIntA("sim_accel", "reader_var_index", 1, ini) != 0;
+    sim_cfg.reader_var_index       = !dis_script_accel && (GetPrivateProfileIntA("sim_accel", "reader_var_index", 1, ini) != 0);
     sim_cfg.deferred_ref_index     = GetPrivateProfileIntA("sim_accel", "deferred_ref_index", 1, ini) != 0;
-    sim_cfg.startup_name_indexes   = GetPrivateProfileIntA("sim_accel", "startup_name_indexes", 1, ini) != 0;
+    sim_cfg.startup_name_indexes   = !dis_startup && (GetPrivateProfileIntA("sim_accel", "startup_name_indexes", 1, ini) != 0);
     sim_cfg.ptr_array_remove_sse2  = GetPrivateProfileIntA("sim_accel", "ptr_array_remove_sse2", 1, ini) != 0;
     sim_cfg.hyperlane_sssp_accel   = GetPrivateProfileIntA("sim_accel", "hyperlane_sssp_accel", 1, ini) != 0;
-    sim_cfg.loc_dup_index          = GetPrivateProfileIntA("sim_accel", "loc_dup_index", 1, ini) != 0;
-    sim_cfg.parfor_wait_backoff    = GetPrivateProfileIntA("sim_accel", "parfor_wait_backoff", 1, ini) != 0;
+    sim_cfg.loc_dup_index          = !dis_startup && (GetPrivateProfileIntA("sim_accel", "loc_dup_index", 1, ini) != 0);
+    sim_cfg.parfor_wait_backoff    = !dis_mt_parfor && (GetPrivateProfileIntA("sim_accel", "parfor_wait_backoff", 1, ini) != 0);
     sim_cfg.fast_isqrt64_accel     = GetPrivateProfileIntA("sim_accel", "fast_isqrt64_accel", 1, ini) != 0;
     sim_cfg.mapicon_prune_o_n      = GetPrivateProfileIntA("sim_accel", "mapicon_prune_o_n", 1, ini) != 0;
-    sim_cfg.varval_uaf_guard       = GetPrivateProfileIntA(
+    sim_cfg.varval_uaf_guard       = !dis_crash_guard && (GetPrivateProfileIntA(
         "general", "varval_uaf_guard",
-        GetPrivateProfileIntA("sim_accel", "varval_uaf_guard", 1, ini), ini) != 0;
+        GetPrivateProfileIntA("sim_accel", "varval_uaf_guard", 1, ini), ini) != 0);
     sim_cfg.log_channel            = g_log_ch;
-    if (GetPrivateProfileIntA("sim_accel", "iat_dblclick_cache", 1, ini) != 0) {
+    if (!dis_sim_cache && GetPrivateProfileIntA("sim_accel", "iat_dblclick_cache", 1, ini) != 0) {
         (void)eng::os::InstallGetDoubleClickTimeIatCache(host_base, s.iat_get_dblclick);
     }
     stellaris_lategame::LateGameAccelConfig lg_cfg{};
     lg_cfg.fleet_cache_zero_copy   = GetPrivateProfileIntA("lategame_accel", "fleet_cache_zero_copy", 1, ini) != 0;
-    lg_cfg.moddef_mesi_guard       = GetPrivateProfileIntA("lategame_accel", "moddef_mesi_guard", 1, ini) != 0;
-    lg_cfg.cmod_fast_merge         = GetPrivateProfileIntA("lategame_accel", "cmod_fast_merge", 1, ini) != 0;
+    lg_cfg.moddef_mesi_guard       = !dis_modifier && (GetPrivateProfileIntA("lategame_accel", "moddef_mesi_guard", 1, ini) != 0);
+    lg_cfg.cmod_fast_merge         = !dis_modifier && (GetPrivateProfileIntA("lategame_accel", "cmod_fast_merge", 1, ini) != 0);
     lg_cfg.tech_dag_memo           = GetPrivateProfileIntA("lategame_accel", "tech_dag_memo", 1, ini) != 0;
     lg_cfg.sys_access_owner_memo   = GetPrivateProfileIntA("lategame_accel", "sys_access_owner_memo", 1, ini) != 0;
     lg_cfg.can_see_fleet_uncloaked = GetPrivateProfileIntA("lategame_accel", "can_see_fleet_uncloaked", 1, ini) != 0;
@@ -399,25 +465,25 @@ void InitPlugin(HMODULE hMod) {
     lg_cfg.dirty_hashset_fast      = GetPrivateProfileIntA("lategame_accel", "dirty_hashset_fast", 1, ini) != 0;
     lg_cfg.ship_alive_and_swap     = GetPrivateProfileIntA("lategame_accel", "ship_alive_and_swap", 1, ini) != 0;
     lg_cfg.country_rel_spec_idx    = GetPrivateProfileIntA("lategame_accel", "country_rel_spec_idx", 1, ini) != 0;
-    lg_cfg.shipsize_mod_simd       = GetPrivateProfileIntA("lategame_accel", "shipsize_mod_simd", 1, ini) != 0;
+    lg_cfg.shipsize_mod_simd       = !dis_modifier && (GetPrivateProfileIntA("lategame_accel", "shipsize_mod_simd", 1, ini) != 0);
     lg_cfg.cloak_shared_invert     = GetPrivateProfileIntA("lategame_accel", "cloak_shared_invert", 1, ini) != 0;
     lg_cfg.aura_check_fast_hash    = GetPrivateProfileIntA("lategame_accel", "aura_check_fast_hash", 1, ini) != 0;
     lg_cfg.strike_craft_full_simd  = GetPrivateProfileIntA("lategame_accel", "strike_craft_full_simd", 1, ini) != 0;
     lg_cfg.sys_fleet_summary_opt   = GetPrivateProfileIntA("lategame_accel", "sys_fleet_summary_opt", 1, ini) != 0;
 
     // Avoid double-hooking 0x0072E280 when full strike-craft detour supersedes mid-function twin stub
-    if (lg_cfg.strike_craft_full_simd && s.rva_mod_def_db_ptr && s.rva_strike_craft_launch &&
+    if (!dis_lategame && lg_cfg.strike_craft_full_simd && s.rva_mod_def_db_ptr && s.rva_strike_craft_launch &&
         s.rva_combat_regen_def && s.rva_econ_mod_twin && s.near_econ_mod_twin >= 5u) {
         sim_cfg.econ_mod_twin_simd = false;
     }
 
-    const bool sim_ok  = stellaris_sim::InitSimAccel(host_base, sim_cfg);
-    const bool lg_ok   = stellaris_lategame::InitLateGameAccel(host_base, lg_cfg);
+    const bool sim_ok  = !dis_sim_cache && stellaris_sim::InitSimAccel(host_base, sim_cfg);
+    const bool lg_ok   = !dis_lategame && stellaris_lategame::InitLateGameAccel(host_base, lg_cfg);
 
     stellaris_main2322::Main2322Config m23_cfg{};
     m23_cfg.effbtn_visual_gate     = GetPrivateProfileIntA("lategame_2322_accel", "effbtn_visual_gate", 1, ini) != 0;
-    m23_cfg.guipos_serial_fast     = GetPrivateProfileIntA("lategame_2322_accel", "guipos_serial_fast", 1, ini) != 0;
-    m23_cfg.gui_render_devirt      = GetPrivateProfileIntA("lategame_2322_accel", "gui_render_devirt", 1, ini) != 0;
+    m23_cfg.guipos_serial_fast     = !dis_mt_parfor && (GetPrivateProfileIntA("lategame_2322_accel", "guipos_serial_fast", 1, ini) != 0);
+    m23_cfg.gui_render_devirt      = !dis_render && (GetPrivateProfileIntA("lategame_2322_accel", "gui_render_devirt", 1, ini) != 0);
     m23_cfg.aura_scratch_and_full  = GetPrivateProfileIntA("lategame_2322_accel", "aura_scratch_and_full", 1, ini) != 0;
     m23_cfg.graph_pos_hash_index   = GetPrivateProfileIntA("lategame_2322_accel", "graph_pos_hash_index", 1, ini) != 0;
     m23_cfg.entities_in_scenes_opt = GetPrivateProfileIntA("lategame_2322_accel", "entities_in_scenes_opt", 1, ini) != 0;
@@ -430,7 +496,7 @@ void InitPlugin(HMODULE hMod) {
     w23_cfg.casus_belli_outer_opt  = GetPrivateProfileIntA("lategame_2322_accel", "casus_belli_outer_opt", 1, ini) != 0;
     w23_cfg.decision_owner_memo    = GetPrivateProfileIntA("lategame_2322_accel", "decision_owner_memo", 1, ini) != 0;
     w23_cfg.vis_fleets_csr_index   = GetPrivateProfileIntA("lategame_2322_accel", "vis_fleets_csr_index", 1, ini) != 0;
-    w23_cfg.scope_link_fast_path   = GetPrivateProfileIntA("lategame_2322_accel", "scope_link_fast_path", 1, ini) != 0;
+    w23_cfg.scope_link_fast_path   = !dis_script_accel && (GetPrivateProfileIntA("lategame_2322_accel", "scope_link_fast_path", 1, ini) != 0);
     w23_cfg.ship_movement_fast     = GetPrivateProfileIntA("lategame_2322_accel", "ship_movement_fast", 1, ini) != 0;
     w23_cfg.known_obj_bitset       = GetPrivateProfileIntA("lategame_2322_accel", "known_obj_bitset", 1, ini) != 0;
     w23_cfg.collect_known_rel_fast = GetPrivateProfileIntA("lategame_2322_accel", "collect_known_rel_fast", 1, ini) != 0;
@@ -439,15 +505,15 @@ void InitPlugin(HMODULE hMod) {
     w23_cfg.has_starbase_epoch     = GetPrivateProfileIntA("lategame_2322_accel", "has_starbase_epoch", 1, ini) != 0;
     w23_cfg.cloak_det_lookup_fast   = GetPrivateProfileIntA("lategame_2322_accel", "cloak_det_lookup_fast", 1, ini) != 0;
     w23_cfg.decision_is_allowed_opt = GetPrivateProfileIntA("lategame_2322_accel", "decision_is_allowed_opt", 1, ini) != 0;
-    w23_cfg.modnode_read_first_lock = GetPrivateProfileIntA("lategame_2322_accel", "modnode_read_first_lock", 0, ini) != 0;
+    w23_cfg.modnode_read_first_lock = !dis_modifier && (GetPrivateProfileIntA("lategame_2322_accel", "modnode_read_first_lock", 0, ini) != 0);
 
     stellaris_deep::DeepAccelConfig dp_cfg{};
     dp_cfg.ship_design_turbo        = GetPrivateProfileIntA("deep_accel", "ship_design_turbo", 1, ini) != 0;
     dp_cfg.sensor_visibility_turbo  = GetPrivateProfileIntA("deep_accel", "sensor_visibility_turbo", 1, ini) != 0;
-    dp_cfg.econ_triggered_mod_simd  = GetPrivateProfileIntA("deep_accel", "econ_triggered_mod_simd", 1, ini) != 0;
+    dp_cfg.econ_triggered_mod_simd  = !dis_modifier && (GetPrivateProfileIntA("deep_accel", "econ_triggered_mod_simd", 1, ini) != 0);
     dp_cfg.ship_wep_hangar_fast     = GetPrivateProfileIntA("deep_accel", "ship_wep_hangar_fast", 1, ini) != 0;
     dp_cfg.aura_sources_dedup_o1    = GetPrivateProfileIntA("deep_accel", "aura_sources_dedup_o1", 1, ini) != 0;
-    dp_cfg.cmod_copy_scaled_fast    = GetPrivateProfileIntA("deep_accel", "cmod_copy_scaled_fast", 1, ini) != 0;
+    dp_cfg.cmod_copy_scaled_fast    = !dis_modifier && (GetPrivateProfileIntA("deep_accel", "cmod_copy_scaled_fast", 1, ini) != 0);
     dp_cfg.opinion_worker_cache     = GetPrivateProfileIntA("deep_accel", "opinion_worker_cache", 1, ini) != 0;
     dp_cfg.casus_belli_fast         = GetPrivateProfileIntA("deep_accel", "casus_belli_fast", 1, ini) != 0;
     dp_cfg.murmur3_dirty_hash_fast  = GetPrivateProfileIntA("deep_accel", "murmur3_dirty_hash_fast", 1, ini) != 0;
@@ -464,108 +530,115 @@ void InitPlugin(HMODULE hMod) {
     dp_cfg.experimental_ship_planet = GetPrivateProfileIntA("deep_accel", "experimental_ship_planet", 0, ini) != 0;
 
     // Clean hook-supersession guards: avoid overlapping mid-body patches when full entry detours are active
-    if (m23_cfg.aura_scratch_and_full && s.rva_collect_aura_sources_fn && s.near_collect_aura_sources_fn >= 5u) {
+    if (!dis_main2322 && m23_cfg.aura_scratch_and_full && s.rva_collect_aura_sources_fn && s.near_collect_aura_sources_fn >= 5u) {
         dp_cfg.aura_sources_dedup_o1 = false;
     }
-    if (w23_cfg.ship_movement_fast && s.rva_ship_mov_par_fn && s.near_ship_mov_par_fn >= 5u) {
+    if (!dis_worker2322 && w23_cfg.ship_movement_fast && s.rva_ship_mov_par_fn && s.near_ship_mov_par_fn >= 5u) {
         dp_cfg.skip_ship_mov_early_patch = true;
     }
-    const bool dp_ok   = stellaris_deep::InitDeepAccel(host_base, dp_cfg);
+    const bool dp_ok   = !dis_deep && stellaris_deep::InitDeepAccel(host_base, dp_cfg);
 
     stellaris_engine::EngineAccelConfig eng_cfg{};
     eng_cfg.fleet_combat_cache_opt  = GetPrivateProfileIntA("engine_accel", "fleet_combat_cache_opt", 1, ini) != 0;
-    eng_cfg.check_mod_val_fuse      = GetPrivateProfileIntA("engine_accel", "check_mod_val_fuse", 1, ini) != 0;
-    eng_cfg.scope_switch_err_dedup  = GetPrivateProfileIntA("engine_accel", "scope_switch_err_dedup", 1, ini) != 0;
-    eng_cfg.mod_children_devirt     = GetPrivateProfileIntA("engine_accel", "mod_children_devirt", 1, ini) != 0;
+    eng_cfg.check_mod_val_fuse      = !dis_script_accel && !dis_modifier && (GetPrivateProfileIntA("engine_accel", "check_mod_val_fuse", 1, ini) != 0);
+    eng_cfg.scope_switch_err_dedup  = !dis_script_accel && (GetPrivateProfileIntA("engine_accel", "scope_switch_err_dedup", 1, ini) != 0);
+    eng_cfg.mod_children_devirt     = !dis_modifier && (GetPrivateProfileIntA("engine_accel", "mod_children_devirt", 1, ini) != 0);
     eng_cfg.sensor_bfs_dials        = GetPrivateProfileIntA("engine_accel", "sensor_bfs_dials", 1, ini) != 0;
     eng_cfg.tech_can_research_opt   = GetPrivateProfileIntA("engine_accel", "tech_can_research_opt", 1, ini) != 0;
-    eng_cfg.econ_twin_simd_patch    = GetPrivateProfileIntA("engine_accel", "econ_twin_simd_patch", 1, ini) != 0;
+    eng_cfg.econ_twin_simd_patch    = !dis_modifier && (GetPrivateProfileIntA("engine_accel", "econ_twin_simd_patch", 1, ini) != 0);
     eng_cfg.econ_red_zero_skip      = GetPrivateProfileIntA("engine_accel", "econ_red_zero_skip", 1, ini) != 0;
     eng_cfg.memfile_write_fast      = GetPrivateProfileIntA("engine_accel", "memfile_write_fast", 1, ini) != 0;
     eng_cfg.fixed_math_fast         = GetPrivateProfileIntA("engine_accel", "fixed_math_fast", 1, ini) != 0;
-    eng_cfg.event_scope_isvalid_lut = GetPrivateProfileIntA("engine_accel", "event_scope_isvalid_lut", 1, ini) != 0;
-    eng_cfg.event_scope_copy_fast   = GetPrivateProfileIntA("engine_accel", "event_scope_copy_fast", 1, ini) != 0;
+    eng_cfg.event_scope_isvalid_lut = !dis_script_accel && (GetPrivateProfileIntA("engine_accel", "event_scope_isvalid_lut", 1, ini) != 0);
+    eng_cfg.event_scope_copy_fast   = !dis_script_accel && (GetPrivateProfileIntA("engine_accel", "event_scope_copy_fast", 1, ini) != 0);
     eng_cfg.staging_mov_reset_opt   = GetPrivateProfileIntA("engine_accel", "staging_mov_reset_opt", 0, ini) != 0;
-    eng_cfg.sensor_rules_tls_cache  = GetPrivateProfileIntA("engine_accel", "sensor_rules_tls_cache", 1, ini) != 0;
-    eng_cfg.econ_scaled_pop_sum     = GetPrivateProfileIntA("engine_accel", "econ_scaled_pop_sum", 1, ini) != 0;
+    eng_cfg.sensor_rules_tls_cache  = !dis_mt_parfor && (GetPrivateProfileIntA("engine_accel", "sensor_rules_tls_cache", 1, ini) != 0);
+    eng_cfg.econ_scaled_pop_sum     = !dis_modifier && (GetPrivateProfileIntA("engine_accel", "econ_scaled_pop_sum", 1, ini) != 0);
     eng_cfg.strip_cr_fast           = GetPrivateProfileIntA("engine_accel", "strip_cr_fast", 1, ini) != 0;
     eng_cfg.enable_error_log_dedup  = GetPrivateProfileIntA("engine_accel", "error_log_dedup", 1, ini) != 0;
-    const bool eng_ok = stellaris_engine::InitEngineAccel(host_base, eng_cfg);
+    const bool eng_ok = !dis_engine && stellaris_engine::InitEngineAccel(host_base, eng_cfg);
 
     stellaris_sim_deep::SimDeepAccelConfig sd_cfg{};
-    sd_cfg.modnode_inval_opt     = GetPrivateProfileIntA("sim_deep_accel", "modnode_inval_opt", 0, ini) != 0;
-    sd_cfg.varval_bitset_fast    = GetPrivateProfileIntA("sim_deep_accel", "varval_bitset_fast", 1, ini) != 0;
-    sd_cfg.event_scope_lifecycle = GetPrivateProfileIntA("sim_deep_accel", "event_scope_lifecycle", 1, ini) != 0;
+    sd_cfg.modnode_inval_opt     = !dis_modifier && (GetPrivateProfileIntA("sim_deep_accel", "modnode_inval_opt", 0, ini) != 0);
+    sd_cfg.varval_bitset_fast    = !dis_script_accel && (GetPrivateProfileIntA("sim_deep_accel", "varval_bitset_fast", 1, ini) != 0);
+    sd_cfg.event_scope_lifecycle = !dis_script_accel && (GetPrivateProfileIntA("sim_deep_accel", "event_scope_lifecycle", 1, ini) != 0);
     sd_cfg.galaxy_dist_cache     = GetPrivateProfileIntA("sim_deep_accel", "galaxy_dist_cache", 0, ini) != 0;
     sd_cfg.hyperlane_cost_div    = GetPrivateProfileIntA("sim_deep_accel", "hyperlane_cost_div", 1, ini) != 0;
     sd_cfg.pop_scale_div         = GetPrivateProfileIntA("sim_deep_accel", "pop_scale_div", 1, ini) != 0;
-    sd_cfg.combat_hab_mod_simd   = GetPrivateProfileIntA("sim_deep_accel", "combat_hab_mod_simd", 1, ini) != 0;
-    sd_cfg.event_scope_getowner  = GetPrivateProfileIntA("sim_deep_accel", "event_scope_getowner", 1, ini) != 0;
+    sd_cfg.combat_hab_mod_simd   = !dis_modifier && (GetPrivateProfileIntA("sim_deep_accel", "combat_hab_mod_simd", 1, ini) != 0);
+    sd_cfg.event_scope_getowner  = !dis_script_accel && (GetPrivateProfileIntA("sim_deep_accel", "event_scope_getowner", 1, ini) != 0);
     sd_cfg.arr2e_clear_fast      = GetPrivateProfileIntA("sim_deep_accel", "arr2e_clear_fast", 0, ini) != 0;
     sd_cfg.loc_db_hash_sidecar   = GetPrivateProfileIntA("sim_deep_accel", "loc_db_hash_sidecar", 1, ini) != 0;
     sd_cfg.gui_find_child_fast   = GetPrivateProfileIntA("sim_deep_accel", "gui_find_child_fast", 1, ini) != 0;
     sd_cfg.gui_batch_delete_opt  = GetPrivateProfileIntA("sim_deep_accel", "gui_batch_delete_opt", 1, ini) != 0;
     sd_cfg.timer_dtor_o1_index   = GetPrivateProfileIntA("sim_deep_accel", "timer_dtor_o1_index", 0, ini) != 0;
-    const bool sd_ok = stellaris_sim_deep::InitSimDeepAccel(host_base, sd_cfg);
+    const bool sd_ok = !dis_sim_deep && stellaris_sim_deep::InitSimDeepAccel(host_base, sd_cfg);
     // Avoid double-hooking CModifierNode::AddDependent when sim_deep already installed it
-    if (sd_cfg.modnode_inval_opt && s.rva_modnode_add_dep_fn && s.near_modnode_add_dep_fn >= 5u &&
+    if (sd_ok && sd_cfg.modnode_inval_opt && s.rva_modnode_add_dep_fn && s.near_modnode_add_dep_fn >= 5u &&
         s.rva_modsys_dirty_ins_fn && s.rva_modnode_inval_dep_fn && s.near_modnode_inval_dep_fn >= 5u &&
         s.rva_modmgr_ptr && s.rva_modnode_mark_rec_fn &&
         stellaris_sim_deep::GetSimDeepAccelStats().d1_modnode_hooks >= 2u) {
         w23_cfg.modnode_read_first_lock = false;
     }
 
-    stellaris_io::IoAccelConfig io_cfg{};
-    io_cfg.lexer_fast_ram    = GetPrivateProfileIntA("io_accel", "lexer_fast_ram", 1, ini) != 0;
-    io_cfg.toktable_hash     = GetPrivateProfileIntA("io_accel", "toktable_hash", 1, ini) != 0;
-    io_cfg.writer_fast_fmt   = GetPrivateProfileIntA("io_accel", "writer_fast_fmt", 1, ini) != 0;
-    io_cfg.reader_fast_parse = GetPrivateProfileIntA("io_accel", "reader_fast_parse", 1, ini) != 0;
-    io_cfg.writer_ext_fuse   = GetPrivateProfileIntA("io_accel", "writer_ext_fuse", 1, ini) != 0;
-    io_cfg.reader_ext_parse  = GetPrivateProfileIntA("io_accel", "reader_ext_parse", 1, ini) != 0;
-    io_cfg.binary_array_io   = GetPrivateProfileIntA("io_accel", "binary_array_io", 1, ini) != 0;
-    io_cfg.save_indent_cap   = static_cast<int32_t>(GetPrivateProfileIntA("io_accel", "save_indent_cap", 8, ini));
-    const bool io_ok = stellaris_io::InitIoAccel(host_base, io_cfg);
+    bool io_ok = false;
+    if (!dis_io) {
+        stellaris_io::IoAccelConfig io_cfg{};
+        io_cfg.lexer_fast_ram    = GetPrivateProfileIntA("io_accel", "lexer_fast_ram", 1, ini) != 0;
+        io_cfg.toktable_hash     = GetPrivateProfileIntA("io_accel", "toktable_hash", 1, ini) != 0;
+        io_cfg.writer_fast_fmt   = GetPrivateProfileIntA("io_accel", "writer_fast_fmt", 1, ini) != 0;
+        io_cfg.reader_fast_parse = GetPrivateProfileIntA("io_accel", "reader_fast_parse", 1, ini) != 0;
+        io_cfg.writer_ext_fuse   = GetPrivateProfileIntA("io_accel", "writer_ext_fuse", 1, ini) != 0;
+        io_cfg.reader_ext_parse  = GetPrivateProfileIntA("io_accel", "reader_ext_parse", 1, ini) != 0;
+        io_cfg.binary_array_io   = GetPrivateProfileIntA("io_accel", "binary_array_io", 1, ini) != 0;
+        io_cfg.save_indent_cap   = static_cast<int32_t>(GetPrivateProfileIntA("io_accel", "save_indent_cap", 8, ini));
+        io_ok = stellaris_io::InitIoAccel(host_base, io_cfg);
+    }
 
-    const bool m23_ok = stellaris_main2322::InitMain2322Accel(host_base, m23_cfg);
-    const bool w23_ok = stellaris_worker2322::InitWorker2322Accel(host_base, w23_cfg);
+    const bool m23_ok = !dis_main2322 && stellaris_main2322::InitMain2322Accel(host_base, m23_cfg);
+    const bool w23_ok = !dis_worker2322 && stellaris_worker2322::InitWorker2322Accel(host_base, w23_cfg);
 
-    stellaris_lgext::LateGameExtConfig lgext_cfg{};
-    lgext_cfg.enable_pop_group_count   = GetPrivateProfileIntA("lategame_ext_accel", "pop_group_count", 1, ini) != 0;
-    lgext_cfg.enable_tech_and_mod_trig = GetPrivateProfileIntA("lategame_ext_accel", "tech_and_mod_trig", 1, ini) != 0;
-    lgext_cfg.enable_gamerules_cache   = GetPrivateProfileIntA("lategame_ext_accel", "gamerules_cache", 1, ini) != 0;
-    lgext_cfg.enable_prereqs_and_civic = GetPrivateProfileIntA("lategame_ext_accel", "prereqs_and_civic", 0, ini) != 0;
-    lgext_cfg.enable_trait_sse2        = GetPrivateProfileIntA("lategame_ext_accel", "trait_sse2", 1, ini) != 0;
-    lgext_cfg.enable_path_and_hostile  = GetPrivateProfileIntA("lategame_ext_accel", "path_and_hostile", 1, ini) != 0;
-    lgext_cfg.enable_main_micro_opts   = GetPrivateProfileIntA("lategame_ext_accel", "main_micro_opts", 1, ini) != 0;
-    lgext_cfg.enable_army_and_pop_mod  = GetPrivateProfileIntA("lategame_ext_accel", "army_and_pop_mod", 1, ini) != 0;
-    stellaris_lgext::InstallLateGameExtAccel(host_base, lgext_cfg);
+    if (!dis_lgext) {
+        stellaris_lgext::LateGameExtConfig lgext_cfg{};
+        lgext_cfg.enable_pop_group_count   = GetPrivateProfileIntA("lategame_ext_accel", "pop_group_count", 1, ini) != 0;
+        lgext_cfg.enable_tech_and_mod_trig = !dis_script_accel && (GetPrivateProfileIntA("lategame_ext_accel", "tech_and_mod_trig", 1, ini) != 0);
+        lgext_cfg.enable_gamerules_cache   = GetPrivateProfileIntA("lategame_ext_accel", "gamerules_cache", 1, ini) != 0;
+        lgext_cfg.enable_prereqs_and_civic = GetPrivateProfileIntA("lategame_ext_accel", "prereqs_and_civic", 0, ini) != 0;
+        lgext_cfg.enable_trait_sse2        = GetPrivateProfileIntA("lategame_ext_accel", "trait_sse2", 1, ini) != 0;
+        lgext_cfg.enable_path_and_hostile  = GetPrivateProfileIntA("lategame_ext_accel", "path_and_hostile", 1, ini) != 0;
+        lgext_cfg.enable_main_micro_opts   = GetPrivateProfileIntA("lategame_ext_accel", "main_micro_opts", 1, ini) != 0;
+        lgext_cfg.enable_army_and_pop_mod  = !dis_modifier && (GetPrivateProfileIntA("lategame_ext_accel", "army_and_pop_mod", 1, ini) != 0);
+        stellaris_lgext::InstallLateGameExtAccel(host_base, lgext_cfg);
+    }
 
-    stellaris_ultra::UltraAccelConfig ultra_cfg{};
-    ultra_cfg.enable_n4b_opmod_val         = GetPrivateProfileIntA("ultra_accel", "n4b_opmod_val", 1, ini) != 0;
-    ultra_cfg.enable_n5_fleet_order_prog   = GetPrivateProfileIntA("ultra_accel", "n5_fleet_order_prog", 1, ini) != 0;
-    ultra_cfg.enable_n6_pooled_mod_cache   = GetPrivateProfileIntA("ultra_accel", "n6_pooled_mod_cache", 1, ini) != 0;
-    ultra_cfg.enable_n9_diplo_acc          = GetPrivateProfileIntA("ultra_accel", "n9_diplo_acc", 0, ini) != 0;
-    ultra_cfg.enable_n10_dag_and_fleet_mov = GetPrivateProfileIntA("ultra_accel", "n10_dag_and_fleet_mov", 1, ini) != 0;
-    ultra_cfg.enable_n11_cb_and_devirt     = GetPrivateProfileIntA("ultra_accel", "n11_cb_and_devirt", 1, ini) != 0;
-    ultra_cfg.enable_n12b_stargraph_astar  = GetPrivateProfileIntA("ultra_accel", "n12b_stargraph_astar", 0, ini) != 0;
-    ultra_cfg.enable_n14_ethic_and_ship    = GetPrivateProfileIntA("ultra_accel", "n14_ethic_and_ship", 1, ini) != 0;
-    ultra_cfg.enable_n15_hab_and_species   = GetPrivateProfileIntA("ultra_accel", "n15_hab_and_species", 1, ini) != 0;
-    ultra_cfg.enable_n16_micro_batch       = GetPrivateProfileIntA("ultra_accel", "n16_micro_batch", 1, ini) != 0;
-    ultra_cfg.enable_u9_mod_recalc_cache   = GetPrivateProfileIntA("ultra_accel", "u9_mod_recalc_cache", 1, ini) != 0;
-    ultra_cfg.enable_u10_popgroup_suite    = GetPrivateProfileIntA("ultra_accel", "u10_popgroup_suite", 1, ini) != 0;
-    ultra_cfg.enable_u11_shared_leaves     = GetPrivateProfileIntA("ultra_accel", "u11_shared_leaves", 0, ini) != 0;
-    ultra_cfg.enable_t123_stargraph_nav    = GetPrivateProfileIntA("ultra_accel", "t123_stargraph_nav", 0, ini) != 0;
-    ultra_cfg.enable_c2_res_is_visible     = GetPrivateProfileIntA("ultra_accel", "c2_res_is_visible", 0, ini) != 0;
-    ultra_cfg.enable_c5_devirt_expand      = GetPrivateProfileIntA("ultra_accel", "c5_devirt_expand", 0, ini) != 0;
-    ultra_cfg.enable_c7_econ_tbl_simd      = GetPrivateProfileIntA("ultra_accel", "c7_econ_tbl_simd", 1, ini) != 0;
-    ultra_cfg.enable_c8_surveyed_sys_cache = GetPrivateProfileIntA("ultra_accel", "c8_surveyed_sys_cache", 1, ini) != 0;
-    ultra_cfg.enable_c9_micro_suite        = GetPrivateProfileIntA("ultra_accel", "c9_micro_suite", 1, ini) != 0;
-    ultra_cfg.enable_endgame_deep_ultra    = GetPrivateProfileIntA("ultra_accel", "endgame_deep_ultra", 1, ini) != 0;
-    stellaris_ultra::InitUltraAccel(host_base, ultra_cfg);
+    if (!dis_ultra) {
+        stellaris_ultra::UltraAccelConfig ultra_cfg{};
+        ultra_cfg.enable_n4b_opmod_val         = GetPrivateProfileIntA("ultra_accel", "n4b_opmod_val", 1, ini) != 0;
+        ultra_cfg.enable_n5_fleet_order_prog   = GetPrivateProfileIntA("ultra_accel", "n5_fleet_order_prog", 1, ini) != 0;
+        ultra_cfg.enable_n6_pooled_mod_cache   = !dis_modifier && (GetPrivateProfileIntA("ultra_accel", "n6_pooled_mod_cache", 1, ini) != 0);
+        ultra_cfg.enable_n9_diplo_acc          = GetPrivateProfileIntA("ultra_accel", "n9_diplo_acc", 0, ini) != 0;
+        ultra_cfg.enable_n10_dag_and_fleet_mov = GetPrivateProfileIntA("ultra_accel", "n10_dag_and_fleet_mov", 1, ini) != 0;
+        ultra_cfg.enable_n11_cb_and_devirt     = GetPrivateProfileIntA("ultra_accel", "n11_cb_and_devirt", 1, ini) != 0;
+        ultra_cfg.enable_n12b_stargraph_astar  = GetPrivateProfileIntA("ultra_accel", "n12b_stargraph_astar", 0, ini) != 0;
+        ultra_cfg.enable_n14_ethic_and_ship    = GetPrivateProfileIntA("ultra_accel", "n14_ethic_and_ship", 1, ini) != 0;
+        ultra_cfg.enable_n15_hab_and_species   = GetPrivateProfileIntA("ultra_accel", "n15_hab_and_species", 1, ini) != 0;
+        ultra_cfg.enable_n16_micro_batch       = GetPrivateProfileIntA("ultra_accel", "n16_micro_batch", 1, ini) != 0;
+        ultra_cfg.enable_u9_mod_recalc_cache   = !dis_modifier && (GetPrivateProfileIntA("ultra_accel", "u9_mod_recalc_cache", 1, ini) != 0);
+        ultra_cfg.enable_u10_popgroup_suite    = GetPrivateProfileIntA("ultra_accel", "u10_popgroup_suite", 1, ini) != 0;
+        ultra_cfg.enable_u11_shared_leaves     = GetPrivateProfileIntA("ultra_accel", "u11_shared_leaves", 0, ini) != 0;
+        ultra_cfg.enable_t123_stargraph_nav    = GetPrivateProfileIntA("ultra_accel", "t123_stargraph_nav", 0, ini) != 0;
+        ultra_cfg.enable_c2_res_is_visible     = GetPrivateProfileIntA("ultra_accel", "c2_res_is_visible", 0, ini) != 0;
+        ultra_cfg.enable_c5_devirt_expand      = GetPrivateProfileIntA("ultra_accel", "c5_devirt_expand", 0, ini) != 0;
+        ultra_cfg.enable_c7_econ_tbl_simd      = GetPrivateProfileIntA("ultra_accel", "c7_econ_tbl_simd", 1, ini) != 0;
+        ultra_cfg.enable_c8_surveyed_sys_cache = GetPrivateProfileIntA("ultra_accel", "c8_surveyed_sys_cache", 1, ini) != 0;
+        ultra_cfg.enable_c9_micro_suite        = GetPrivateProfileIntA("ultra_accel", "c9_micro_suite", 1, ini) != 0;
+        ultra_cfg.enable_endgame_deep_ultra    = GetPrivateProfileIntA("ultra_accel", "endgame_deep_ultra", 1, ini) != 0;
+        stellaris_ultra::InitUltraAccel(host_base, ultra_cfg);
+    }
 
     // SIMD zlib-ng v2.2.4 drop-in bridge over Stellaris legacy scalar zlib 1.2.8
     uint32_t zng_hooks = 0u;
-    if (GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
+    if (!dis_zlib && GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
         ckit::zng::ZlibTargetAddresses za{};
         if (s.rva_zlib_deflate_init2) za.deflate_init2 = host_base + s.rva_zlib_deflate_init2;
         if (s.rva_zlib_deflate)       za.deflate       = host_base + s.rva_zlib_deflate;
@@ -583,16 +656,19 @@ void InitPlugin(HMODULE hMod) {
         zng_hooks = ckit::zng::InstallZlibNgBridgeHooks(za, zcfg);
     }
 
-    stellaris_bench::BenchConfig b_cfg{};
-    b_cfg.log_bench          = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
-    b_cfg.merkle_oos_locator = GetPrivateProfileIntA("general", "merkle_oos_locator", 0, ini) != 0;
-    b_cfg.auto_exit_days     = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_days", 0, ini));
-    b_cfg.dll_dir        = g_dll_dir;
-    b_cfg.on_first_tick  = &ReclaimStartupVfsOnFirstTick;
-    const bool bench_ok = stellaris_bench::InitDailyBench(host_base, b_cfg, stellaris_frame::NowMs());
+    bool bench_ok = false;
+    if (!dis_bench) {
+        stellaris_bench::BenchConfig b_cfg{};
+        b_cfg.log_bench          = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
+        b_cfg.merkle_oos_locator = GetPrivateProfileIntA("general", "merkle_oos_locator", 0, ini) != 0;
+        b_cfg.auto_exit_days     = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_days", 0, ini));
+        b_cfg.dll_dir        = g_dll_dir;
+        b_cfg.on_first_tick  = &ReclaimStartupVfsOnFirstTick;
+        bench_ok = stellaris_bench::InitDailyBench(host_base, b_cfg, stellaris_frame::NowMs());
+    }
 
     bool rad_guard_ok = false;
-    if (GetPrivateProfileIntA("general", "crash_guard_remove_districts", 1, ini) != 0) {
+    if (!dis_crash_guard && GetPrivateProfileIntA("general", "crash_guard_remove_districts", 1, ini) != 0) {
         rad_guard_ok = InstallRemoveAllDistrictsGuard(host_base, s);
     }
 

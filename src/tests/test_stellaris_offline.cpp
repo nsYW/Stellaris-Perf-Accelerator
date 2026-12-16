@@ -1461,12 +1461,15 @@ void TestLiveBinarySigs(const char* exe_path) {
     CHECK(stellaris_sigs::ResolveStellarisSigsFromBuffer(img.data(), img.size(), false, s),
           "ResolveStellarisSigsFromBuffer failed");
 
-    std::printf("[INFO] Cold 0-RVA solve on %s: %.2f ms (ts=0x%08X, img=0x%X, contracts=%u/%u slept=%u)\n",
+    std::printf("[INFO] Cold 0-RVA solve on %s: %.2f ms (ts=0x%08X, img=0x%X, contracts=%u/%u slept=%u aw_rescued=%u)\n",
                 exe_path, s.solve_ms, s.pe_timestamp, s.pe_size_of_image,
                 s.body_contracts_checked - s.body_contracts_slept,
-                s.body_contracts_checked, s.body_contracts_slept);
+                s.body_contracts_checked, s.body_contracts_slept,
+                s.auto_wildcard_rescued);
     CHECK(s.body_contracts_slept == 0u,
           "Unexpected Stellaris body contract sleep: [%s]", s.body_contract_slept_names);
+    CHECK(s.rva_task_group_wait_fn != 0u && s.near_task_group_wait_fn >= 5u,
+          "CTaskGroup::WaitAll missing (0x%X near=%u)", s.rva_task_group_wait_fn, s.near_task_group_wait_fn);
 
     CHECK(s.iat_heap_alloc != 0u && s.iat_heap_free != 0u && s.iat_heap_realloc != 0u && s.iat_heap_size != 0u,
           "Heap* IAT slots missing");
@@ -4860,6 +4863,217 @@ int main(int argc, char** argv) {
 
         stellaris_sim::VarValUafResetForTest();
         std::printf("[PASS] VarVal Deferred Modifier Link UAF Guard unit tests (live, single/multi null, ABA reuse, external shrink, post-clear 0B reclaim)\n");
+    }
+    // AutoWildcard fallback & OverrideTable (stellaris_overrides.json) resilience unit tests
+    {
+        // Build a valid minimal mapped PE64 image in memory (.text, .pdata, .data)
+        constexpr uint32_t kImgSize   = 0x5000u;
+        constexpr uint32_t kTextVa    = 0x1000u;
+        constexpr uint32_t kTextSz    = 0x2000u;
+        constexpr uint32_t kPdataVa   = 0x3000u;
+        constexpr uint32_t kPdataSz   = 0x1000u;
+        constexpr uint32_t kDataVa    = 0x4000u;
+        constexpr uint32_t kDataSz    = 0x1000u;
+        std::vector<uint8_t> syn(kImgSize, 0u);
+
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(syn.data());
+        dos->e_magic  = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x80;
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(syn.data() + 0x80);
+        nt->Signature                                = IMAGE_NT_SIGNATURE;
+        nt->FileHeader.Machine                       = IMAGE_FILE_MACHINE_AMD64;
+        nt->FileHeader.NumberOfSections              = 3;
+        nt->FileHeader.TimeDateStamp                 = 0x6B12A621u;
+        nt->FileHeader.SizeOfOptionalHeader          = sizeof(IMAGE_OPTIONAL_HEADER64);
+        nt->OptionalHeader.Magic                     = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt->OptionalHeader.ImageBase                 = 0x140000000ULL;
+        nt->OptionalHeader.SectionAlignment          = 0x1000u;
+        nt->OptionalHeader.FileAlignment             = 0x200u;
+        nt->OptionalHeader.SizeOfImage               = kImgSize;
+        nt->OptionalHeader.SizeOfHeaders             = 0x400u;
+        nt->OptionalHeader.NumberOfRvaAndSizes       = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = kPdataVa;
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size           = 36u; // 3 RUNTIME_FUNCTIONs
+
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        std::memcpy(sec[0].Name, ".text", 5);
+        sec[0].Misc.VirtualSize = kTextSz;
+        sec[0].VirtualAddress   = kTextVa;
+        sec[0].SizeOfRawData    = kTextSz;
+        sec[0].PointerToRawData = kTextVa;
+        sec[0].Characteristics  = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+        std::memcpy(sec[1].Name, ".pdata", 6);
+        sec[1].Misc.VirtualSize = kPdataSz;
+        sec[1].VirtualAddress   = kPdataVa;
+        sec[1].SizeOfRawData    = kPdataSz;
+        sec[1].PointerToRawData = kPdataVa;
+        sec[1].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+        std::memcpy(sec[2].Name, ".data", 5);
+        sec[2].Misc.VirtualSize = kDataSz;
+        sec[2].VirtualAddress   = kDataVa;
+        sec[2].SizeOfRawData    = kDataSz;
+        sec[2].PointerToRawData = kDataVa;
+        sec[2].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+
+        // Unique function at RVA 0x1100
+        static constexpr uint8_t kFnUnique[] = {
+            0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u,       // mov [rsp+0x08], rbx
+            0x57u,                                   // push rdi
+            0x48u, 0x83u, 0xECu, 0x30u,              // sub rsp, 0x30
+            0x48u, 0x8Bu, 0x79u, 0x28u,              // mov rdi, [rcx+0x28]
+            0x8Bu, 0x87u, 0x40u, 0x01u, 0x00u, 0x00u,// mov eax, [rdi+0x140]
+            0x48u, 0x8Du, 0x15u, 0x00u, 0x20u, 0x00u, 0x00u, // lea rdx, [rip+0x2000]
+            0x48u, 0x83u, 0xC4u, 0x30u,              // add rsp, 0x30
+            0x5Fu,                                   // pop rdi
+            0xC3u                                    // ret
+        };
+        // Two ambiguous twin functions at 0x1200 and 0x1240 differing ONLY by struct displacements
+        static constexpr uint8_t kFnAmb1[] = {
+            0x48u, 0x89u, 0x74u, 0x24u, 0x10u,       // mov [rsp+0x10], rsi
+            0x48u, 0x8Bu, 0x71u, 0x18u,              // mov rsi, [rcx+0x18]
+            0x8Bu, 0x86u, 0x88u, 0x00u, 0x00u, 0x00u,// mov eax, [rsi+0x88]
+            0x83u, 0xC0u, 0x01u,                     // add eax, 1
+            0xC3u
+        };
+        static constexpr uint8_t kFnAmb2[] = {
+            0x48u, 0x89u, 0x74u, 0x24u, 0x18u,       // mov [rsp+0x18], rsi
+            0x48u, 0x8Bu, 0x71u, 0x20u,              // mov rsi, [rcx+0x20]
+            0x8Bu, 0x86u, 0x90u, 0x00u, 0x00u, 0x00u,// mov eax, [rsi+0x90]
+            0x83u, 0xC0u, 0x01u,                     // add eax, 1
+            0xC3u
+        };
+        std::memcpy(syn.data() + 0x1100u, kFnUnique, sizeof(kFnUnique));
+        std::memcpy(syn.data() + 0x1200u, kFnAmb1, sizeof(kFnAmb1));
+        std::memcpy(syn.data() + 0x1240u, kFnAmb2, sizeof(kFnAmb2));
+
+        // Populate .pdata RUNTIME_FUNCTION entries for all 3 functions
+        struct PdataRec { uint32_t b, e, u; };
+        const PdataRec recs[3] = {
+            {0x1100u, 0x1100u + static_cast<uint32_t>(sizeof(kFnUnique)), 0u},
+            {0x1200u, 0x1200u + static_cast<uint32_t>(sizeof(kFnAmb1)),   0u},
+            {0x1240u, 0x1240u + static_cast<uint32_t>(sizeof(kFnAmb2)),   0u},
+        };
+        std::memcpy(syn.data() + kPdataVa, recs, sizeof(recs));
+
+        sig_engine::PeView syn_pe{};
+        CHECK(syn_pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(syn.data()), false),
+              "Synthetic PeView init failed");
+
+        // 1. AutoWildcard: mutated-displacement pattern rescues unique match, rejects ambiguous twins
+        static constexpr uint8_t kPatMutUnique[] = {
+            0x48u, 0x89u, 0x5Cu, 0x24u, 0x10u,       // disp8 mutated: 0x08 -> 0x10
+            0x57u,
+            0x48u, 0x83u, 0xECu, 0x40u,              // stack frame mutated: 0x30 -> 0x40
+            0x48u, 0x8Bu, 0x79u, 0x30u,              // disp8 mutated: 0x28 -> 0x30
+            0x8Bu, 0x87u, 0x60u, 0x01u, 0x00u, 0x00u,// disp32 mutated: 0x140 -> 0x160
+            0x48u, 0x8Du, 0x15u, 0x99u, 0x24u, 0x00u, 0x00u // rip disp32 mutated
+        };
+        static constexpr uint8_t kPatMutAmb[] = {
+            0x48u, 0x89u, 0x74u, 0x24u, 0x20u,
+            0x48u, 0x8Bu, 0x71u, 0x30u,
+            0x8Bu, 0x86u, 0xA0u, 0x00u, 0x00u, 0x00u,
+            0x83u, 0xC0u, 0x01u,
+            0xC3u
+        };
+        bool used_fb = false;
+        const uint32_t aw_unique = sig_engine::FindUniqueAutoWildcard(
+            syn_pe, kPatMutUnique, sizeof(kPatMutUnique), nullptr, &used_fb,
+            sig_engine::AutoWildcardScanMode::TextExactRva);
+        CHECK(aw_unique == 0x1100u && used_fb,
+              "FindUniqueAutoWildcard failed to rescue mutated unique pattern (got=0x%X fb=%d)",
+              aw_unique, used_fb ? 1 : 0);
+
+        bool used_fb_amb = false;
+        const uint32_t aw_amb = sig_engine::FindUniqueAutoWildcard(
+            syn_pe, kPatMutAmb, sizeof(kPatMutAmb), nullptr, &used_fb_amb,
+            sig_engine::AutoWildcardScanMode::TextExactRva);
+        CHECK(aw_amb == 0u && !used_fb_amb,
+              "FindUniqueAutoWildcard must reject ambiguous pattern (got=0x%X)", aw_amb);
+
+        sig_engine::AutoWildcardBatchItem batch[2]{};
+        batch[0].pat = kPatMutUnique; batch[0].len = sizeof(kPatMutUnique);
+        batch[1].pat = kPatMutAmb;    batch[1].len = sizeof(kPatMutAmb);
+        const size_t batch_rescued = sig_engine::BatchResolveAutoWildcardMisses(
+            syn_pe, batch, 2u, sig_engine::AutoWildcardScanMode::TextExactRva);
+        CHECK(batch_rescued == 1u, "BatchResolveAutoWildcardMisses expected 1 rescued, got %zu", batch_rescued);
+        CHECK(batch[0].hit_count == 1u && batch[0].hit_rva == 0x1100u && batch[0].used_fallback,
+              "BatchResolveAutoWildcardMisses unique item mismatch");
+        CHECK(batch[1].hit_count >= 2u && batch[1].hit_rva == 0u && !batch[1].used_fallback,
+              "BatchResolveAutoWildcardMisses must reject ambiguous item (cnt=%u rva=0x%X)",
+              batch[1].hit_count, batch[1].hit_rva);
+
+        // 2. OverrideTable: PE-fingerprint mismatch rejection + valid sym/off/force_disable application
+        sig_engine::PeFingerprint fp{};
+        CHECK(sig_engine::ComputePeFingerprint(syn_pe, fp, false, nullptr),
+              "ComputePeFingerprint failed on synthetic PE");
+        char hdr_hex[65]{};
+        fp.header_sha256.ToHexLower(hdr_hex);
+        std::string bad_hex(hdr_hex);
+        bad_hex[0] = (bad_hex[0] == '0') ? '1' : '0';
+
+        // 2a. Fingerprint mismatch: wrong size_of_image & wrong sha256 MUST both be rejected
+        const std::string json_bad_size =
+            std::string("{\"size_of_image\": 4096, \"pe_sha256\": \"") + hdr_hex +
+            "\", \"sym_overrides\": {\"task_wait\": \"0x1100\"}}";
+        sig_engine::OverrideTable tbl_bad{};
+        CHECK(!tbl_bad.ParseFromString(json_bad_size.c_str(), json_bad_size.size(), fp, &syn_pe),
+              "OverrideTable must reject mismatched size_of_image");
+
+        const std::string json_bad_sha =
+            std::string("{\"size_of_image\": \"0x5000\", \"pe_sha256\": \"") + bad_hex +
+            "\", \"sym_overrides\": {\"task_wait\": \"0x1100\"}}";
+        CHECK(!tbl_bad.ParseFromString(json_bad_sha.c_str(), json_bad_sha.size(), fp, &syn_pe),
+              "OverrideTable must reject mismatched pe_sha256");
+
+        // 2b. Valid OverrideTable with sym_overrides, off_overrides, force_disable_subsystems & anchor_probes
+        const std::string json_ok =
+            std::string("{\"status\": \"VERIFIED\", \"size_of_image\": \"0x5000\", \"pe_sha256\": \"") + hdr_hex +
+            "\", \"sym_overrides\": {\"task_wait\": \"0x1100\", \"worker_entry\": 0},"
+            " \"off_overrides\": {\"off_task_impl\": \"0x18\", \"off_worker_prio\": 84},"
+            " \"force_disable_subsystems\": [\"threadpool\", \"script_accel\"],"
+            " \"anchor_probes\": [{\"rva\": \"0x1100\", \"bytes\": \"48 89 5C 24 08 57\"}]}";
+        sig_engine::OverrideTable tbl_ok{};
+        CHECK(tbl_ok.ParseFromString(json_ok.c_str(), json_ok.size(), fp, &syn_pe),
+              "OverrideTable failed to parse valid override JSON");
+        CHECK(tbl_ok.matched_pe && tbl_ok.override_hash != 0ULL,
+              "OverrideTable matched_pe/override_hash not populated");
+
+        stellaris_sigs::ResolvedSigs osigs{};
+        osigs.rva_task_wait     = 0x1200u;
+        osigs.near_task_wait    = 0u; // simulate body-contract slept slot rescued by Day-0 override
+        osigs.rva_worker_entry  = 0x1240u;
+        osigs.near_worker_entry = 6u;
+        osigs.off_task_impl     = 0x10u;
+        osigs.off_worker_prio   = 0x4Cu;
+        stellaris_sigs::ApplyOverrideTable(syn_pe, tbl_ok, osigs);
+
+        CHECK(osigs.override_loaded && osigs.override_syms_applied == 2u &&
+              osigs.override_offs_applied == 2u && osigs.override_subsystems_disabled == 2u,
+              "ApplyOverrideTable counts mismatch (loaded=%d syms=%u offs=%u dis=%u)",
+              osigs.override_loaded ? 1 : 0, osigs.override_syms_applied,
+              osigs.override_offs_applied, osigs.override_subsystems_disabled);
+        CHECK(osigs.rva_task_wait == 0x1100u && osigs.near_task_wait >= 5u,
+              "sym_override task_wait not applied/recomputed (rva=0x%X near=%u)",
+              osigs.rva_task_wait, osigs.near_task_wait);
+        CHECK(osigs.rva_worker_entry == 0u && osigs.near_worker_entry == 0u,
+              "sym_override worker_entry=0 did not force-zero hook");
+        CHECK(osigs.off_task_impl == 0x18u && osigs.off_worker_prio == 84u,
+              "off_overrides not applied (impl=0x%X prio=%u)",
+              osigs.off_task_impl, osigs.off_worker_prio);
+        CHECK(stellaris_sigs::IsSubsystemForceDisabled("threadpool") &&
+              stellaris_sigs::IsSubsystemForceDisabled("SCRIPT_ACCEL") &&
+              !stellaris_sigs::IsSubsystemForceDisabled("render"),
+              "IsSubsystemForceDisabled mismatch");
+
+        // Clear global override state after synthetic test
+        sig_engine::OverrideTable empty_tbl{};
+        stellaris_sigs::ApplyOverrideTable(syn_pe, empty_tbl, osigs);
+        CHECK(!stellaris_sigs::IsSubsystemForceDisabled("threadpool"),
+              "Override state failed to clear after test");
+
+        std::printf("[PASS] AutoWildcard fallback (mutated unique rescue + ambiguous reject) & OverrideTable (fingerprint guard, sym/off/force_disable)\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

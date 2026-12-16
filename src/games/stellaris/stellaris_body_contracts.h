@@ -8,6 +8,10 @@
 // Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define STELLARIS_BODY_CONTRACT_SLOTS(X) \
     X("daily_update", rva_daily_update, near_daily_update, 0xEE027CCF34664878ULL, 0x0000000000000000ULL, 0xE1597E12F9A6EAB5ULL, 0x0000000000000000ULL) \
+    X("task_wait", rva_task_wait, near_task_wait, 0x31EB4C308AEAD2D0ULL, 0x0000000000000000ULL, 0xD089FA46851B8A2FULL, 0x0000000000000000ULL) \
+    X("worker_try_pop", rva_worker_try_pop, near_worker_try_pop, 0xC7FB52EDEF1B275FULL, 0x0000000000000000ULL, 0x97E83BACFC45A866ULL, 0x0000000000000000ULL) \
+    X("worker_entry", rva_worker_entry, near_worker_entry, 0xAD6504D3727D5203ULL, 0x0000000000000000ULL, 0x721A2263E8BC479CULL, 0x0000000000000000ULL) \
+    X("task_group_wait_fn", rva_task_group_wait_fn, near_task_group_wait_fn, 0x9297895534B59C1BULL, 0x0000000000000000ULL, 0x56D619F4B0BAF46AULL, 0x0000000000000000ULL) \
     X("task_add_workers", rva_task_add_workers, near_task_add_workers, 0xE081371C936B6599ULL, 0x0000000000000000ULL, 0x6A1508761DF90B49ULL, 0x0000000000000000ULL) \
     X("modifier_get_value", rva_modifier_get_value, near_modifier_get_value, 0x89B3D72A0E490C14ULL, 0x0000000000000000ULL, 0x1481EFAAC934AF78ULL, 0x0000000000000000ULL) \
     X("econ_mod_1e5", rva_econ_mod_1e5, near_econ_mod_1e5, 0x56A076F3B4E70D6CULL, 0x0000000000000000ULL, 0xC9AC073E92DB8C5DULL, 0x0000000000000000ULL) \

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +24,10 @@ namespace {
 
 constexpr uint32_t kCacheMagic   = 0x4C4C5453u; // 'STLL'
 constexpr uint32_t kCacheVersion = 4u;
+
+std::atomic<uint32_t>    g_standalone_aw_rescued{0u};
+std::vector<std::string> g_force_disabled_subsystems;
+std::vector<std::string> g_override_log_lines;
 
 uint64_t ComputeSchemaHash() {
     static constexpr char kTag[] = "stellaris_perf_accel_v110_0rva_parfor_grain_20261215";
@@ -263,7 +268,8 @@ void ForEachImm32PrimaryFn(const sig_engine::PeView& pe, uint32_t imm32, Fn&& cb
 uint32_t FastFindUniqueRaw(const sig_engine::PeView& pe,
                            const uint8_t* pat,
                            const uint8_t* mask,
-                           size_t len) {
+                           size_t len,
+                           bool allow_auto_wildcard = true) {
     if (!pe.text.ptr || !pat || len == 0u) return 0u;
     const uint8_t* const text = pe.text.ptr;
     const uint32_t tv = pe.text.va;
@@ -321,7 +327,17 @@ uint32_t FastFindUniqueRaw(const sig_engine::PeView& pe,
     if (nthreads <= 1u) {
         uint32_t first = 0u, cnt = 0u;
         scan_range(0u, max_start, first, cnt);
-        return (cnt == 1u) ? first : 0u;
+        if (cnt == 1u) return first;
+        if (cnt == 0u && allow_auto_wildcard) {
+            bool used_fb = false;
+            const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
+                pe, pat, len, mask, &used_fb, sig_engine::AutoWildcardScanMode::TextExactRva);
+            if (rescued != 0u && used_fb) {
+                g_standalone_aw_rescued.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return rescued;
+        }
+        return 0u;
     }
 
     std::vector<uint32_t> firsts(nthreads, 0u);
@@ -351,12 +367,24 @@ uint32_t FastFindUniqueRaw(const sig_engine::PeView& pe,
         tot += cnts[t];
         if (cnts[t] > 0u && ans == 0u) ans = firsts[t];
     }
-    return (tot == 1u) ? ans : 0u;
+    if (tot == 1u) return ans;
+    if (tot == 0u && allow_auto_wildcard) {
+        bool used_fb = false;
+        const uint32_t rescued = sig_engine::FindUniqueAutoWildcard(
+            pe, pat, len, mask, &used_fb, sig_engine::AutoWildcardScanMode::TextExactRva);
+        if (rescued != 0u && used_fb) {
+            g_standalone_aw_rescued.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return rescued;
+    }
+    return 0u;
 }
 
 struct ParallelRawAobCache {
     static constexpr uint32_t kNil      = 0xFFFFFFFFu;
     static constexpr uint32_t kUnmasked = 0xFFFFFFFFu;
+
+    uint32_t auto_wildcard_rescued = 0u;
 
     struct Entry {
         uint64_t hash_key    = 0u;
@@ -551,10 +579,44 @@ struct ParallelRawAobCache {
             Entry& e = entries[idx];
             const uint8_t* pb = arena.data() + e.data_off;
             const uint8_t* pm = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
-            const uint32_t r = FastFindUniqueRaw(pe, pb, pm, e.len);
+            const uint32_t r = FastFindUniqueRaw(pe, pb, pm, e.len, false);
             if (r != 0u) {
                 e.first_rva = r;
                 e.hit_count = 1u;
+            }
+        }
+
+        // Pass 2 (zero overhead on unchanged builds): ONLY if Pass 1 left any 0-hit unique
+        // patterns, run sig_engine::BatchResolveAutoWildcardMisses and write rescued unique hits back.
+        std::vector<size_t> miss_indices;
+        std::vector<sig_engine::AutoWildcardBatchItem> miss_items;
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            const Entry& e = entries[i];
+            if (!e.collect_all && e.hit_count == 0u && e.len > 0u) {
+                sig_engine::AutoWildcardBatchItem item{};
+                item.pat           = arena.data() + e.data_off;
+                item.existing_mask = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
+                item.len           = e.len;
+                item.hit_rva       = 0u;
+                item.hit_count     = 0u;
+                item.used_fallback = false;
+                miss_indices.push_back(i);
+                miss_items.push_back(item);
+            }
+        }
+        if (!miss_items.empty()) {
+            const size_t rescued = sig_engine::BatchResolveAutoWildcardMisses(
+                pe, miss_items.data(), miss_items.size(),
+                sig_engine::AutoWildcardScanMode::TextExactRva);
+            if (rescued > 0u) {
+                for (size_t k = 0u; k < miss_items.size(); ++k) {
+                    if (miss_items[k].hit_count == 1u && miss_items[k].hit_rva != 0u) {
+                        Entry& e = entries[miss_indices[k]];
+                        e.first_rva = miss_items[k].hit_rva;
+                        e.hit_count = 1u;
+                        ++auto_wildcard_rescued;
+                    }
+                }
             }
         }
     }
@@ -9257,6 +9319,8 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     out.pe_timestamp     = pe.timestamp;
     out.pe_size_of_image = pe.size_of_image;
     out.pe_checksum      = pe.checksum;
+    out.auto_wildcard_rescued = 0u;
+    g_standalone_aw_rescued.store(0u, std::memory_order_relaxed);
 
     // Build unified RIP-xref + imm32 + call-edge index once in parallel so all
     // string/IAT/caller/imm32 resolvers execute in O(log N).
@@ -9300,11 +9364,13 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
         ResolveExtendedLateCluster(pe, *scratch_out, aob_cache, true);
         aob_cache.ScanParallel(pe);
         ResolveExtendedLateCluster(pe, out, aob_cache, false);
+        out.auto_wildcard_rescued += aob_cache.auto_wildcard_rescued;
     }
     ResolveRemoveAllDistrictsGuard(pe, out);
     ResolveMapIconPruneClones(pe, out);
     ResolveVarValUafGuard(pe, out);
     ResolveParForGrainSites(pe, out);
+    out.auto_wildcard_rescued += g_standalone_aw_rescued.load(std::memory_order_relaxed);
 
     uint32_t off_cnt = 0u;
     if (out.off_task_impl)       ++off_cnt;
@@ -9685,16 +9751,94 @@ bool SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     return out.iat_heap_alloc != 0u;
 }
 
+std::wstring JoinOverridePath(const wchar_t* dir_w) {
+    if (!dir_w || !dir_w[0]) return {};
+    std::wstring path(dir_w);
+    const wchar_t back = path.back();
+    if (back != L'\\' && back != L'/') {
+        path.push_back(L'\\');
+    }
+    path += L"stellaris_overrides.json";
+    return path;
+}
+
+bool FileExistsNonDirW(const wchar_t* path) noexcept {
+    if (!path || !path[0]) return false;
+    const DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+bool TryLoadOverrideTable(const sig_engine::PeView& pe,
+                          const wchar_t* cache_dir_w,
+                          bool is_live_host,
+                          sig_engine::OverrideTable& out_tbl) {
+    out_tbl = sig_engine::OverrideTable{};
+    std::vector<std::wstring> candidates;
+
+    if (is_live_host) {
+        HMODULE self_mod = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&TryLoadOverrideTable),
+                               &self_mod) && self_mod) {
+            wchar_t mod_path[MAX_PATH]{};
+            const DWORD n = GetModuleFileNameW(self_mod, mod_path, MAX_PATH);
+            if (n > 0u && n < MAX_PATH) {
+                wchar_t* sl = wcsrchr(mod_path, L'\\');
+                if (sl) {
+                    *(sl + 1) = L'\0';
+                    candidates.push_back(JoinOverridePath(mod_path));
+                }
+            }
+        }
+    }
+    if (cache_dir_w && cache_dir_w[0]) {
+        std::wstring cpath = JoinOverridePath(cache_dir_w);
+        bool dup = false;
+        for (const auto& existing : candidates) {
+            if (_wcsicmp(existing.c_str(), cpath.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) candidates.push_back(std::move(cpath));
+    }
+
+    for (const auto& cand : candidates) {
+        if (!FileExistsNonDirW(cand.c_str())) continue;
+        sig_engine::PeFingerprint fp{};
+        if (!sig_engine::ComputePeFingerprint(pe, fp, is_live_host, nullptr)) {
+            return false;
+        }
+        if (out_tbl.LoadFromFile(cand.c_str(), fp, &pe)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
                               bool use_disk_cache,
                               const wchar_t* cache_dir_w,
                               ResolvedSigs& out_sigs,
-                              uint8_t body_contract_mode) {
+                              uint8_t body_contract_mode,
+                              bool is_live_host) {
     LARGE_INTEGER freq{}, t0{}, t1{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 
-    const uint64_t schema_hash = ComputeSchemaHash();
+    g_force_disabled_subsystems.clear();
+    g_override_log_lines.clear();
+
+    sig_engine::OverrideTable override_tbl{};
+    const bool has_override = TryLoadOverrideTable(pe, cache_dir_w, is_live_host, override_tbl);
+
+    uint64_t schema_hash = ComputeSchemaHash();
+    if (has_override && override_tbl.matched_pe && override_tbl.override_hash != 0ULL) {
+        schema_hash = sig_engine::Fnv1a64(&override_tbl.override_hash,
+                                          sizeof(override_tbl.override_hash),
+                                          schema_hash);
+    }
     const size_t expected_extra = kExtraBytes;
 
     if (use_disk_cache && cache_dir_w && cache_dir_w[0]) {
@@ -9722,6 +9866,9 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
             out_sigs.pe_checksum      = pe.checksum;
             if (UnpackFromCache(rvas, offs, extra.data(), extra.size(), out_sigs)) {
                 ApplyBodyContracts(pe, out_sigs, body_contract_mode);
+                if (has_override) {
+                    ApplyOverrideTable(pe, override_tbl, out_sigs);
+                }
                 QueryPerformanceCounter(&t1);
                 out_sigs.from_disk_cache = true;
                 out_sigs.solve_ms = (freq.QuadPart > 0)
@@ -9778,6 +9925,9 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
     }
     if (ok) {
         ApplyBodyContracts(pe, out_sigs, body_contract_mode);
+        if (has_override) {
+            ApplyOverrideTable(pe, override_tbl, out_sigs);
+        }
     }
     QueryPerformanceCounter(&t1);
     out_sigs.from_disk_cache = false;
@@ -9789,6 +9939,210 @@ bool ResolveOnPeViewWithCache(sig_engine::PeView& pe,
 
 } // namespace
 
+bool IsSubsystemForceDisabled(const char* name) noexcept {
+    if (!name || !name[0]) return false;
+    for (const auto& s : g_force_disabled_subsystems) {
+        if (_stricmp(s.c_str(), name) == 0) return true;
+    }
+    return false;
+}
+
+size_t GetOverrideAppliedLogCount() noexcept {
+    return g_override_log_lines.size();
+}
+
+const char* GetOverrideAppliedLogLine(size_t idx) noexcept {
+    if (idx >= g_override_log_lines.size()) return nullptr;
+    return g_override_log_lines[idx].c_str();
+}
+
+void ApplyOverrideTable(const sig_engine::PeView& pe,
+                        const sig_engine::OverrideTable& tbl,
+                        ResolvedSigs& out_sigs) {
+    g_force_disabled_subsystems.clear();
+    g_override_log_lines.clear();
+    out_sigs.override_loaded              = false;
+    out_sigs.override_syms_applied        = 0u;
+    out_sigs.override_offs_applied        = 0u;
+    out_sigs.override_subsystems_disabled = 0u;
+    if (!tbl.matched_pe || tbl.Empty()) return;
+
+    out_sigs.override_loaded = true;
+
+    auto push_log = [](const char* line) {
+        if (line && line[0]) g_override_log_lines.emplace_back(line);
+    };
+
+    auto apply_code_slot = [&](const char* short_name,
+                               const char* field_name,
+                               uint32_t& rva_field,
+                               uint8_t* near_field) {
+        uint32_t new_rva = 0u;
+        const char* matched_key = nullptr;
+        if (short_name && tbl.LookupSym(short_name, new_rva)) {
+            matched_key = short_name;
+        } else if (field_name && tbl.LookupSym(field_name, new_rva)) {
+            matched_key = field_name;
+        }
+        if (!matched_key) return;
+
+        if (new_rva != 0u && !pe.IsTextRva(new_rva, 1u)) {
+            char buf[224];
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                        "[OVERRIDE] rejected sym=%s: RVA 0x%X outside .text",
+                        matched_key, new_rva);
+            push_log(buf);
+            return;
+        }
+        const uint32_t old_rva = rva_field;
+        rva_field = new_rva;
+        if (near_field != nullptr) {
+            *near_field = (new_rva != 0u) ? ComputeSafeHookLen(pe, new_rva) : 0u;
+        }
+        ++out_sigs.override_syms_applied;
+        char buf[224];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    "[OVERRIDE] applied sym=%s: 0x%X -> 0x%X",
+                    matched_key, old_rva, new_rva);
+        push_log(buf);
+    };
+
+    auto apply_data_slot = [&](const char* short_name,
+                               const char* field_name,
+                               uint32_t& rva_field) {
+        uint32_t new_rva = 0u;
+        const char* matched_key = nullptr;
+        if (short_name && tbl.LookupSym(short_name, new_rva)) {
+            matched_key = short_name;
+        } else if (field_name && tbl.LookupSym(field_name, new_rva)) {
+            matched_key = field_name;
+        }
+        if (!matched_key) return;
+
+        if (new_rva != 0u && new_rva >= pe.size_of_image) {
+            char buf[224];
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                        "[OVERRIDE] rejected sym=%s: RVA 0x%X >= size_of_image 0x%X",
+                        matched_key, new_rva, pe.size_of_image);
+            push_log(buf);
+            return;
+        }
+        const uint32_t old_rva = rva_field;
+        rva_field = new_rva;
+        ++out_sigs.override_syms_applied;
+        char buf[224];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    "[OVERRIDE] applied sym=%s: 0x%X -> 0x%X",
+                    matched_key, old_rva, new_rva);
+        push_log(buf);
+    };
+
+    if (!tbl.sym_overrides.empty()) {
+#define STELLARIS_APPLY_CONTRACT_SYM(nm, rf, nf, dh1, dh2, bh1, bh2) \
+        apply_code_slot(nm, #rf, out_sigs.rf, &out_sigs.nf);
+        STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_APPLY_CONTRACT_SYM)
+#undef STELLARIS_APPLY_CONTRACT_SYM
+
+        // Additional key executable & helper RVAs outside STELLARIS_BODY_CONTRACT_SLOTS
+        apply_code_slot("swapchain_present", "rva_swapchain_present", out_sigs.rva_swapchain_present, &out_sigs.near_swapchain_present);
+        apply_code_slot("physfs_open_read", "rva_physfs_open_read", out_sigs.rva_physfs_open_read, &out_sigs.near_physfs_open_read);
+        apply_code_slot("physfs_platform_stat", "rva_physfs_platform_stat", out_sigs.rva_physfs_platform_stat, &out_sigs.near_physfs_platform_stat);
+        apply_code_slot("static_mod_find_by_name", "rva_static_mod_find_by_name", out_sigs.rva_static_mod_find_by_name, &out_sigs.near_static_mod_find_name);
+        apply_code_slot("strip_cr_fn", "rva_strip_cr_fn", out_sigs.rva_strip_cr_fn, &out_sigs.near_strip_cr_fn);
+        apply_code_slot("steam_upd_fn", "rva_steam_upd_fn", out_sigs.rva_steam_upd_fn, &out_sigs.near_steam_upd_fn);
+        apply_code_slot("steam_cloud_upd_fn", "rva_steam_cloud_upd_fn", out_sigs.rva_steam_cloud_upd_fn, &out_sigs.near_steam_cloud_upd_fn);
+        apply_code_slot("localq_try_pop", "rva_localq_try_pop", out_sigs.rva_localq_try_pop, nullptr);
+        apply_code_slot("globalq_try_pop", "rva_globalq_try_pop", out_sigs.rva_globalq_try_pop, nullptr);
+        apply_code_slot("worker_loop", "rva_worker_loop", out_sigs.rva_worker_loop, nullptr);
+        apply_code_slot("task_add_worker", "rva_task_add_worker", out_sigs.rva_task_add_worker, nullptr);
+        apply_code_slot("physfs_freeze_config", "rva_physfs_freeze_config", out_sigs.rva_physfs_freeze_config, nullptr);
+        apply_code_slot("physfs_set_buffer", "rva_physfs_set_buffer", out_sigs.rva_physfs_set_buffer, nullptr);
+        apply_code_slot("physfs_file_length", "rva_physfs_file_length", out_sigs.rva_physfs_file_length, nullptr);
+        apply_code_slot("zlib_deflate_init2", "rva_zlib_deflate_init2", out_sigs.rva_zlib_deflate_init2, nullptr);
+        apply_code_slot("zlib_deflate", "rva_zlib_deflate", out_sigs.rva_zlib_deflate, nullptr);
+        apply_code_slot("zlib_deflate_end", "rva_zlib_deflate_end", out_sigs.rva_zlib_deflate_end, nullptr);
+        apply_code_slot("zlib_deflate_reset", "rva_zlib_deflate_reset", out_sigs.rva_zlib_deflate_reset, nullptr);
+        apply_code_slot("zlib_inflate_init2", "rva_zlib_inflate_init2", out_sigs.rva_zlib_inflate_init2, nullptr);
+        apply_code_slot("zlib_inflate_init", "rva_zlib_inflate_init", out_sigs.rva_zlib_inflate_init, nullptr);
+        apply_code_slot("zlib_inflate", "rva_zlib_inflate", out_sigs.rva_zlib_inflate, nullptr);
+        apply_code_slot("zlib_inflate_end", "rva_zlib_inflate_end", out_sigs.rva_zlib_inflate_end, nullptr);
+        apply_code_slot("zlib_inflate_reset", "rva_zlib_inflate_reset", out_sigs.rva_zlib_inflate_reset, nullptr);
+        apply_code_slot("zlib_crc32_little", "rva_zlib_crc32_little", out_sigs.rva_zlib_crc32_little, nullptr);
+        apply_code_slot("parfor_grain_ship_div3", "rva_parfor_grain_ship_div3", out_sigs.rva_parfor_grain_ship_div3, nullptr);
+        apply_code_slot("parfor_grain_ship_mode", "rva_parfor_grain_ship_mode", out_sigs.rva_parfor_grain_ship_mode, nullptr);
+        apply_code_slot("parfor_grain_faction_mode", "rva_parfor_grain_faction_mode", out_sigs.rva_parfor_grain_faction_mode, nullptr);
+        apply_code_slot("parfor_grain_planet_mode", "rva_parfor_grain_planet_mode", out_sigs.rva_parfor_grain_planet_mode, nullptr);
+
+        // Key global data RVAs
+        apply_data_slot("gamestate_ptr", "rva_gamestate_ptr", out_sigs.rva_gamestate_ptr);
+        apply_data_slot("gamerules_ptr", "rva_gamerules_ptr", out_sigs.rva_gamerules_ptr);
+        apply_data_slot("mod_def_db_ptr", "rva_mod_def_db_ptr", out_sigs.rva_mod_def_db_ptr);
+        apply_data_slot("mod_def_db_cnt", "rva_mod_def_db_cnt", out_sigs.rva_mod_def_db_cnt);
+        apply_data_slot("deferred_varval_mod_links_slot", "rva_deferred_varval_mod_links_slot", out_sigs.rva_deferred_varval_mod_links_slot);
+    }
+
+    if (!tbl.off_overrides.empty()) {
+        auto apply_off = [&](const char* name, uint32_t& field) {
+            uint32_t new_val = 0u;
+            if (!tbl.LookupOff(name, new_val)) return;
+            const uint32_t old_val = field;
+            field = new_val;
+            ++out_sigs.override_offs_applied;
+            char buf[224];
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                        "[OVERRIDE] applied off=%s: 0x%X -> 0x%X",
+                        name, old_val, new_val);
+            push_log(buf);
+        };
+#define STELLARIS_APPLY_OFF(f) apply_off(#f, out_sigs.f);
+        STELLARIS_APPLY_OFF(off_task_impl)
+        STELLARIS_APPLY_OFF(off_task_state)
+        STELLARIS_APPLY_OFF(off_worker_prio)
+        STELLARIS_APPLY_OFF(off_lane_scouting)
+        STELLARIS_APPLY_OFF(off_lane_global_hdr)
+        STELLARIS_APPLY_OFF(off_present_vsync)
+        STELLARIS_APPLY_OFF(econ_mod_id_a)
+        STELLARIS_APPLY_OFF(econ_mod_id_b)
+        STELLARIS_APPLY_OFF(off_econ_min_val)
+        STELLARIS_APPLY_OFF(off_econ_flag_a)
+        STELLARIS_APPLY_OFF(off_econ_flag_b)
+        STELLARIS_APPLY_OFF(moddef_skip_tok_a)
+        STELLARIS_APPLY_OFF(moddef_skip_tok_b)
+        STELLARIS_APPLY_OFF(off_physfs_tls_err)
+        STELLARIS_APPLY_OFF(econ_twin_mod_id)
+        STELLARIS_APPLY_OFF(quad_mod_id0)
+        STELLARIS_APPLY_OFF(quad_mod_id1)
+        STELLARIS_APPLY_OFF(quad_mod_id2)
+        STELLARIS_APPLY_OFF(quad_mod_id3)
+        STELLARIS_APPLY_OFF(add_econ_invalid_id)
+        STELLARIS_APPLY_OFF(hab_mod_id)
+        STELLARIS_APPLY_OFF(off_country_hi_delta)
+        STELLARIS_APPLY_OFF(off_ship_alive_vslot)
+        STELLARIS_APPLY_OFF(off_rad_flag)
+        STELLARIS_APPLY_OFF(off_rad_data)
+        STELLARIS_APPLY_OFF(off_rad_count)
+#undef STELLARIS_APPLY_OFF
+
+        uint32_t off_cnt = 0u;
+        if (out_sigs.off_task_impl)       ++off_cnt;
+        if (out_sigs.off_task_state)      ++off_cnt;
+        if (out_sigs.off_worker_prio)     ++off_cnt;
+        if (out_sigs.off_lane_scouting)   ++off_cnt;
+        if (out_sigs.off_lane_global_hdr) ++off_cnt;
+        if (out_sigs.off_present_vsync)   ++off_cnt;
+        out_sigs.struct_offsets_resolved = off_cnt;
+    }
+
+    g_force_disabled_subsystems = tbl.force_disable_subsystems;
+    out_sigs.override_subsystems_disabled = static_cast<uint32_t>(g_force_disabled_subsystems.size());
+    for (const auto& sub : g_force_disabled_subsystems) {
+        char buf[224];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    "[OVERRIDE] force_disable subsystem=%s", sub.c_str());
+        push_log(buf);
+    }
+}
+
 bool ResolveStellarisSigs(uintptr_t host_base,
                           bool use_disk_cache,
                           const wchar_t* cache_dir_w,
@@ -9799,7 +10153,7 @@ bool ResolveStellarisSigs(uintptr_t host_base,
     if (!pe.InitFromMappedImage(host_base, true)) {
         return false;
     }
-    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode);
+    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode, true);
 }
 
 bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
@@ -9815,7 +10169,7 @@ bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
     if (!pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(image_buf), is_mapped_image)) {
         return false;
     }
-    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode);
+    return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode, false);
 }
 
 bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
@@ -9840,10 +10194,10 @@ bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
     fprintf(fp, "// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
     fprintf(fp, "#define STELLARIS_BODY_CONTRACT_SLOTS(X) \\\n");
 
-    struct Row { const char* name; const char* rf; const char* nf; uint32_t rva; uint64_t dh2; uint64_t bh2; };
+    struct Row { const char* name; const char* rf; const char* nf; uint32_t rva; uint64_t dh1; uint64_t dh2; uint64_t bh1; uint64_t bh2; };
     std::vector<Row> rows;
 #define STELLARIS_COLLECT_SLOT(nm, rf, nf, dh1, dh2, bh1, bh2) \
-    rows.push_back(Row{nm, #rf, #nf, s.rf, dh1, bh1});
+    rows.push_back(Row{nm, #rf, #nf, s.rf, dh1, dh2, bh1, bh2});
     STELLARIS_BODY_CONTRACT_SLOTS(STELLARIS_COLLECT_SLOT)
 #undef STELLARIS_COLLECT_SLOT
 
@@ -9851,8 +10205,12 @@ bool DumpStellarisBodyContractsHeader(const uint8_t* image_buf,
         const auto& r = rows[i];
         const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
                              : sig_engine::BodyContractDigest{};
-        const uint64_t sec_dh = (r.dh2 != 0ULL && r.dh2 != d.disp_hash) ? r.dh2 : 0ULL;
-        const uint64_t sec_bh = (r.bh2 != 0ULL && r.bh2 != d.body_hash) ? r.bh2 : 0ULL;
+        const uint64_t sec_dh = (r.dh1 != 0ULL && r.dh1 != d.disp_hash)
+                                    ? r.dh1
+                                    : ((r.dh2 != 0ULL && r.dh2 != d.disp_hash) ? r.dh2 : 0ULL);
+        const uint64_t sec_bh = (r.bh1 != 0ULL && r.bh1 != d.body_hash)
+                                    ? r.bh1
+                                    : ((r.bh2 != 0ULL && r.bh2 != d.body_hash) ? r.bh2 : 0ULL);
         const char* cont = (i + 1u < rows.size()) ? " \\" : "";
         fprintf(fp, "    X(\"%s\", %s, %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
                 r.name, r.rf, r.nf,

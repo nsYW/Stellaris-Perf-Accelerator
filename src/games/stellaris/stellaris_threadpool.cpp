@@ -26,11 +26,11 @@ namespace {
 ThreadPoolConfig g_cfg{};
 uint32_t         g_log_ch = eng::log::kInvalidChannel;
 
-uint32_t g_off_task_impl      = 0x10u;
-uint32_t g_off_task_state     = 0x4Cu;
-uint32_t g_off_worker_prio    = 0x4Cu;
-uint32_t g_off_lane_scouting  = 0xC0u;
-uint32_t g_off_lane_global    = 0x2D8u;
+uint32_t g_off_task_impl      = 0u;
+uint32_t g_off_task_state     = 0u;
+uint32_t g_off_worker_prio    = 0u;
+uint32_t g_off_lane_scouting  = 0u;
+uint32_t g_off_lane_global    = 0u;
 
 using FnTaskWait         = void(__fastcall*)(const void* task);
 using FnTaskGroupWaitAll = void(__fastcall*)(uint8_t* group);
@@ -732,11 +732,28 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     g_log_ch = log_ch;
 
     const auto& s = stellaris_sigs::g_sigs;
-    if (s.off_task_impl)       g_off_task_impl     = s.off_task_impl;
-    if (s.off_task_state)      g_off_task_state    = s.off_task_state;
-    if (s.off_worker_prio)     g_off_worker_prio   = s.off_worker_prio;
-    if (s.off_lane_scouting)   g_off_lane_scouting = s.off_lane_scouting;
-    if (s.off_lane_global_hdr) g_off_lane_global   = s.off_lane_global_hdr;
+    g_off_task_impl     = s.off_task_impl;
+    g_off_task_state    = s.off_task_state;
+    g_off_worker_prio   = s.off_worker_prio;
+    g_off_lane_scouting = s.off_lane_scouting;
+    g_off_lane_global   = s.off_lane_global_hdr;
+
+    g_wait_hooked        = false;
+    g_scout_hooked       = false;
+    g_fast_pop_enabled   = false;
+    g_wake_fn_hooked     = false;
+    g_worker_hooked      = false;
+    g_add_workers_hooked = false;
+
+    auto log_skip_offset = [&](const char* hook_name, const char* missing_desc) {
+        if (g_log_ch != eng::log::kInvalidChannel) {
+            char buf[224];
+            _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                        "[THREADPOOL] skip %s: missing dynamic offset (%s)",
+                        hook_name, missing_desc);
+            eng::log::AppendLine(g_log_ch, buf);
+        }
+    };
 
     const auto& topo = eng::os::GetTopologyInfo();
     if (topo.perf_cpu_set_count >= 4u) {
@@ -754,46 +771,54 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     bool any_ok = false;
 
     if (cfg.task_wait_backoff && s.rva_task_wait && s.near_task_wait >= 5u) {
-        const uintptr_t addr = host_base + s.rva_task_wait;
-        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
-        void* orig = nullptr;
-        if (eng::patch::InstallInlineAuto("STELLARIS_CTask_Wait",
-                                          addr, s.near_task_wait, abs_len ? abs_len : 14u,
-                                          reinterpret_cast<void*>(&DetourTaskWait), &orig)) {
-            g_orig_task_wait = reinterpret_cast<FnTaskWait>(orig);
-            g_wait_hooked = true;
-            any_ok = true;
-        }
-        if (s.rva_task_group_wait_fn && s.near_task_group_wait_fn >= 5u) {
-            const uintptr_t tg_addr = host_base + s.rva_task_group_wait_fn;
-            if (DecodeTaskGroupWaitHelpers(tg_addr, addr)) {
-                const size_t tg_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(tg_addr), 24u, 14u);
-                void* tg_orig = nullptr;
-                if (eng::patch::InstallInlineAuto("STELLARIS_CTaskGroup_WaitAll",
-                                                  tg_addr, s.near_task_group_wait_fn, tg_abs ? tg_abs : 14u,
-                                                  reinterpret_cast<void*>(&DetourTaskGroupWaitAll), &tg_orig)) {
-                    g_orig_task_group_wait   = reinterpret_cast<FnTaskGroupWaitAll>(tg_orig);
-                    any_ok = true;
+        if (g_off_task_impl == 0u || g_off_task_state == 0u) {
+            log_skip_offset("CTask::Wait/CTaskGroup::WaitAll", "off_task_impl/off_task_state");
+        } else {
+            const uintptr_t addr = host_base + s.rva_task_wait;
+            const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
+            void* orig = nullptr;
+            if (eng::patch::InstallInlineAuto("STELLARIS_CTask_Wait",
+                                              addr, s.near_task_wait, abs_len ? abs_len : 14u,
+                                              reinterpret_cast<void*>(&DetourTaskWait), &orig)) {
+                g_orig_task_wait = reinterpret_cast<FnTaskWait>(orig);
+                g_wait_hooked = true;
+                any_ok = true;
+            }
+            if (s.rva_task_group_wait_fn && s.near_task_group_wait_fn >= 5u) {
+                const uintptr_t tg_addr = host_base + s.rva_task_group_wait_fn;
+                if (DecodeTaskGroupWaitHelpers(tg_addr, addr)) {
+                    const size_t tg_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(tg_addr), 24u, 14u);
+                    void* tg_orig = nullptr;
+                    if (eng::patch::InstallInlineAuto("STELLARIS_CTaskGroup_WaitAll",
+                                                      tg_addr, s.near_task_group_wait_fn, tg_abs ? tg_abs : 14u,
+                                                      reinterpret_cast<void*>(&DetourTaskGroupWaitAll), &tg_orig)) {
+                        g_orig_task_group_wait   = reinterpret_cast<FnTaskGroupWaitAll>(tg_orig);
+                        any_ok = true;
+                    }
                 }
             }
         }
     }
 
     if (cfg.worker_scout_yield && s.rva_worker_try_pop && s.near_worker_try_pop >= 5u) {
-        if (s.rva_localq_try_pop && s.rva_worker_wake) {
-            g_fn_localq_try_pop  = reinterpret_cast<FnQueueTryPop>(host_base + s.rva_localq_try_pop);
-            g_fn_worker_wake     = reinterpret_cast<FnWorkerWake>(host_base + s.rva_worker_wake);
-            g_fast_pop_enabled   = true;
-        }
-        const uintptr_t addr = host_base + s.rva_worker_try_pop;
-        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
-        void* orig = nullptr;
-        if (eng::patch::InstallInlineAuto("STELLARIS_TryPopOrSleep",
-                                          addr, s.near_worker_try_pop, abs_len ? abs_len : 14u,
-                                          reinterpret_cast<void*>(&DetourWorkerTryPop), &orig)) {
-            g_orig_try_pop = reinterpret_cast<FnWorkerTryPop>(orig);
-            g_scout_hooked = true;
-            any_ok = true;
+        if (g_off_worker_prio == 0u || g_off_lane_scouting == 0u || g_off_lane_global == 0u) {
+            log_skip_offset("TryPopOrSleep", "off_worker_prio/off_lane_scouting/off_lane_global_hdr");
+        } else {
+            if (s.rva_localq_try_pop && s.rva_worker_wake) {
+                g_fn_localq_try_pop  = reinterpret_cast<FnQueueTryPop>(host_base + s.rva_localq_try_pop);
+                g_fn_worker_wake     = reinterpret_cast<FnWorkerWake>(host_base + s.rva_worker_wake);
+                g_fast_pop_enabled   = true;
+            }
+            const uintptr_t addr = host_base + s.rva_worker_try_pop;
+            const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
+            void* orig = nullptr;
+            if (eng::patch::InstallInlineAuto("STELLARIS_TryPopOrSleep",
+                                              addr, s.near_worker_try_pop, abs_len ? abs_len : 14u,
+                                              reinterpret_cast<void*>(&DetourWorkerTryPop), &orig)) {
+                g_orig_try_pop = reinterpret_cast<FnWorkerTryPop>(orig);
+                g_scout_hooked = true;
+                any_ok = true;
+            }
         }
     }
 
@@ -814,15 +839,19 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     // worker tasks push local-deque children without calling WorkerWake and rely on a peer scout.
 
     if (cfg.pin_hybrid_cores && s.rva_worker_entry && s.near_worker_entry >= 5u) {
-        const uintptr_t addr = host_base + s.rva_worker_entry;
-        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
-        void* orig = nullptr;
-        if (eng::patch::InstallInlineAuto("STELLARIS_WorkerEntry",
-                                          addr, s.near_worker_entry, abs_len ? abs_len : 14u,
-                                          reinterpret_cast<void*>(&DetourWorkerEntry), &orig)) {
-            g_orig_worker_entry = reinterpret_cast<FnWorkerEntry>(orig);
-            g_worker_hooked = true;
-            any_ok = true;
+        if (g_off_worker_prio == 0u) {
+            log_skip_offset("WorkerEntry", "off_worker_prio");
+        } else {
+            const uintptr_t addr = host_base + s.rva_worker_entry;
+            const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
+            void* orig = nullptr;
+            if (eng::patch::InstallInlineAuto("STELLARIS_WorkerEntry",
+                                              addr, s.near_worker_entry, abs_len ? abs_len : 14u,
+                                              reinterpret_cast<void*>(&DetourWorkerEntry), &orig)) {
+                g_orig_worker_entry = reinterpret_cast<FnWorkerEntry>(orig);
+                g_worker_hooked = true;
+                any_ok = true;
+            }
         }
     }
 
