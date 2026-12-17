@@ -1055,6 +1055,13 @@ uintptr_t TraceScopeBstCase(uintptr_t fn_base, size_t fn_size, uintptr_t bst_sta
             ip += 10u;
             continue;
         }
+        if (p[0] == 0xBAu) {
+            uint32_t imm32 = 0u;
+            std::memcpy(&imm32, p + 1u, 4u);
+            rdx_imm = static_cast<uint64_t>(imm32);
+            ip += 5u;
+            continue;
+        }
         if (p[0] == 0x48u && ((p[1] == 0x3Bu && p[2] == 0xC2u) || (p[1] == 0x39u && p[2] == 0xD0u))) {
             cf = (rax < rdx_imm);
             zf = (rax == rdx_imm);
@@ -1136,8 +1143,22 @@ uintptr_t TraceScopeBstCase(uintptr_t fn_base, size_t fn_size, uintptr_t bst_sta
     return 0u;
 }
 
+bool IsBstDispatchHead(const uint8_t* p) noexcept {
+    if (!p) return true;
+    if (p[0] == 0xBAu) return true;
+    if (p[0] == 0x48u && (p[1] == 0xBAu || p[1] == 0x3Du || p[1] == 0x2Du)) return true;
+    if (p[0] == 0x48u && p[1] == 0x83u && (p[2] == 0xF8u || p[2] == 0xE8u)) return true;
+    if (p[0] == 0x48u && ((p[1] == 0x3Bu && p[2] == 0xC2u) ||
+                          (p[1] == 0x39u && p[2] == 0xD0u) ||
+                          (p[1] == 0x85u && p[2] == 0xC0u))) {
+        return true;
+    }
+    if ((p[0] == 0x41u || p[0] == 0x49u) && p[1] >= 0xB8u && p[1] <= 0xBFu) return true;
+    if (p[0] == 0x49u && p[1] == 0x3Bu && p[2] >= 0xC0u && p[2] <= 0xC7u) return true;
+    return false;
+}
+
 uint32_t InstallGetOwnerJumpTable(uintptr_t fn_va) {
-    // 0x0042A160 (16B): sub rsp, 0x28; mov rax, [rcx+8]; test al, 0x0A; je bst_start
     uint8_t orig[16]{};
     if (!perf_hook::SafeReadBytes(fn_va, orig, sizeof(orig))) return 0u;
     if (orig[0] != 0x48u || orig[1] != 0x83u || orig[2] != 0xECu || orig[3] != 0x28u ||
@@ -1154,6 +1175,10 @@ uint32_t InstallGetOwnerJumpTable(uintptr_t fn_va) {
     uint32_t valid_cases = 0u;
     uintptr_t default_va = TraceScopeBstCase(fn_va, kFnScanSz, bst_va, 0ULL);
     if (!default_va) return 0u;
+    uint8_t head[4]{};
+    if (!perf_hook::SafeReadBytes(default_va, head, sizeof(head)) || IsBstDispatchHead(head)) {
+        return 0u;
+    }
 
     for (uint32_t bit = 0u; bit < 64u; ++bit) {
         if (bit == 1u || bit == 3u) {
@@ -1163,6 +1188,9 @@ uint32_t InstallGetOwnerJumpTable(uintptr_t fn_va) {
         }
         const uintptr_t tgt = TraceScopeBstCase(fn_va, kFnScanSz, bst_va, 1ULL << bit);
         if (!tgt) return 0u;
+        if (!perf_hook::SafeReadBytes(tgt, head, sizeof(head)) || IsBstDispatchHead(head)) {
+            return 0u;
+        }
         g_getowner_lut[bit] = tgt;
         if (tgt != default_va) ++valid_cases;
     }
@@ -2143,6 +2171,14 @@ SimDeepAccelStats GetSimDeepAccelStats() noexcept {
     out.g5_gui_batch_dels   = g_gui_batch_del_hits.load(std::memory_order_relaxed);
     out.g6_timer_o1_unlinks = g_timer_o1_unlinks.load(std::memory_order_relaxed);
     return out;
+}
+
+uintptr_t TraceScopeBstCaseForTest(uintptr_t fn_base, size_t fn_size, uintptr_t bst_start_va, uint64_t init_rax) noexcept {
+    return TraceScopeBstCase(fn_base, fn_size, bst_start_va, init_rax);
+}
+
+bool IsScopeBstDispatchOpcode(const uint8_t* bytes4) noexcept {
+    return IsBstDispatchHead(bytes4);
 }
 
 } // namespace stellaris_sim_deep

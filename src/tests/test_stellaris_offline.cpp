@@ -1953,6 +1953,33 @@ void TestLiveBinarySigs(const char* exe_path) {
           "D8/D9/U1/U2 anchors missing (go=0x%X a2e=0x%X loc=0x%X/0x%X gui=0x%X)",
           s.rva_event_scope_getowner_fn, s.rva_arr2e_clear_fn,
           s.rva_loc_db_find_fn, s.rva_loc_str_arena_ptr, s.rva_gui_find_child_fn);
+    if (s.rva_event_scope_getowner_fn != 0u && s.rva_event_scope_getowner_fn + 0x800u <= img.size()) {
+        const uintptr_t fn_base = reinterpret_cast<uintptr_t>(img.data() + s.rva_event_scope_getowner_fn);
+        const uint8_t* fn_bytes = img.data() + s.rva_event_scope_getowner_fn;
+        int32_t bst_rel = 0;
+        std::memcpy(&bst_rel, fn_bytes + 12u, 4u);
+        const uintptr_t bst_va = static_cast<uintptr_t>(static_cast<int64_t>(fn_base + 16u) + bst_rel);
+        const uintptr_t def_va = stellaris_sim_deep::TraceScopeBstCaseForTest(fn_base, 0x800u, bst_va, 0ULL);
+        CHECK(def_va != 0u && !stellaris_sim_deep::IsScopeBstDispatchOpcode(reinterpret_cast<const uint8_t*>(def_va)),
+              "GetOwner LUT default_va invalid (0x%llX)", static_cast<unsigned long long>(def_va));
+        uint32_t non_def = 0u;
+        uintptr_t bit31_va = 0u;
+        for (uint32_t bit = 0u; bit < 64u; ++bit) {
+            if (bit == 1u || bit == 3u) { ++non_def; continue; }
+            const uintptr_t tgt = stellaris_sim_deep::TraceScopeBstCaseForTest(fn_base, 0x800u, bst_va, 1ULL << bit);
+            CHECK(tgt != 0u && !stellaris_sim_deep::IsScopeBstDispatchOpcode(reinterpret_cast<const uint8_t*>(tgt)),
+                  "GetOwner LUT bit %u landed on BST dispatch opcode (rva=0x%X)",
+                  bit, static_cast<uint32_t>(tgt - reinterpret_cast<uintptr_t>(img.data())));
+            if (tgt != def_va) ++non_def;
+            if (bit == 31u) bit31_va = tgt;
+        }
+        CHECK(non_def >= 20u && bit31_va != 0u && bit31_va != def_va &&
+              *reinterpret_cast<const uint8_t*>(bit31_va) == 0xE8u,
+              "GetOwner LUT AstralRift bit 31 check failed (non_def=%u bit31_rva=0x%X op=0x%02X)",
+              non_def,
+              bit31_va ? static_cast<uint32_t>(bit31_va - reinterpret_cast<uintptr_t>(img.data())) : 0u,
+              bit31_va ? *reinterpret_cast<const uint8_t*>(bit31_va) : 0u);
+    }
     CHECK(s.near_writer_key_eq_fn >= 5u && s.rva_toktable_rebuild_fn != 0u &&
           s.rva_writer_str_tok_fn != 0u && s.near_writer_str_tok_fn >= 5u &&
           s.rva_reader_get_int_fn != 0u && s.near_reader_get_int_fn >= 5u &&
@@ -5093,6 +5120,36 @@ int main(int argc, char** argv) {
               "Override state failed to clear after test");
 
         std::printf("[PASS] AutoWildcard fallback (mutated unique rescue + ambiguous reject) & OverrideTable (fingerprint guard, sym/off/force_disable)\n");
+    }
+    {
+        uint8_t syn_bst[64]{};
+        std::memset(syn_bst, 0xC3, sizeof(syn_bst));
+        static constexpr uint8_t kCode[] = {
+            0xBAu, 0x00u, 0x00u, 0x00u, 0x80u,
+            0x48u, 0x3Bu, 0xC2u,
+            0x0Fu, 0x85u, 0x06u, 0x00u, 0x00u, 0x00u,
+            0xE8u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0xC3u,
+            0x31u, 0xC0u, 0xC3u
+        };
+        std::memcpy(syn_bst, kCode, sizeof(kCode));
+        const uintptr_t base = reinterpret_cast<uintptr_t>(syn_bst);
+        const uintptr_t hit31 = stellaris_sim_deep::TraceScopeBstCaseForTest(base, sizeof(syn_bst), base, 1ULL << 31u);
+        const uintptr_t miss30 = stellaris_sim_deep::TraceScopeBstCaseForTest(base, sizeof(syn_bst), base, 1ULL << 30u);
+        CHECK(hit31 == base + 14u && *reinterpret_cast<const uint8_t*>(hit31) == 0xE8u,
+              "TraceScopeBstCase failed on 0xBA mov edx, 0x80000000 (hit31=+0x%llX)",
+              static_cast<unsigned long long>(hit31 - base));
+        CHECK(miss30 == base + 20u && *reinterpret_cast<const uint8_t*>(miss30) == 0x31u,
+              "TraceScopeBstCase failed on bit 30 miss branch (miss30=+0x%llX)",
+              static_cast<unsigned long long>(miss30 - base));
+        static constexpr uint8_t kBadBa[4]  = {0xBAu, 0x00u, 0x00u, 0x00u};
+        static constexpr uint8_t kBadCmp[4] = {0x48u, 0x3Bu, 0xC2u, 0x00u};
+        static constexpr uint8_t kGoodCall[4] = {0xE8u, 0x11u, 0x22u, 0x33u};
+        CHECK(stellaris_sim_deep::IsScopeBstDispatchOpcode(kBadBa) &&
+              stellaris_sim_deep::IsScopeBstDispatchOpcode(kBadCmp) &&
+              !stellaris_sim_deep::IsScopeBstDispatchOpcode(kGoodCall),
+              "IsScopeBstDispatchOpcode unit check failed");
+        std::printf("[PASS] CEventScope::GetOwner BST 0xBA (AstralRift bit 31) & post-trace safety guard verified\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

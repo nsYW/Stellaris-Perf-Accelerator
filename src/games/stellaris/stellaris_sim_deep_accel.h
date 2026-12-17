@@ -49,8 +49,10 @@ struct MagicDivS64 {
     uint8_t  add_ind = 0;
 };
 
-void    BuildMagicDivS64(int64_t d, MagicDivS64& out) noexcept;
-int64_t ApplyMagicDivS64(int64_t n, const MagicDivS64& m) noexcept;
-uint32_t ComputeEventScopeSeedHash(uint32_t seed) noexcept;
+void      BuildMagicDivS64(int64_t d, MagicDivS64& out) noexcept;
+int64_t   ApplyMagicDivS64(int64_t n, const MagicDivS64& m) noexcept;
+uint32_t  ComputeEventScopeSeedHash(uint32_t seed) noexcept;
+uintptr_t TraceScopeBstCaseForTest(uintptr_t fn_base, size_t fn_size, uintptr_t bst_start_va, uint64_t init_rax) noexcept;
+bool      IsScopeBstDispatchOpcode(const uint8_t* bytes4) noexcept;
 
 } // namespace stellaris_sim_deep
