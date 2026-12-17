@@ -14,6 +14,7 @@
 #include "stellaris_sim_accel.h"
 
 #include "alt_landmark_astar.h"
+#include "block_cut_tree.h"
 #include "supernode_bitset_conn.h"
 #include "flat_dary_heap.h"
 #include "gen_hash_set.h"
@@ -2726,6 +2727,202 @@ struct StarGraphTopoSnap {
     algo_core::AltLandmarks<static_cast<uint32_t>(kSgNumLandmarks)> alt;
     algo_core::SupernodeBitsetConnectivity                          bitset_conn;
     algo_core::PrunedLandmarkLabeling2Hop                           pll;
+    algo_core::BlockCutTree<8>                                      bct;
+    algo_core::BlockCutTree<8>::ArtBitMask                          bypassable_art_mask{};
+    std::vector<int32_t>                                            full_comp_id;
+    std::vector<uint8_t>                                            star_has_bypass;
+    std::vector<int32_t>                                            safe_art_vertices;
+    bool                                                            has_any_bypass = false;
+    bool                                                            bct_ready      = false;
+
+    void BuildBctFromTopology() noexcept {
+        bct.Clear();
+        bypassable_art_mask.Clear();
+        full_comp_id.clear();
+        star_has_bypass.clear();
+        safe_art_vertices.clear();
+        has_any_bypass = false;
+        bct_ready      = false;
+
+        const int32_t n = num_stars;
+        if (n <= 0 || hl_off.size() < static_cast<size_t>(n) + 1u) return;
+
+        std::vector<std::vector<int32_t>> uadj(static_cast<size_t>(n));
+        for (int32_t u = 0; u < n; ++u) {
+            const int32_t eb = hl_off[static_cast<size_t>(u)];
+            const int32_t ee = hl_off[static_cast<size_t>(u) + 1u];
+            for (int32_t e = eb; e < ee; ++e) {
+                const int32_t v = static_cast<int32_t>(hl_dst[static_cast<size_t>(e)]);
+                if (v < 0 || v >= n || v == u) continue;
+                uadj[static_cast<size_t>(u)].push_back(v);
+                uadj[static_cast<size_t>(v)].push_back(u);
+            }
+        }
+        std::vector<int32_t> u_off(static_cast<size_t>(n) + 1u, 0);
+        std::vector<int32_t> u_dst;
+        u_dst.reserve(hl_dst.size() * 2u + 16u);
+        for (int32_t u = 0; u < n; ++u) {
+            auto& adj = uadj[static_cast<size_t>(u)];
+            if (adj.size() > 1u) {
+                std::sort(adj.begin(), adj.end());
+                adj.erase(std::unique(adj.begin(), adj.end()), adj.end());
+            }
+            u_off[static_cast<size_t>(u)] = static_cast<int32_t>(u_dst.size());
+            for (int32_t v : adj) u_dst.push_back(v);
+        }
+        u_off[static_cast<size_t>(n)] = static_cast<int32_t>(u_dst.size());
+
+        bct.Build(n, u_off.data(), u_dst.empty() ? nullptr : u_dst.data());
+        if (bct.NumNodes() != n) return;
+
+        const int32_t n_comp = bct.NumComponents();
+        std::vector<int32_t> comp_parent(static_cast<size_t>(n_comp));
+        for (int32_t c = 0; c < n_comp; ++c) comp_parent[static_cast<size_t>(c)] = c;
+
+        auto uf_find = [&](int32_t x) noexcept -> int32_t {
+            int32_t r = x;
+            while (comp_parent[static_cast<size_t>(r)] != r) r = comp_parent[static_cast<size_t>(r)];
+            while (comp_parent[static_cast<size_t>(x)] != r) {
+                const int32_t nxt = comp_parent[static_cast<size_t>(x)];
+                comp_parent[static_cast<size_t>(x)] = r;
+                x = nxt;
+            }
+            return r;
+        };
+        auto uf_union = [&](int32_t a, int32_t b) noexcept {
+            if (a < 0 || a >= n_comp || b < 0 || b >= n_comp) return;
+            const int32_t ra = uf_find(a);
+            const int32_t rb = uf_find(b);
+            if (ra != rb) {
+                if (ra < rb) comp_parent[static_cast<size_t>(rb)] = ra;
+                else         comp_parent[static_cast<size_t>(ra)] = rb;
+            }
+        };
+
+        star_has_bypass.assign(static_cast<size_t>(n), 0u);
+        for (int32_t h = 0; h < num_hubs; ++h) {
+            const auto& mems = hub_members[h];
+            if (mems.size() < 2u) continue;
+            int32_t first_comp = -1;
+            int32_t valid_cnt  = 0;
+            for (const auto& m : mems) {
+                const int32_t s = static_cast<int32_t>(m.star_id);
+                if (s < 0 || s >= n) continue;
+                ++valid_cnt;
+                if (first_comp < 0) first_comp = bct.CompId(s);
+            }
+            if (valid_cnt < 2) continue;
+            has_any_bypass = true;
+            for (const auto& m : mems) {
+                const int32_t s = static_cast<int32_t>(m.star_id);
+                if (s < 0 || s >= n) continue;
+                star_has_bypass[static_cast<size_t>(s)] = 1u;
+                uf_union(first_comp, bct.CompId(s));
+            }
+        }
+        if (dir_bp_off.size() >= static_cast<size_t>(n) + 1u) {
+            for (int32_t u = 0; u < n; ++u) {
+                const int32_t eb = dir_bp_off[static_cast<size_t>(u)];
+                const int32_t ee = dir_bp_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const int32_t v = static_cast<int32_t>(dir_bypasses[static_cast<size_t>(e)].dst_star_id);
+                    if (v < 0 || v >= n || v == u) continue;
+                    has_any_bypass = true;
+                    star_has_bypass[static_cast<size_t>(u)] = 1u;
+                    star_has_bypass[static_cast<size_t>(v)] = 1u;
+                    uf_union(bct.CompId(u), bct.CompId(v));
+                }
+            }
+        }
+
+        full_comp_id.resize(static_cast<size_t>(n));
+        for (int32_t u = 0; u < n; ++u) {
+            full_comp_id[static_cast<size_t>(u)] = uf_find(bct.CompId(u));
+        }
+
+        if (has_any_bypass) {
+            std::vector<int32_t> comp_first_bp(static_cast<size_t>(n_comp), -1);
+            for (int32_t u = 0; u < n; ++u) {
+                if (star_has_bypass[static_cast<size_t>(u)] == 0u) continue;
+                const int32_t c = bct.CompId(u);
+                if (c < 0 || c >= n_comp) continue;
+                if (comp_first_bp[static_cast<size_t>(c)] < 0) {
+                    comp_first_bp[static_cast<size_t>(c)] = u;
+                } else {
+                    const auto m = bct.MandatoryArtMaskInclusive(comp_first_bp[static_cast<size_t>(c)], u);
+                    for (size_t w = 0u; w < 8u; ++w) {
+                        bypassable_art_mask.words[w] |= m.words[w];
+                    }
+                }
+            }
+        }
+
+        const int32_t n_art = bct.NumArticulations();
+        const int32_t cap_art = (n_art < static_cast<int32_t>(algo_core::BlockCutTree<8>::kMaxArtBits))
+            ? n_art
+            : static_cast<int32_t>(algo_core::BlockCutTree<8>::kMaxArtBits);
+        safe_art_vertices.reserve(static_cast<size_t>(cap_art));
+        for (int32_t aid = 0; aid < cap_art; ++aid) {
+            if (!bypassable_art_mask.Test(static_cast<uint32_t>(aid))) {
+                safe_art_vertices.push_back(bct.ArtVertex(aid));
+            }
+        }
+        bct_ready = true;
+    }
+
+    __forceinline algo_core::BlockCutTree<8>::ArtBitMask MandatorySafeArtMask(int32_t src, int32_t dst) const noexcept {
+        algo_core::BlockCutTree<8>::ArtBitMask req{};
+        if (!bct_ready || src < 0 || src >= num_stars || dst < 0 || dst >= num_stars || src == dst) {
+            return req;
+        }
+        if (!bct.SameComponent(src, dst)) return req;
+        req = bct.MandatoryArtMask(src, dst);
+        if (has_any_bypass) {
+            for (size_t w = 0u; w < 8u; ++w) {
+                req.words[w] &= ~bypassable_art_mask.words[w];
+            }
+        }
+        return req;
+    }
+
+    __forceinline algo_core::BlockCutTree<8>::ArtBitMask BuildBlockedArtMaskFromPassable(
+        const uint8_t* passable) const noexcept {
+        algo_core::BlockCutTree<8>::ArtBitMask mask{};
+        if (!bct_ready || !passable) return mask;
+        for (int32_t v : safe_art_vertices) {
+            if (passable[static_cast<size_t>(v)] == 0u) {
+                const int32_t aid = bct.ArtId(v);
+                if (aid >= 0 && static_cast<size_t>(aid) < algo_core::BlockCutTree<8>::kMaxArtBits) {
+                    mask.Set(static_cast<uint32_t>(aid));
+                }
+            }
+        }
+        return mask;
+    }
+
+    __forceinline bool IsBctProvablyUnreachable(
+        int32_t src,
+        int32_t dst,
+        const algo_core::BlockCutTree<8>::ArtBitMask& blocked_art_mask) const noexcept {
+        if (!bct_ready || src < 0 || src >= num_stars || dst < 0 || dst >= num_stars) {
+            return false;
+        }
+        if (src == dst) return false;
+        if (full_comp_id[static_cast<size_t>(src)] != full_comp_id[static_cast<size_t>(dst)]) {
+            return true;
+        }
+        if (!bct.SameComponent(src, dst)) {
+            return false;
+        }
+        if (!has_any_bypass) {
+            return bct.IsSeparatedByBlockedArts(src, dst, blocked_art_mask, false);
+        }
+        algo_core::BlockCutTree<8>::ArtBitMask safe_mask = blocked_art_mask;
+        for (size_t w = 0u; w < 8u; ++w) {
+            safe_mask.words[w] &= ~bypassable_art_mask.words[w];
+        }
+        return bct.IsSeparatedByBlockedArts(src, dst, safe_mask, false);
+    }
 
     __forceinline int64_t AltHeuristic(int32_t u, int32_t goal) const noexcept {
         int64_t h = alt.ComputeLowerBound(u, goal);
@@ -3046,6 +3243,7 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
     } else {
         snap->bitset_conn.Clear();
     }
+    snap->BuildBctFromTopology();
 
     if (all_nonneg) {
         snap->alt.Build(num_stars, total_nodes, lb_off, lb_edges);
@@ -3158,13 +3356,16 @@ struct T2cCompKey {
 };
 
 struct T2cCompTlsSlot {
-    T2cCompKey            key{};
-    uint32_t              query_count = 0u;
-    int32_t               num_stars   = 0;
-    int32_t               total_nodes = 0;
-    bool                  built       = false;
-    std::vector<uint8_t>  passable; // [num_stars]
-    std::vector<uint16_t> comp;     // [total_nodes]
+    T2cCompKey                             key{};
+    const StarGraphTopoSnap*               topo_ptr    = nullptr;
+    uint32_t                               query_count = 0u;
+    int32_t                                num_stars   = 0;
+    int32_t                                total_nodes = 0;
+    bool                                   built       = false;
+    bool                                   bct_built   = false;
+    algo_core::BlockCutTree<8>::ArtBitMask blocked_art_mask{};
+    std::vector<uint8_t>                   passable;
+    std::vector<uint16_t>                  comp;
 };
 
 struct T2cCompTlsCache {
@@ -3185,6 +3386,27 @@ struct T2cCompTlsCache {
 
 thread_local T2cCompTlsCache t_t2c_comp_tls;
 
+void BuildT2cBctBlockedMask(T2cCompTlsSlot& slot,
+                            const StarGraphTopoSnap* topo,
+                            void* arg5,
+                            void* arg6) noexcept {
+    slot.blocked_art_mask.Clear();
+    slot.bct_built = false;
+    if (!topo || !topo->bct_ready) return;
+    slot.num_stars   = topo->num_stars;
+    slot.total_nodes = topo->total_nodes;
+    for (int32_t v : topo->safe_art_vertices) {
+        const uint8_t* star = topo->stars[static_cast<size_t>(v)];
+        if (!star || g_fn_sg_can_enter_star(star, arg5, arg6) != 0) {
+            const int32_t aid = topo->bct.ArtId(v);
+            if (aid >= 0 && static_cast<size_t>(aid) < algo_core::BlockCutTree<8>::kMaxArtBits) {
+                slot.blocked_art_mask.Set(static_cast<uint32_t>(aid));
+            }
+        }
+    }
+    slot.bct_built = true;
+}
+
 void BuildT2cComponents(T2cCompTlsSlot& slot,
                         const StarGraphTopoSnap* topo,
                         const uint8_t* country,
@@ -3198,9 +3420,21 @@ void BuildT2cComponents(T2cCompTlsSlot& slot,
     slot.passable.assign(static_cast<size_t>(n), 0u);
     slot.comp.resize(static_cast<size_t>(tn));
 
+    const bool reuse_bct_arts = (slot.bct_built && topo->bct_ready && slot.topo_ptr == topo);
     for (int32_t u = 0; u < n; ++u) {
         const uint8_t* star = topo->stars[static_cast<size_t>(u)];
-        if (star && g_fn_sg_can_enter_star(star, arg5, arg6) == 0) {
+        if (!star) continue;
+        if (reuse_bct_arts) {
+            const int32_t aid = topo->bct.ArtId(u);
+            if (aid >= 0 &&
+                static_cast<size_t>(aid) < algo_core::BlockCutTree<8>::kMaxArtBits &&
+                !topo->bypassable_art_mask.Test(static_cast<uint32_t>(aid))) {
+                slot.passable[static_cast<size_t>(u)] =
+                    slot.blocked_art_mask.Test(static_cast<uint32_t>(aid)) ? 0u : 1u;
+                continue;
+            }
+        }
+        if (g_fn_sg_can_enter_star(star, arg5, arg6) == 0) {
             slot.passable[static_cast<size_t>(u)] = 1u;
         }
     }
@@ -3626,6 +3860,19 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         topo->num_stars == num_stars &&
         topo->stars[static_cast<size_t>(start_id)] == start_star &&
         topo->stars[static_cast<size_t>(goal_id)] == goal_star) {
+        if (topo->bct_ready &&
+            topo->full_comp_id[static_cast<size_t>(start_id)] != topo->full_comp_id[static_cast<size_t>(goal_id)]) {
+            if (t2_can_cache) {
+                T2PathEntry miss_e{};
+                miss_e.key  = t2_key;
+                miss_e.cost = -100000LL;
+                miss_e.len  = 0u;
+                T2PathStore(t2_hash, miss_e);
+            }
+            *out_cost = -100000LL;
+            return out_cost;
+        }
+
         const uint32_t eff_nav_flags = *reinterpret_cast<const uint32_t*>(nav + 0x1Cu) & 0x7Fu;
         const uint32_t nav_flags_comp = eff_nav_flags & 0x0Bu;
 
@@ -3646,17 +3893,53 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
                                               static_cast<uint64_t>(static_cast<uint32_t>(cloak))) ^
                                     MixHash64(static_cast<uint64_t>(nav_flags_comp));
                 comp_slot = &ctbl[static_cast<uint32_t>(ch) & T2cCompTlsCache::kMask];
-                if (!(comp_slot->key == ck)) {
+                if (!(comp_slot->key == ck) || comp_slot->topo_ptr != topo) {
                     comp_slot->key         = ck;
+                    comp_slot->topo_ptr    = topo;
                     comp_slot->query_count = 0u;
                     comp_slot->built       = false;
+                    comp_slot->bct_built   = false;
                 }
                 ++comp_slot->query_count;
-                if (!comp_slot->built && comp_slot->query_count >= 2u) {
+
+                bool t2c_rejected = false;
+                if (!comp_slot->built && topo->bct_ready) {
+                    if (comp_slot->query_count == 1u) {
+                        const auto req = topo->MandatorySafeArtMask(start_id, goal_id);
+                        for (size_t w = 0u; w < 8u && !t2c_rejected; ++w) {
+                            uint64_t bits = req.words[w];
+                            while (bits != 0ULL) {
+                                const uint32_t bit = ::eng::algo::bits::Ctz64(bits);
+                                bits &= (bits - 1ULL);
+                                const int32_t v = topo->bct.ArtVertex(static_cast<int32_t>((w << 6) | bit));
+                                if (v >= 0 && v < num_stars) {
+                                    const uint8_t* sptr = topo->stars[static_cast<size_t>(v)];
+                                    if (!sptr || g_fn_sg_can_enter_star(sptr, arg5, arg6) != 0) {
+                                        t2c_rejected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (!comp_slot->bct_built) {
+                            BuildT2cBctBlockedMask(*comp_slot, topo, arg5, arg6);
+                        }
+                        if (comp_slot->bct_built &&
+                            topo->IsBctProvablyUnreachable(start_id, goal_id, comp_slot->blocked_art_mask)) {
+                            t2c_rejected = true;
+                        } else {
+                            BuildT2cComponents(*comp_slot, topo, country, arg5, arg6, nav_flags_comp);
+                        }
+                    }
+                } else if (!comp_slot->built && comp_slot->query_count >= 2u) {
                     BuildT2cComponents(*comp_slot, topo, country, arg5, arg6, nav_flags_comp);
                 }
-                if (comp_slot->built &&
+                if (!t2c_rejected && comp_slot->built &&
                     T2cIsProvablyUnreachable(*comp_slot, topo, country, nav_flags_comp, start_id, goal_id)) {
+                    t2c_rejected = true;
+                }
+                if (t2c_rejected) {
                     thread_local uint32_t t_t2_acc = 0u;
                     BumpStatCold4096(g_stat_t2, t_t2_acc);
                     T2PathEntry miss_e{};
@@ -13899,6 +14182,245 @@ bool ReachabilityCompPruneForTest(int32_t num_stars,
         }
     }
     return false;
+}
+
+bool StarGraphBctFastRejectForTest(int32_t num_stars,
+                                   int32_t start_id,
+                                   int32_t goal_id,
+                                   const int32_t* hl_offsets,
+                                   const int32_t* hl_targets,
+                                   const StarGraphTestHub* hubs,
+                                   int32_t num_hubs,
+                                   const StarGraphTestBypass* dir_bypasses,
+                                   int32_t num_dir_bypasses,
+                                   const uint8_t* passable,
+                                   StarGraphBctTestResult* out_result) noexcept {
+    StarGraphBctTestResult res{};
+    if (out_result) *out_result = res;
+    if (num_stars <= 0 || num_stars > kSgMaxTopoStars ||
+        start_id < 0 || start_id >= num_stars ||
+        goal_id < 0 || goal_id >= num_stars ||
+        !hl_offsets || !passable || num_hubs < 0 || num_hubs > kSgMaxHubs ||
+        num_dir_bypasses < 0) {
+        return false;
+    }
+
+    StarGraphTopoSnap snap;
+    snap.num_stars   = num_stars;
+    snap.num_hubs    = num_hubs;
+    snap.total_nodes = num_stars + num_hubs;
+    snap.hl_off.assign(static_cast<size_t>(num_stars) + 1u, 0);
+    snap.hl_dst.reserve(static_cast<size_t>(hl_offsets[num_stars] > 0 ? hl_offsets[num_stars] : 0));
+    for (int32_t u = 0; u < num_stars; ++u) {
+        snap.hl_off[static_cast<size_t>(u)] = static_cast<int32_t>(snap.hl_dst.size());
+        if (hl_targets) {
+            const int32_t eb = hl_offsets[u];
+            const int32_t ee = hl_offsets[u + 1];
+            for (int32_t e = eb; e < ee; ++e) {
+                const int32_t v = hl_targets[e];
+                if (v >= 0 && v < num_stars && v != u) {
+                    snap.hl_dst.push_back(static_cast<int16_t>(v));
+                }
+            }
+        }
+    }
+    snap.hl_off[static_cast<size_t>(num_stars)] = static_cast<int32_t>(snap.hl_dst.size());
+
+    for (int32_t h = 0; h < num_hubs; ++h) {
+        if (!hubs || !hubs[h].members || hubs[h].member_count <= 0) continue;
+        for (int32_t m = 0; m < hubs[h].member_count; ++m) {
+            const int32_t sid = hubs[h].members[m];
+            if (sid >= 0 && sid < num_stars) {
+                snap.hub_members[h].push_back(StarGraphHubMember{ nullptr, nullptr, static_cast<int16_t>(sid), 0 });
+            }
+        }
+    }
+
+    std::vector<std::vector<int32_t>> dir_adj(static_cast<size_t>(num_stars));
+    if (dir_bypasses && num_dir_bypasses > 0) {
+        for (int32_t i = 0; i < num_dir_bypasses; ++i) {
+            const int32_t u = dir_bypasses[i].src;
+            const int32_t v = dir_bypasses[i].dst;
+            if (u >= 0 && u < num_stars && v >= 0 && v < num_stars && u != v) {
+                dir_adj[static_cast<size_t>(u)].push_back(v);
+            }
+        }
+    }
+    snap.dir_bp_off.assign(static_cast<size_t>(num_stars) + 1u, 0);
+    for (int32_t u = 0; u < num_stars; ++u) {
+        snap.dir_bp_off[static_cast<size_t>(u)] = static_cast<int32_t>(snap.dir_bypasses.size());
+        for (int32_t v : dir_adj[static_cast<size_t>(u)]) {
+            snap.dir_bypasses.push_back(StarGraphTopoSnap::DirectBypassEdge{
+                nullptr, nullptr, nullptr, static_cast<int16_t>(v), 0, 100000LL
+            });
+        }
+    }
+    snap.dir_bp_off[static_cast<size_t>(num_stars)] = static_cast<int32_t>(snap.dir_bypasses.size());
+
+    if (num_stars <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
+        snap.bitset_conn.BuildFromCsr(num_stars, snap.hl_off.data(), snap.hl_dst.data());
+    }
+    snap.BuildBctFromTopology();
+    res.num_arts      = snap.bct.NumArticulations();
+    res.num_safe_arts = static_cast<int32_t>(snap.safe_art_vertices.size());
+    res.overflow_arts = snap.bct.HasOverflowArtPoints();
+
+    if (start_id == goal_id) {
+        res.bfs_reachable = true;
+    } else if (passable[goal_id] != 0u) {
+        std::vector<std::vector<int32_t>> star_hubs(static_cast<size_t>(num_stars));
+        for (int32_t h = 0; h < num_hubs; ++h) {
+            if (!hubs || !hubs[h].members || hubs[h].member_count <= 0) continue;
+            for (int32_t m = 0; m < hubs[h].member_count; ++m) {
+                const int32_t sid = hubs[h].members[m];
+                if (sid >= 0 && sid < num_stars && (!hubs[h].member_usable || hubs[h].member_usable[m] != 0u)) {
+                    star_hubs[static_cast<size_t>(sid)].push_back(h);
+                }
+            }
+        }
+        std::vector<uint8_t> vis(static_cast<size_t>(num_stars), 0u);
+        std::vector<int32_t> q;
+        q.reserve(static_cast<size_t>(num_stars));
+        vis[static_cast<size_t>(start_id)] = 1u;
+        q.push_back(start_id);
+        size_t head = 0u;
+        while (head < q.size()) {
+            const int32_t u = q[head++];
+            if (u == goal_id) {
+                res.bfs_reachable = true;
+                break;
+            }
+            const int32_t eb = snap.hl_off[static_cast<size_t>(u)];
+            const int32_t ee = snap.hl_off[static_cast<size_t>(u) + 1u];
+            for (int32_t e = eb; e < ee; ++e) {
+                const int32_t v = static_cast<int32_t>(snap.hl_dst[static_cast<size_t>(e)]);
+                if (passable[v] != 0u && vis[static_cast<size_t>(v)] == 0u) {
+                    vis[static_cast<size_t>(v)] = 1u;
+                    q.push_back(v);
+                }
+            }
+            for (int32_t h : star_hubs[static_cast<size_t>(u)]) {
+                const auto& hb = hubs[h];
+                for (int32_t m = 0; m < hb.member_count; ++m) {
+                    if (hb.member_usable && hb.member_usable[m] == 0u) continue;
+                    const int32_t v = hb.members[m];
+                    if (v >= 0 && v < num_stars && v != u && passable[v] != 0u && vis[static_cast<size_t>(v)] == 0u) {
+                        vis[static_cast<size_t>(v)] = 1u;
+                        q.push_back(v);
+                    }
+                }
+            }
+            for (int32_t v : dir_adj[static_cast<size_t>(u)]) {
+                if (passable[v] != 0u && vis[static_cast<size_t>(v)] == 0u) {
+                    vis[static_cast<size_t>(v)] = 1u;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    const auto blocked_art_mask = snap.BuildBlockedArtMaskFromPassable(passable);
+    res.bct_rejected = snap.IsBctProvablyUnreachable(start_id, goal_id, blocked_art_mask);
+
+    if (start_id == goal_id) {
+        res.fast_reachable = true;
+    } else if (passable[goal_id] == 0u || res.bct_rejected) {
+        res.fast_reachable = false;
+    } else {
+        const int32_t tn = snap.total_nodes;
+        std::vector<uint16_t> comp(static_cast<size_t>(tn));
+        for (int32_t i = 0; i < tn; ++i) comp[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+
+        auto uf_find = [&](int32_t x) noexcept -> int32_t {
+            int32_t r = x;
+            while (static_cast<int32_t>(comp[static_cast<size_t>(r)]) != r) {
+                r = static_cast<int32_t>(comp[static_cast<size_t>(r)]);
+            }
+            while (static_cast<int32_t>(comp[static_cast<size_t>(x)]) != r) {
+                const int32_t nxt = static_cast<int32_t>(comp[static_cast<size_t>(x)]);
+                comp[static_cast<size_t>(x)] = static_cast<uint16_t>(r);
+                x = nxt;
+            }
+            return r;
+        };
+        auto uf_union = [&](int32_t a, int32_t b) noexcept {
+            const int32_t ra = uf_find(a);
+            const int32_t rb = uf_find(b);
+            if (ra != rb) {
+                if (ra < rb) comp[static_cast<size_t>(rb)] = static_cast<uint16_t>(ra);
+                else         comp[static_cast<size_t>(ra)] = static_cast<uint16_t>(rb);
+            }
+        };
+
+        if (snap.bitset_conn.Ready() && num_stars <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
+            snap.bitset_conn.LabelComponents(
+                num_stars, true, passable, comp.data(),
+                [](int32_t, auto&&) noexcept {});
+            for (int32_t i = num_stars; i < tn; ++i) comp[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        } else {
+            for (int32_t u = 0; u < num_stars; ++u) {
+                if (passable[u] == 0u) continue;
+                const int32_t eb = snap.hl_off[static_cast<size_t>(u)];
+                const int32_t ee = snap.hl_off[static_cast<size_t>(u) + 1u];
+                for (int32_t e = eb; e < ee; ++e) {
+                    const int32_t v = static_cast<int32_t>(snap.hl_dst[static_cast<size_t>(e)]);
+                    if (passable[v] != 0u) uf_union(u, v);
+                }
+            }
+        }
+        for (int32_t h = 0; h < num_hubs; ++h) {
+            if (!hubs || !hubs[h].members || hubs[h].member_count <= 0) continue;
+            for (int32_t m = 0; m < hubs[h].member_count; ++m) {
+                if (hubs[h].member_usable && hubs[h].member_usable[m] == 0u) continue;
+                const int32_t u = hubs[h].members[m];
+                if (u >= 0 && u < num_stars && passable[u] != 0u) {
+                    uf_union(u, num_stars + h);
+                }
+            }
+        }
+        for (int32_t u = 0; u < num_stars; ++u) {
+            if (passable[u] == 0u) continue;
+            for (int32_t v : dir_adj[static_cast<size_t>(u)]) {
+                if (passable[v] != 0u) uf_union(u, v);
+            }
+        }
+        for (int32_t i = 0; i < tn; ++i) comp[static_cast<size_t>(i)] = static_cast<uint16_t>(uf_find(i));
+
+        const uint16_t goal_comp = comp[static_cast<size_t>(goal_id)];
+        if (passable[start_id] != 0u) {
+            res.fast_reachable = (comp[static_cast<size_t>(start_id)] == goal_comp);
+        } else {
+            bool escaped = false;
+            const int32_t eb = snap.hl_off[static_cast<size_t>(start_id)];
+            const int32_t ee = snap.hl_off[static_cast<size_t>(start_id) + 1u];
+            for (int32_t e = eb; e < ee && !escaped; ++e) {
+                const int32_t v = static_cast<int32_t>(snap.hl_dst[static_cast<size_t>(e)]);
+                if (passable[v] != 0u && comp[static_cast<size_t>(v)] == goal_comp) escaped = true;
+            }
+            for (int32_t h = 0; h < num_hubs && !escaped; ++h) {
+                if (!hubs || !hubs[h].members || hubs[h].member_count <= 0) continue;
+                for (int32_t m = 0; m < hubs[h].member_count; ++m) {
+                    if (hubs[h].member_usable && hubs[h].member_usable[m] == 0u) continue;
+                    if (hubs[h].members[m] == start_id) {
+                        if (comp[static_cast<size_t>(num_stars + h)] == goal_comp) escaped = true;
+                        break;
+                    }
+                }
+            }
+            for (int32_t v : dir_adj[static_cast<size_t>(start_id)]) {
+                if (passable[v] != 0u && comp[static_cast<size_t>(v)] == goal_comp) {
+                    escaped = true;
+                    break;
+                }
+            }
+            res.fast_reachable = escaped;
+        }
+    }
+
+    if (out_result) *out_result = res;
+    if (res.bct_rejected && res.bfs_reachable) return false;
+    if (res.bfs_reachable && !res.fast_reachable) return false;
+    return true;
 }
 
 void EconTblResetForTest(EconResourceTableTest* tbl) noexcept {

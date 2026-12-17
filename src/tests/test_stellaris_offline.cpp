@@ -4505,6 +4505,293 @@ void TestSixEnginesV2MathParity() {
 
 } // namespace
 
+void TestStarGraphBlockCutTreeParity() {
+    auto build_undir_csr = [](int32_t n, const std::vector<std::pair<int32_t, int32_t>>& edges,
+                              std::vector<int32_t>& out_off, std::vector<int32_t>& out_tgt) {
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(n));
+        for (const auto& e : edges) {
+            if (e.first >= 0 && e.first < n && e.second >= 0 && e.second < n && e.first != e.second) {
+                adj[static_cast<size_t>(e.first)].push_back(e.second);
+                adj[static_cast<size_t>(e.second)].push_back(e.first);
+            }
+        }
+        out_off.assign(static_cast<size_t>(n) + 1u, 0);
+        out_tgt.clear();
+        for (int32_t u = 0; u < n; ++u) {
+            auto& a = adj[static_cast<size_t>(u)];
+            std::sort(a.begin(), a.end());
+            a.erase(std::unique(a.begin(), a.end()), a.end());
+            out_off[static_cast<size_t>(u)] = static_cast<int32_t>(out_tgt.size());
+            for (int32_t v : a) out_tgt.push_back(v);
+        }
+        out_off[static_cast<size_t>(n)] = static_cast<int32_t>(out_tgt.size());
+    };
+
+    int total_queries = 0;
+    int total_bct_rejects = 0;
+
+    // 1) Dumbbell clusters + bridge corridor + pendant arm + disconnected L-cluster
+    {
+        constexpr int32_t kN = 23;
+        std::vector<std::pair<int32_t, int32_t>> edges;
+        for (int32_t i = 0; i < 6; ++i) {
+            for (int32_t j = i + 1; j < 6; ++j) edges.push_back({ i, j });
+        }
+        edges.push_back({ 5, 6 });
+        edges.push_back({ 6, 7 });
+        edges.push_back({ 7, 8 });
+        edges.push_back({ 8, 9 });
+        for (int32_t i = 9; i < 15; ++i) {
+            for (int32_t j = i + 1; j < 15; ++j) edges.push_back({ i, j });
+        }
+        edges.push_back({ 14, 20 });
+        edges.push_back({ 20, 21 });
+        edges.push_back({ 21, 22 });
+        for (int32_t i = 15; i < 20; ++i) {
+            for (int32_t j = i + 1; j < 20; ++j) edges.push_back({ i, j });
+        }
+
+        std::vector<int32_t> off, tgt;
+        build_undir_csr(kN, edges, off, tgt);
+        std::vector<uint8_t> passable(kN, 1u);
+
+        stellaris_ultra::StarGraphBctTestResult r{};
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 14, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT open bridge path failed");
+
+        passable[7] = 0u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 14, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT blocked choke must fast-reject");
+        ++total_bct_rejects;
+
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 7, 7, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT src==dst on blocked art point must stay reachable");
+
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 7, 14, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT trapped blocked src must not false-reject");
+
+        passable[8] = 0u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 7, 14, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT trapped src with blocked intermediate choke must fast-reject");
+        ++total_bct_rejects;
+
+        passable[7] = 1u;
+        passable[8] = 1u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 18, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT disconnected L-cluster without bypass must fast-reject");
+        ++total_bct_rejects;
+
+        // Wormhole bypass 2 <-> 11 skips choke 7, while pendant choke 20 remains fast-rejectable
+        const stellaris_ultra::StarGraphTestBypass wh[2] = { { 2, 11 }, { 11, 2 } };
+        passable[7] = 0u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 14, off.data(), tgt.data(), nullptr, 0, wh, 2, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT wormhole-bypassed choke must NOT false-reject");
+
+        passable[20] = 0u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 22, off.data(), tgt.data(), nullptr, 0, wh, 2, passable.data(), &r) &&
+                  r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT pendant choke outside wormhole hull must still fast-reject");
+        ++total_bct_rejects;
+
+        // Gateway hub clique {1, 10, 17} links main galaxy & L-cluster
+        const int32_t hub_mems[3] = { 1, 10, 17 };
+        const uint8_t hub_all_ok[3] = { 1u, 1u, 1u };
+        const uint8_t hub_lcluster_locked[3] = { 1u, 1u, 0u };
+        stellaris_ultra::StarGraphTestHub hub{};
+        hub.base_cost = 1000000LL;
+        hub.members = hub_mems;
+        hub.member_count = 3;
+        hub.member_usable = hub_all_ok;
+
+        passable[20] = 1u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 18, off.data(), tgt.data(), &hub, 1, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT L-cluster linked by gateway hub must NOT false-reject");
+
+        hub.member_usable = hub_lcluster_locked;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 18, off.data(), tgt.data(), &hub, 1, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT locked gateway hub must preserve exact BFS parity");
+
+        total_queries += 10;
+    }
+
+    // 2) Cross-cluster round-trip bypass soundness trap (C1: 0-1-2-3-4, C2: 5-6, bypasses 0<->5 and 4<->6)
+    {
+        constexpr int32_t kN = 7;
+        std::vector<std::pair<int32_t, int32_t>> edges = {
+            { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 }, { 5, 6 }
+        };
+        std::vector<int32_t> off, tgt;
+        build_undir_csr(kN, edges, off, tgt);
+        const stellaris_ultra::StarGraphTestBypass bps[4] = {
+            { 0, 5 }, { 5, 0 }, { 4, 6 }, { 6, 4 }
+        };
+        std::vector<uint8_t> passable(kN, 1u);
+        passable[2] = 0u;
+        stellaris_ultra::StarGraphBctTestResult r{};
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 4, off.data(), tgt.data(), nullptr, 0, bps, 4, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT cross-cluster round-trip bypass must NOT false-reject");
+        ++total_queries;
+    }
+
+    // 3) >512 articulation points overflow test (600-star chain => 598 art points)
+    {
+        constexpr int32_t kN = 600;
+        std::vector<std::pair<int32_t, int32_t>> edges;
+        edges.reserve(kN - 1);
+        for (int32_t i = 0; i + 1 < kN; ++i) edges.push_back({ i, i + 1 });
+        std::vector<int32_t> off, tgt;
+        build_undir_csr(kN, edges, off, tgt);
+
+        std::vector<uint8_t> passable(kN, 1u);
+        passable[10] = 0u;
+        stellaris_ultra::StarGraphBctTestResult r{};
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 599, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  r.overflow_arts && r.num_arts == 598 && r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT overflow chain art_id<512 must fast-reject (arts=%d rej=%d)",
+              r.num_arts, r.bct_rejected ? 1 : 0);
+        ++total_bct_rejects;
+
+        passable[10] = 1u;
+        passable[560] = 0u;
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 599, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  r.overflow_arts && !r.bct_rejected && !r.fast_reachable && !r.bfs_reachable,
+              "BCT overflow chain art_id>=512 must safely fall back with exact parity");
+
+        CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
+                  kN, 0, 550, off.data(), tgt.data(), nullptr, 0, nullptr, 0, passable.data(), &r) &&
+                  !r.bct_rejected && r.fast_reachable && r.bfs_reachable,
+              "BCT overflow chain reachable segment must stay reachable");
+
+        total_queries += 3;
+    }
+
+    // 4) Randomized parity fuzz across 400 synthetic star graphs x 8 queries (3200 queries)
+    {
+        std::mt19937_64 rng(0xBC757A262A9BULL);
+        int false_rejects = 0;
+        int parity_mismatches = 0;
+
+        for (int tc = 0; tc < 400; ++tc) {
+            const int32_t n = 24 + static_cast<int32_t>(rng() % 72u);
+            const int32_t num_clusters = 2 + static_cast<int32_t>(rng() % 4u);
+            std::vector<std::pair<int32_t, int32_t>> edges;
+            std::vector<int32_t> c_start(static_cast<size_t>(num_clusters) + 1u, 0);
+            for (int32_t c = 0; c < num_clusters; ++c) {
+                c_start[static_cast<size_t>(c)] = (n * c) / num_clusters;
+            }
+            c_start[static_cast<size_t>(num_clusters)] = n;
+
+            for (int32_t c = 0; c < num_clusters; ++c) {
+                const int32_t lo = c_start[static_cast<size_t>(c)];
+                const int32_t hi = c_start[static_cast<size_t>(c) + 1u];
+                for (int32_t u = lo; u + 1 < hi; ++u) {
+                    edges.push_back({ u, u + 1 });
+                    if (u + 2 < hi && (rng() % 3u) == 0u) edges.push_back({ u, u + 2 });
+                }
+                const int32_t extra = (hi - lo) / 3;
+                for (int32_t k = 0; k < extra; ++k) {
+                    const int32_t a = lo + static_cast<int32_t>(rng() % static_cast<uint32_t>(hi - lo));
+                    const int32_t b = lo + static_cast<int32_t>(rng() % static_cast<uint32_t>(hi - lo));
+                    if (a != b) edges.push_back({ a, b });
+                }
+                if (c + 1 < num_clusters && (rng() % 4u) != 0u) {
+                    const int32_t a = hi - 1;
+                    const int32_t b = c_start[static_cast<size_t>(c) + 1u];
+                    edges.push_back({ a, b });
+                }
+            }
+
+            std::vector<int32_t> off, tgt;
+            build_undir_csr(n, edges, off, tgt);
+
+            const bool with_bypasses = (tc % 2 == 1);
+            const int32_t nhubs = with_bypasses ? static_cast<int32_t>(rng() % 3u) : 0;
+            std::vector<std::vector<int32_t>> hmem(static_cast<size_t>(nhubs));
+            std::vector<std::vector<uint8_t>> husable(static_cast<size_t>(nhubs));
+            std::vector<stellaris_ultra::StarGraphTestHub> hubs(static_cast<size_t>(nhubs));
+            for (int32_t h = 0; h < nhubs; ++h) {
+                const int32_t mc = 3 + static_cast<int32_t>(rng() % 4u);
+                std::vector<uint8_t> seen(static_cast<size_t>(n), 0u);
+                for (int32_t k = 0; k < mc; ++k) {
+                    const int32_t s = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                    if (seen[static_cast<size_t>(s)]) continue;
+                    seen[static_cast<size_t>(s)] = 1u;
+                    hmem[static_cast<size_t>(h)].push_back(s);
+                    husable[static_cast<size_t>(h)].push_back(static_cast<uint8_t>((rng() % 4u) != 0u ? 1u : 0u));
+                }
+                hubs[static_cast<size_t>(h)].base_cost     = 1000000LL;
+                hubs[static_cast<size_t>(h)].members       = hmem[static_cast<size_t>(h)].data();
+                hubs[static_cast<size_t>(h)].member_count  = static_cast<int32_t>(hmem[static_cast<size_t>(h)].size());
+                hubs[static_cast<size_t>(h)].member_usable = husable[static_cast<size_t>(h)].data();
+            }
+
+            std::vector<stellaris_ultra::StarGraphTestBypass> dir_bps;
+            if (with_bypasses) {
+                const int32_t npairs = static_cast<int32_t>(rng() % 4u);
+                for (int32_t p = 0; p < npairs; ++p) {
+                    const int32_t a = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                    const int32_t b = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                    if (a != b) {
+                        dir_bps.push_back({ a, b });
+                        dir_bps.push_back({ b, a });
+                    }
+                }
+            }
+
+            std::vector<uint8_t> passable(static_cast<size_t>(n), 1u);
+            const uint32_t block_mod = 3u + static_cast<uint32_t>(rng() % 5u);
+            for (int32_t i = 0; i < n; ++i) {
+                passable[static_cast<size_t>(i)] = static_cast<uint8_t>((rng() % block_mod) == 0u ? 0u : 1u);
+            }
+
+            for (int q = 0; q < 8; ++q) {
+                const int32_t s = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                const int32_t g = static_cast<int32_t>(rng() % static_cast<uint32_t>(n));
+                stellaris_ultra::StarGraphBctTestResult r{};
+                const bool sound = stellaris_ultra::StarGraphBctFastRejectForTest(
+                    n, s, g, off.data(), tgt.empty() ? nullptr : tgt.data(),
+                    nhubs ? hubs.data() : nullptr, nhubs,
+                    dir_bps.empty() ? nullptr : dir_bps.data(), static_cast<int32_t>(dir_bps.size()),
+                    passable.data(), &r);
+                if (!sound || (r.bct_rejected && r.bfs_reachable)) ++false_rejects;
+                if (r.fast_reachable != r.bfs_reachable) ++parity_mismatches;
+                if (r.bct_rejected) ++total_bct_rejects;
+                ++total_queries;
+            }
+        }
+
+        CHECK(false_rejects == 0, "StarGraph BlockCutTree had %d false rejects", false_rejects);
+        CHECK(parity_mismatches == 0, "StarGraph BlockCutTree had %d BFS parity mismatches", parity_mismatches);
+        CHECK(total_bct_rejects > 200, "StarGraph BlockCutTree fast-reject count too low (%d)", total_bct_rejects);
+    }
+
+    std::printf("[PASS] StarGraph BlockCutTree O(1) fast-reject parity (%d queries, %d BCT fast-rejects, 0 false rejects)\n",
+                total_queries, total_bct_rejects);
+}
+
 int main(int argc, char** argv) {
     TestModifierGetValueParity();
     TestEconMod1e5Parity();
@@ -4524,6 +4811,7 @@ int main(int argc, char** argv) {
     TestUltraKernelsParity();
     TestStage3SdkAndCommonParity();
     TestSixEnginesV2MathParity();
+    TestStarGraphBlockCutTreeParity();
     {
         static constexpr uint8_t kFnBase[] = {
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,

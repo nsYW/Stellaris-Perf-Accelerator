@@ -178,6 +178,32 @@ bool ReachabilityCompPruneForTest(int32_t num_stars,
                                   const uint8_t* passable,
                                   bool* out_bfs_reachable = nullptr) noexcept;
 
+struct StarGraphTestBypass {
+    int32_t src = 0;
+    int32_t dst = 0;
+};
+
+struct StarGraphBctTestResult {
+    bool    bct_rejected   = false;
+    bool    fast_reachable = false;
+    bool    bfs_reachable  = false;
+    int32_t num_arts       = 0;
+    int32_t num_safe_arts  = 0;
+    bool    overflow_arts  = false;
+};
+
+bool StarGraphBctFastRejectForTest(int32_t num_stars,
+                                   int32_t start_id,
+                                   int32_t goal_id,
+                                   const int32_t* hl_offsets,
+                                   const int32_t* hl_targets,
+                                   const StarGraphTestHub* hubs,
+                                   int32_t num_hubs,
+                                   const StarGraphTestBypass* dir_bypasses,
+                                   int32_t num_dir_bypasses,
+                                   const uint8_t* passable,
+                                   StarGraphBctTestResult* out_result) noexcept;
+
 // Exact-layout CEconResourceTable / CEconUnitNet SSE2 & memset kernels for offline parity tests.
 struct EconFlatI64Arr {
     int64_t* data  = nullptr; // +0x00
