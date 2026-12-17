@@ -1,5 +1,7 @@
-- 修复了 `event_scope_getowner` 跳表解码遗漏星界裂隙作用域导致的星界裂隙探索不弹决策窗并自动随机选选项的问题（同时新增跳表目标后置防呆守卫）
-- 新增了存档/词法二进制写入 Token 全量动态提取与体哈希自动休眠契约增强（`357/357` 0 休眠），以及 `stellaris_overrides.json` 紧急熔断支持，进一步提升未来游戏更新后的防崩兼容性
+- 修复 ASLR 环境下词法/内存写入/虚表去虚化钩子偏移偏差，以及限时宣战理由 `destroy_if` 极性、星球作用域解析与延迟修正引用守卫等边界问题
+- 修复异步存档落盘双写与屏障计数下溢问题，完成全量引擎与薄层稳定性加固
+- 全量契约校验 `357/357` 零休眠，实机存档守恒验证通过
 
-- Fixed Astral Rift exploration skipping decision windows and auto-selecting random options caused by a missing AstralRift scope bit decode case in `event_scope_getowner` (with a new fail-closed target guard)
-- Added full dynamic extraction for binary writer token IDs, strengthened body-contract auto-sleep coverage (`357/357` verified, `0` slept), and added `stellaris_overrides.json` Day-0 kill-switch support for stronger cross-patch resilience
+- Fixed live-ASLR offsets for lexer/memory-write/devirtualizer hooks, timed CB `destroy_if` polarity, planet scope resolution, and deferred modifier guards
+- Fixed async save spool double-write and barrier counter underflow, plus full engine and thin-layer stability hardening
+- Verified `357/357` contracts (`0` slept) and OFF/ON save conservation
