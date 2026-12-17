@@ -17,7 +17,6 @@
 
 namespace stellaris_sim_deep {
 
-// Pure Bit-Exact 64-bit Signed Magic Divider (Warren / Hacker's Delight Ch.10)
 void BuildMagicDivS64(int64_t d, MagicDivS64& out) noexcept {
     out = MagicDivS64{};
     out.divisor = d;
@@ -97,7 +96,6 @@ bool EmitRel32Jcc(uint8_t*& p, uint8_t cc2, uintptr_t target) noexcept {
     return true;
 }
 
-// CModifierNode::InvalidateDependents (0x002D2070) + MarkNodeDirty (0x002D3300)
 using FnModNodeInvalDep = void(__fastcall*)(uint8_t* node, uint32_t mask);
 using FnModNodeMarkRec  = uint8_t(__fastcall*)(void* dep_node, uint32_t mask);
 using FnModSysMarkDirty = void(__fastcall*)(uint8_t* sys, uint32_t handle, uint32_t bucket);
@@ -125,7 +123,6 @@ __forceinline void AcquireWriteSpinTTAS(volatile long* lock) noexcept {
             if (_interlockedbittestandset(lock, 0) == 0) break;
         }
     }
-    // Wait for all active readers (bits 1..31) to drain
     uint32_t rspins = 0u;
     while (static_cast<uint32_t>(*lock) > 1u) {
         _mm_pause();
@@ -139,13 +136,14 @@ __forceinline void AcquireWriteSpinTTAS(volatile long* lock) noexcept {
 alignas(64) std::atomic<uint32_t> g_parent_inval_gen[65536]{};
 alignas(64) std::atomic<uint32_t> g_mod_edge_session_gen{1u};
 
-// Per-parent Scope-Mask Early Cutoff cache guarded by ClosedSourceIvmGuard (zero extra locks:
-// all reads/writes execute strictly under the parent node's existing exclusive rwlock at +0x124).
 struct ParentDepMaskSlot {
-    uint32_t                       parent_id  = 0xFFFFFFFFu;
-    uint32_t                       union_mask = 0xFFFFFFFFu;
-    uint32_t                       sess_gen   = 0u;
-    uint32_t                       pad        = 0u;
+    std::atomic<uint8_t>             lock{0u};
+    uint8_t                          pad8[3]{};
+    std::atomic<uint32_t>            ver{0u};
+    uint32_t                         captured_ver = 0u;
+    uint32_t                         parent_id    = 0xFFFFFFFFu;
+    uint32_t                         union_mask   = 0xFFFFFFFFu;
+    uint32_t                         sess_gen     = 0u;
     ckit::dbsp::ClosedSourceIvmGuard guard{};
 };
 ParentDepMaskSlot g_parent_dep_masks[65536]{};
@@ -181,10 +179,17 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
     const int32_t init_cnt = *count_ptr;
     if (init_cnt <= 0) {
         auto& pms = g_parent_dep_masks[gen_slot];
-        pms.parent_id  = parent_id;
-        pms.union_mask = 0u;
-        pms.sess_gen   = cur_sess;
-        pms.guard.Capture(nullptr, 0u, 8u, cur_sess);
+        if (pms.lock.exchange(1u, std::memory_order_acquire) == 0u) {
+            const uint32_t v = pms.ver.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            pms.captured_ver = v;
+            pms.parent_id    = parent_id;
+            pms.union_mask   = 0u;
+            pms.sess_gen     = cur_sess;
+            pms.guard.Capture(nullptr, 0u, 8u, cur_sess);
+            pms.lock.store(0u, std::memory_order_release);
+        } else {
+            pms.ver.fetch_add(1u, std::memory_order_release);
+        }
         _InterlockedAnd(rwlock, ~1L);
         return;
     }
@@ -194,21 +199,23 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
     const uint8_t  max_psl = *(node + 0x140u);
     const int64_t  end_idx = static_cast<int64_t>(mask_sz) + 1LL + static_cast<int64_t>(max_psl);
 
-    // Whole-node O(1) Scope-Mask Early Cutoff (Book 23 Sec 2.3):
-    // When mask != 0xFFFFFFFF (non-wildcard) and NO dependent's allow_mask overlaps `mask`,
-    // verified fail-closed by ClosedSourceIvmGuard over the live dependent Robin Hood table!
     auto& pms = g_parent_dep_masks[gen_slot];
-    if (mask != 0xFFFFFFFFu &&
-        pms.parent_id == parent_id &&
-        pms.sess_gen == cur_sess &&
-        (pms.union_mask & mask) == 0u &&
-        pms.guard.Matches(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(init_cnt))) {
-        g_modnode_scope_early_cutoffs.fetch_add(1u, std::memory_order_relaxed);
-        _InterlockedAnd(rwlock, ~1L);
-        return;
+    if (mask != 0xFFFFFFFFu && pms.lock.exchange(1u, std::memory_order_acquire) == 0u) {
+        const bool early_hit =
+            (pms.captured_ver == pms.ver.load(std::memory_order_acquire)) &&
+            (pms.parent_id == parent_id) &&
+            (pms.sess_gen == cur_sess) &&
+            ((pms.union_mask & mask) == 0u) &&
+            pms.guard.Matches(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(init_cnt));
+        pms.lock.store(0u, std::memory_order_release);
+        if (early_hit) {
+            g_modnode_scope_early_cutoffs.fetch_add(1u, std::memory_order_relaxed);
+            _InterlockedAnd(rwlock, ~1L);
+            return;
+        }
     }
 
-    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_acq_rel); // ODD while erasing
+    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_acq_rel);
 
     uint8_t* const end_ptr = entries + (end_idx << 3);
     const uint8_t* const mgr = *reinterpret_cast<const uint8_t* const*>(g_modmgr_ptr_va);
@@ -236,8 +243,6 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
             if (*reinterpret_cast<const uint32_t*>(slot) == handle) {
                 uint8_t* dep = *reinterpret_cast<uint8_t* const*>(slot + 8u);
                 if (dep) {
-                    // Exact binary-verified Scope-Mask Early Cutoff (matches stellaris.exe 0x2D404F..0x2D406B):
-                    // allow_mask==0 or mask==0xFFFFFFFF are wildcards; otherwise (allow_mask & mask)==0 skips call!
                     const uint32_t dep_allow = *reinterpret_cast<const uint32_t*>(dep + 0xFCu);
                     dep_eff_mask = (dep_allow == 0u) ? 0xFFFFFFFFu : dep_allow;
                     if (dep_allow != 0u && mask != 0xFFFFFFFFu && (dep_allow & mask) == 0u) {
@@ -251,7 +256,6 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
         }
 
         if (should_remove) {
-            // Single-pass in-place Robin Hood backward-shift erasure
             uint8_t* dst = cur;
             uint8_t* nxt = cur + 8;
             while (nxt[0] > 1u && nxt[0] != 0xFFu) {
@@ -262,7 +266,6 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
             }
             dst[0] = 0u;
             --(*count_ptr);
-            // Do NOT advance `cur` because backward-shift pulled `cur + 8` into `cur`!
             continue;
         }
         surviving_union |= dep_eff_mask;
@@ -273,16 +276,22 @@ void __fastcall DetourModNodeInvalidateDependents(uint8_t* node, uint32_t mask) 
         g_modnode_scope_early_cutoffs.fetch_add(local_cutoffs, std::memory_order_relaxed);
     }
 
-    pms.parent_id  = parent_id;
-    pms.union_mask = surviving_union;
-    pms.sess_gen   = cur_sess;
-    pms.guard.Capture(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(*count_ptr));
+    if (pms.lock.exchange(1u, std::memory_order_acquire) == 0u) {
+        const uint32_t v = pms.ver.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        pms.captured_ver = v;
+        pms.parent_id    = parent_id;
+        pms.union_mask   = surviving_union;
+        pms.sess_gen     = cur_sess;
+        pms.guard.Capture(entries, static_cast<uint32_t>(end_idx), 8u, static_cast<uint32_t>(*count_ptr));
+        pms.lock.store(0u, std::memory_order_release);
+    } else {
+        pms.ver.fetch_add(1u, std::memory_order_release);
+    }
 
-    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_release); // EVEN
+    g_parent_inval_gen[gen_slot].fetch_add(1u, std::memory_order_release);
     _InterlockedAnd(rwlock, ~1L);
 }
 
-// CModifierNode::AddDependent (0x002C95B0) — invalidation-coordinated TLS edge cache + TTAS + inline Robin-Hood insert
 void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
     const uint32_t parent_id = *reinterpret_cast<const uint32_t*>(parent + 0x08u);
     if (parent_id == 0xFFFFFFFFu) return;
@@ -302,7 +311,6 @@ void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
     volatile long* rwlock = reinterpret_cast<volatile long*>(parent + 0x124u);
     AcquireWriteSpinTTAS(rwlock);
 
-    // In-register FNV-1a of child_id (matches 0x02C95B0 exactly)
     const uint32_t h = stellaris_common::Fnv1a32U32(child_id);
 
     uint8_t* const tbl  = parent + 0x128u;
@@ -337,18 +345,26 @@ void __fastcall DetourModNodeAddDependent(uint8_t* child, uint8_t* parent) {
         g_fn_modsys_dirty_ins(tbl, out_pair, h, &child_id);
     }
 
-    // Update parent's Scope-Mask Early Cutoff union mask under parent's exclusive rwlock
     {
         auto& pms = g_parent_dep_masks[gen_slot];
-        if (pms.parent_id == parent_id) {
-            const uint32_t child_allow = *reinterpret_cast<const uint32_t*>(child + 0xFCu);
-            pms.union_mask |= (child_allow == 0u) ? 0xFFFFFFFFu : child_allow;
-            uint8_t* const new_entries = *reinterpret_cast<uint8_t* const*>(tbl + 0x08u);
-            const uint32_t new_cnt     = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
-            const uint32_t new_mask_sz = *reinterpret_cast<const uint32_t*>(tbl + 0x14u);
-            const uint8_t  new_max_psl = *(tbl + 0x18u);
-            const uint32_t new_end_idx = new_mask_sz + 1u + static_cast<uint32_t>(new_max_psl);
-            pms.guard.Capture(new_entries, new_end_idx, 8u, new_cnt);
+        if (pms.lock.exchange(1u, std::memory_order_acquire) == 0u) {
+            if (pms.parent_id == parent_id) {
+                if (pms.captured_ver == pms.ver.load(std::memory_order_acquire)) {
+                    const uint32_t child_allow = *reinterpret_cast<const uint32_t*>(child + 0xFCu);
+                    pms.union_mask |= (child_allow == 0u) ? 0xFFFFFFFFu : child_allow;
+                    uint8_t* const new_entries = *reinterpret_cast<uint8_t* const*>(tbl + 0x08u);
+                    const uint32_t new_cnt     = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
+                    const uint32_t new_mask_sz = *reinterpret_cast<const uint32_t*>(tbl + 0x14u);
+                    const uint8_t  new_max_psl = *(tbl + 0x18u);
+                    const uint32_t new_end_idx = new_mask_sz + 1u + static_cast<uint32_t>(new_max_psl);
+                    pms.guard.Capture(new_entries, new_end_idx, 8u, new_cnt);
+                } else {
+                    pms.parent_id = 0xFFFFFFFFu;
+                }
+            }
+            pms.lock.store(0u, std::memory_order_release);
+        } else {
+            pms.ver.fetch_add(1u, std::memory_order_release);
         }
     }
 
@@ -368,7 +384,6 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
     uint8_t* tls_ctx = sys + 0x30u;
     uint8_t* arr = nullptr;
 
-    // Fast inline TLS hit (mirrors 0x02D30B0 without 6 NV register spills)
     const uint64_t tls_dir = __readgsqword(0x58u);
     if (tls_dir) {
         uint8_t* const teb_tls = *reinterpret_cast<uint8_t* const*>(static_cast<uintptr_t>(tls_dir));
@@ -390,7 +405,6 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
         return;
     }
 
-    // In-register FNV-1a 32-bit hash (eliminates stack STLF stall)
     const uint32_t h = stellaris_common::Fnv1a32U32(handle);
 
     uint8_t* const tbl  = arr + static_cast<size_t>(bucket) * 40u;
@@ -413,7 +427,6 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
         if (psl >= 0x7Fu) break;
     }
 
-    // Direct empty-slot insert when safely below load factor 0.9 and max_psl (no shift/rehash needed)
     const uint32_t cur_cnt = *reinterpret_cast<const uint32_t*>(tbl + 0x10u);
     if (psl < 0x7Fu && slot[0] == 0u && psl <= *(tbl + 0x18u) && mask > 0u &&
         static_cast<uint64_t>(cur_cnt + 1u) * 10ULL < static_cast<uint64_t>(mask) * 9ULL) {
@@ -429,7 +442,6 @@ void __fastcall DetourModSysMarkDirty(uint8_t* sys, uint32_t handle, uint32_t bu
     *(sys + 0x941u) = 1u;
 }
 
-// CVariableValue 5-Function Family — Dynamic 4 KB Scope-Change Bitset
 constexpr uint32_t kScopeTokLimit = 32768u;
 alignas(64) uint64_t g_scope_tok_bits[kScopeTokLimit / 64u]{};
 bool g_scope_bits_ready = false;
@@ -458,7 +470,7 @@ __forceinline uint8_t FastHasScopeChange(const uint8_t* link) noexcept {
                     return 0u;
                 }
             } else {
-                return g_orig_varval_has_scope(cur);
+                return g_orig_varval_has_scope ? g_orig_varval_has_scope(cur) : 1u;
             }
         }
         cur = *reinterpret_cast<const uint8_t* const*>(cur + 0x188u);
@@ -520,7 +532,6 @@ int64_t* __fastcall DetourVarValGetFixed2(uint8_t* self, int64_t* out, void* sco
     return g_orig_varval_get_fixed2(self, out, scope);
 }
 
-// CEventScope Remaining Lifecycle (~CSmallArray, ~CEventScope, op=, ctors)
 using FnSmallArrDtor  = void(__fastcall*)(uint8_t* arr);
 using FnSmallArrClear = void(__fastcall*)(uint8_t* arr);
 using FnCrtFree       = void(__fastcall*)(void* ptr);
@@ -658,7 +669,7 @@ using FnGalaxyGetDist   = GalaxyDistVal*(__fastcall*)(uint8_t* galaxy, GalaxyDis
 FnGalaxyClearDist g_orig_galaxy_clear_dist = nullptr;
 FnGalaxyGetDist   g_orig_galaxy_get_dist[4]{};
 
-alignas(64) std::atomic<uint64_t> g_galaxy_dist_epoch{2ULL}; // even = stable, odd = clearing
+alignas(64) std::atomic<uint64_t> g_galaxy_dist_epoch{2ULL};
 
 constexpr size_t kDistL1Size = 1024u;
 struct DistL1Slot {
@@ -724,7 +735,6 @@ GalaxyDistVal* __fastcall DetourGalaxyGetDist(uint8_t* galaxy, GalaxyDistVal* ou
     DistL1Slot& l1 = t_dist_l1[h & (kDistL1Size - 1u)];
 
     if ((ep & 1ULL) == 0ULL && game_cnt > 0) {
-        // L1 thread-local hit: 0 lock instructions, 0 cross-core traffic
         if (l1.key == key && l1.epoch == ep && l1.galaxy == gva && l1.cid == CacheId) {
             *out = l1.val;
             return out;
@@ -786,7 +796,6 @@ GalaxyDistVal* __fastcall DetourGalaxyGetDist(uint8_t* galaxy, GalaxyDistVal* ou
     return res;
 }
 
-// CStarGraph::GetHyperlaneEdgeCost (0x00850490) — Cached Magic Division
 using FnHyperlaneEdgeCost = int64_t*(__fastcall*)(int64_t* out, const uint8_t* node, void* a3, int32_t edge_idx);
 FnHyperlaneEdgeCost g_orig_hl_edge_cost = nullptr;
 uintptr_t g_hl_cost_add_va = 0u;
@@ -816,7 +825,6 @@ int64_t* __fastcall DetourHyperlaneEdgeCost(int64_t* out, const uint8_t* node, v
     return g_orig_hl_edge_cost(out, node, a3, edge_idx);
 }
 
-// PopCountToScale (0x007408E0) & WorkforceToScale (0x00916B00)
 using FnPopCountToScale  = int64_t*(__fastcall*)(int64_t* out, int32_t count);
 using FnWorkforceToScale = int64_t*(__fastcall*)(int64_t* out, int64_t fp);
 
@@ -854,7 +862,6 @@ int64_t* __fastcall DetourWorkforceToScale(int64_t* out, int64_t fp) {
     return g_orig_workforce_to_scale(out, fp);
 }
 
-// Combat Weapon / Damage-Reduction & Habitability SSE2 CModifier Scans
 using FnShipSizeGetModVal   = int64_t*(__fastcall*)(const uint8_t* ship_size, int64_t* out, const uint8_t* mod, int32_t mod_id);
 using FnCalcCombatWepMods   = int64_t*(__fastcall*)(int64_t* out, const uint8_t* ship_size, const uint8_t* mod);
 using FnGetDmgRedMods       = int64_t*(__fastcall*)(const uint8_t* ship, int64_t* out);
@@ -995,7 +1002,6 @@ int64_t __fastcall CalcHabitabilityAdaptedFast(const uint8_t* rsi_planet,
 }
 
 bool InstallCalcHabitabilityStub(uintptr_t site_addr, uintptr_t done_tgt) {
-    // 0x00B226DF: 48 8B 0D rel32 (7B) + 48 89 4C 24 70 (5B) = 12 bytes
     uint8_t orig[12]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0x48u || orig[1] != 0x8Bu || orig[2] != 0x0Du ||
@@ -1008,35 +1014,29 @@ bool InstallCalcHabitabilityStub(uintptr_t site_addr, uintptr_t done_tgt) {
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 96u, &is_near));
     if (!stub || !is_near) return false;
 
-    // Live across jump to done_tgt (0x00B2283C): rcx = acc, [rsp+0x70] = acc, r11 = 0x186A0 (preserved if saved)
     // Preserve r11 across call (callee-saved rsi, r13, rdi are already preserved by x64 ABI).
     uint8_t* p = stub;
-    *p++ = 0x41u; *p++ = 0x53u;                         // push r11 (maintains 16B stack align after sub rsp,0x28!)
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20 (push r11 = -8; function rsp was 16B-aligned -> -8-0x20 = -0x28? Wait: check!)
-    // Inside 0x00B225A0: 8 pushes (64B) + call retaddr (8B) + sub rsp,0x2D8 -> rsp is 16B aligned!
-    // Pushing 1 qword (r11) misaligns by 8; sub rsp, 0x28 restores 16B alignment before call!
+    *p++ = 0x41u; *p++ = 0x53u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     p[-1] = 0x28u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF1u;           // mov rcx, rsi
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;           // mov rdx, r13
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF1u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;
     *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF8u;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&CalcHabitabilityAdaptedFast);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                         // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u; // add rsp, 0x28
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u;
     *p++ = 0x41u; *p++ = 0x5Bu;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u;           // mov rcx, rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x70u; // mov [rsp+0x70], rax
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x70u;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_CalcHab_SSE2", site_addr, orig, 7u, stub);
 }
 
-// CEventScope::GetOwner (0x0042A160) — Auto-Decoded O(1) BSF Jump Table
 alignas(64) uintptr_t g_getowner_lut[64]{};
 
-// Symbolically traces the x64 BST starting at bst_start_va for a single-bit rax = (1ULL << bit).
-// Stops immediately when it reaches any non-BST instruction (the actual case basic block).
 uintptr_t TraceScopeBstCase(uintptr_t fn_base, size_t fn_size, uintptr_t bst_start_va, uint64_t init_rax) noexcept {
     const uint8_t* const code = reinterpret_cast<const uint8_t*>(fn_base);
     uintptr_t ip = bst_start_va;
@@ -1221,7 +1221,6 @@ uint32_t InstallGetOwnerJumpTable(uintptr_t fn_va) {
     return valid_cases;
 }
 
-// CArray<T_0x2E>::Clear (0x002CEBF0) — Empty Leaf + Stride Add
 using FnArr2EClear = void(__fastcall*)(uint8_t* arr);
 using FnElemDtor   = void(__fastcall*)(void* elem, int32_t flags);
 FnArr2EClear g_orig_arr2e_clear = nullptr;
@@ -1241,7 +1240,6 @@ void __fastcall DetourArr2EClear(uint8_t* arr) {
     *reinterpret_cast<int32_t*>(arr + 0x14u) = 0;
 }
 
-// CLocalisationDatabase::Find (0x01D55E20) — O(1) Flat Open-Addressed Hash
 struct LocResult {
     const char* str;
     uint32_t    len;
@@ -1334,8 +1332,6 @@ bool TryAdvanceAndBuildLocTableLocked(
         return true;
     }
 
-    // Defer hash rebuild during startup loc loading until kLocStableReadThresh consecutive
-    // reads observe identical (entries, count, arena_used).
     if (slot->last_entries != entries || slot->last_count != count ||
         slot->last_arena_used != arena_used) {
         slot->last_entries    = entries;
@@ -1383,14 +1379,12 @@ bool TryAdvanceAndBuildLocTableLocked(
                 break;
             }
             if (dst.slots[idx].key == k) {
-                // Keep FIRST occurrence to match std::lower_bound exactly!
                 break;
             }
             idx = (idx + 1u) & dst.mask;
         }
     }
 
-    // Re-verify the DB did not mutate mid-build before publishing.
     if (*reinterpret_cast<const LocEntry* const*>(db + 0x38u) != entries ||
         *reinterpret_cast<const int32_t*>(db + 0x44u) != count ||
         *reinterpret_cast<const uint32_t*>(arena + 0x34u) != arena_used) {
@@ -1469,7 +1463,6 @@ LocResult* __fastcall DetourLocDbFind(const uint8_t* db, LocResult* out, uint64_
     return out;
 }
 
-// CContainerWindow::FindChildByName (0x01DDA1A0) — Zero-Alloca ASCII Scan
 using FnGuiFindChild = void*(__fastcall*)(const uint8_t* name_cstr, const uint8_t* names_arr, const uint8_t* ptrs_arr);
 FnGuiFindChild g_orig_gui_find_child = nullptr;
 
@@ -1493,7 +1486,7 @@ void* __fastcall DetourGuiFindChild(const uint8_t* name_cstr, const uint8_t* nam
         const unsigned char c = static_cast<unsigned char>(src[i]);
         if (c == 0u) {
             lower_buf[i] = '\0';
-            eff_len = i + 1; // strncmp compares up to and including NUL!
+            eff_len = i + 1;
             break;
         }
         if (c >= 0x80u) {
@@ -1520,7 +1513,6 @@ void* __fastcall DetourGuiFindChild(const uint8_t* name_cstr, const uint8_t* nam
     return nullptr;
 }
 
-// CGui::Update (0x01DC6BC0..0x01DC6CD1) — O(K*N) -> O(N+K) Batch Window Delete
 using FnGuiObjDtor = void(__fastcall*)(void* obj, int32_t flags);
 
 void***  g_gui_def_arr_ptr = nullptr;
@@ -1537,7 +1529,6 @@ void __fastcall FastFlushDeferredGuiDeletes(uint8_t* gui) {
     const int32_t win_cnt = *reinterpret_cast<const int32_t*>(gui + 0x174u);
 
     if (snap_cnt >= 8 && win_cnt >= 32 && win_arr != nullptr) {
-        // Build open-addressed pointer set for snap_cnt deferred deletions (O(K))
         size_t cap = 32u;
         const size_t want = static_cast<size_t>(snap_cnt) * 2u;
         while (cap < want) cap <<= 1;
@@ -1555,7 +1546,6 @@ void __fastcall FastFlushDeferredGuiDeletes(uint8_t* gui) {
             g_gui_del_hashset[idx] = p;
         }
 
-        // Single-pass O(N) compaction of CGui::m_AllWindows
         int32_t out_n = 0;
         for (int32_t i = 0; i < win_cnt; ++i) {
             void* const w = win_arr[i];
@@ -1577,7 +1567,6 @@ void __fastcall FastFlushDeferredGuiDeletes(uint8_t* gui) {
         *reinterpret_cast<int32_t*>(gui + 0x174u) = out_n;
         g_gui_batch_del_hits.fetch_add(static_cast<uint64_t>(snap_cnt), std::memory_order_relaxed);
 
-        // Invoke virtual destructors in exact reverse order (re-reading *g_gui_def_arr_ptr in case of growth)
         for (int32_t i = snap_cnt - 1; i >= 0; --i) {
             void* const obj = (*g_gui_def_arr_ptr)[i];
             if (obj) {
@@ -1586,7 +1575,6 @@ void __fastcall FastFlushDeferredGuiDeletes(uint8_t* gui) {
             }
         }
     } else {
-        // Small-batch exact vanilla order
         for (int32_t i = snap_cnt - 1; i >= 0; --i) {
             void* const obj = (*g_gui_def_arr_ptr)[i];
             void** const wa = *reinterpret_cast<void***>(gui + 0x168u);
@@ -1605,7 +1593,6 @@ void __fastcall FastFlushDeferredGuiDeletes(uint8_t* gui) {
         }
     }
 
-    // Shift any newly queued deletions (appended during destructors) down to index 0
     const int32_t new_cnt = *g_gui_def_cnt_ptr;
     const int32_t rem     = new_cnt - snap_cnt;
     if (rem > 0) {
@@ -1639,7 +1626,6 @@ bool InstallGuiBatchDeleteStub(uintptr_t loop_site, uintptr_t loop_done) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_G5_GuiBatchDel", loop_site, orig, 7u, stub);
 }
 
-// CTimer::CTimer (0x01D605E0) & CTimer::~CTimer (0x01D60760) — O(1) Unlink
 struct TimerListNode {
     void*          obj;
     TimerListNode* prev;
@@ -1663,7 +1649,7 @@ uintptr_t        g_timer_vtbl_a_va      = 0u;
 uintptr_t        g_timer_vtbl_b_va      = 0u;
 
 struct TimerMapEntry {
-    uintptr_t      key;  // 0 = empty, 1 = tombstone
+    uintptr_t      key;
     TimerListNode* node;
 };
 
@@ -1814,7 +1800,7 @@ void* __fastcall DetourTimerDtor(void* self, int32_t flags) {
     return g_orig_timer_dtor(self, flags);
 }
 
-} // namespace
+}
 
 bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
     g_stats = SimDeepAccelStats{};
@@ -1822,7 +1808,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
     g_country_hi_delta = s.off_country_hi_delta;
     g_zero_seed_hash = ComputeEventScopeSeedHash(0u);
 
-    // CModifierNode::InvalidateDependents + MarkNodeDirty
     if (cfg.modnode_inval_opt) {
         if (s.rva_modnode_inval_dep_fn && s.rva_modmgr_ptr && s.rva_modnode_mark_rec_fn) {
             g_modmgr_ptr_va        = host_base + s.rva_modmgr_ptr;
@@ -1854,8 +1839,7 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         }
     }
 
-    // CVariableValue 5-function dynamic 4 KB scope-change bitset
-    if (cfg.varval_bitset_fast && s.rva_varval_has_scope_fn) {
+    if (cfg.varval_bitset_fast && s.rva_varval_has_scope_fn && s.near_varval_has_scope_fn >= 5u) {
         const uintptr_t hs_va = host_base + s.rva_varval_has_scope_fn;
         auto orig_probe = reinterpret_cast<FnVarValHasScope>(hs_va);
         std::memset(g_scope_tok_bits, 0, sizeof(g_scope_tok_bits));
@@ -1866,31 +1850,36 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
                 g_scope_tok_bits[t >> 6] |= (1ULL << (t & 63u));
             }
         }
+        g_orig_varval_has_scope = orig_probe;
         g_scope_bits_ready = true;
 
-        // 0x003E6CF0 starts with `48 8B D1 (mov rdx, rcx)` + `4C 8D 05 rel32 (lea r8, [rip - rva] = host_base)` (10B).
-        // Build relocated original trampoline (`mov rdx, rcx; movabs r8, host_base; jmp hs_va+10`) + raw near-5 jump!
         uint8_t hs_orig[10]{};
         if (perf_hook::SafeReadBytes(hs_va, hs_orig, sizeof(hs_orig)) &&
             hs_orig[0] == 0x48u && hs_orig[1] == 0x8Bu && hs_orig[2] == 0xD1u &&
             hs_orig[3] == 0x4Cu && hs_orig[4] == 0x8Du && hs_orig[5] == 0x05u) {
+            int32_t lea_rel32 = 0;
+            std::memcpy(&lea_rel32, hs_orig + 6u, 4u);
+            const uintptr_t lea_tgt = static_cast<uintptr_t>(static_cast<int64_t>(hs_va + 10u) + lea_rel32);
             bool is_near = false;
             uint8_t* pool = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(hs_va, 64u, &is_near));
             if (pool && is_near) {
                 uint8_t* tp = pool;
-                // Relocated original fallback: mov rdx, rcx; movabs r8, host_base; jmp hs_va + 10
                 *tp++ = 0x48u; *tp++ = 0x8Bu; *tp++ = 0xD1u;
                 *tp++ = 0x49u; *tp++ = 0xB8u;
-                std::memcpy(tp, &host_base, 8u); tp += 8u;
+                std::memcpy(tp, &lea_tgt, 8u); tp += 8u;
                 if (EmitRel32Jmp(tp, hs_va + 10u)) {
                     uint8_t* entry_stub = tp;
                     const uintptr_t det_va = reinterpret_cast<uintptr_t>(&DetourVarValHasScope);
                     *tp++ = 0x48u; *tp++ = 0xB8u;
                     std::memcpy(tp, &det_va, 8u); tp += 8u;
-                    *tp++ = 0xFFu; *tp++ = 0xE0u; // jmp rax
+                    *tp++ = 0xFFu; *tp++ = 0xE0u;
+                    FlushInstructionCache(GetCurrentProcess(), pool, static_cast<SIZE_T>(tp - pool));
                     g_orig_varval_has_scope = reinterpret_cast<FnVarValHasScope>(pool);
+                    MemoryBarrier();
                     if (perf_hook::InstallRawNear5Jump("STELLARIS_D2_HasScope", hs_va, hs_orig, 10u, entry_stub)) {
                         ++g_stats.d2_varval_hooks;
+                    } else {
+                        g_orig_varval_has_scope = orig_probe;
                     }
                 }
             }
@@ -1931,7 +1920,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         }
     }
 
-    // CEventScope remaining lifecycle
     if (cfg.event_scope_lifecycle && s.rva_event_scope_vtbl_a && s.rva_event_scope_vtbl_b) {
         g_scope_vtbl_a_va = host_base + s.rva_event_scope_vtbl_a;
         g_scope_vtbl_b_va = host_base + s.rva_event_scope_vtbl_b;
@@ -1978,7 +1966,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         }
     }
 
-    // CGalaxy Hyperlane Distance Cache (Clear + 4 GetDist siblings)
     if (cfg.galaxy_dist_cache && s.rva_galaxy_clear_dist_fn) {
         if (HookFn("STELLARIS_D4_GalClearDist", host_base, s.rva_galaxy_clear_dist_fn,
                    s.near_galaxy_clear_dist_fn,
@@ -2037,7 +2024,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         }
     }
 
-    // Remaining 3 hot inlined CModifier scans
     if (cfg.combat_hab_mod_simd && s.rva_mod_def_db_ptr) {
         g_mod_def_db_ptr_va = host_base + s.rva_mod_def_db_ptr;
         if (s.rva_shipsize_get_mod_val) {
@@ -2071,8 +2057,7 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         }
     }
 
-    // CEventScope::GetOwner O(1) BSF jump table
-    if (cfg.event_scope_getowner && s.rva_event_scope_getowner_fn) {
+    if (cfg.event_scope_getowner && s.rva_event_scope_getowner_fn && s.near_event_scope_getowner_fn >= 5u) {
         g_stats.d8_getowner_cases = InstallGetOwnerJumpTable(host_base + s.rva_event_scope_getowner_fn);
     }
 
@@ -2083,7 +2068,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
                                          reinterpret_cast<void**>(&g_orig_arr2e_clear));
     }
 
-    // CLocalisationDatabase::Find O(1) flat hash sidecar
     if (cfg.loc_db_hash_sidecar && s.rva_loc_db_find_fn && s.rva_loc_str_arena_ptr) {
         g_loc_str_arena_va = host_base + s.rva_loc_str_arena_ptr;
         g_stats.u1_loc_db_hooked = HookFn("STELLARIS_U1_LocDbFind", host_base,
@@ -2092,7 +2076,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
                                           reinterpret_cast<void**>(&g_orig_loc_db_find));
     }
 
-    // CContainerWindow::FindChildByName zero-alloca ASCII fast scan
     if (cfg.gui_find_child_fast && s.rva_gui_find_child_fn) {
         g_stats.u2_gui_find_hooked = HookFn("STELLARIS_U2_GuiFindChild", host_base,
                                             s.rva_gui_find_child_fn, s.near_gui_find_child_fn,
@@ -2100,7 +2083,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
                                             reinterpret_cast<void**>(&g_orig_gui_find_child));
     }
 
-    // CGui::Update deferred-delete O(K*N) -> O(N+K) batch removal
     if (cfg.gui_batch_delete_opt && s.rva_gui_update_loop_site && s.rva_gui_update_loop_done &&
         s.rva_gui_deferred_del_arr && s.rva_gui_deferred_del_cnt) {
         g_gui_def_arr_ptr = reinterpret_cast<void***>(host_base + s.rva_gui_deferred_del_arr);
@@ -2110,7 +2092,6 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
             host_base + s.rva_gui_update_loop_done);
     }
 
-    // CTimer::~CTimer O(N) -> O(1) linked-list node hash index
     if (cfg.timer_dtor_o1_index && s.rva_timer_ctor_fn && s.rva_timer_dtor_fn &&
         s.rva_timer_list_head && s.rva_timer_list_tail && s.rva_timer_list_cnt &&
         s.rva_timer_list_iter && s.rva_timer_vtbl_a && s.rva_timer_vtbl_b &&
@@ -2137,23 +2118,19 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
 }
 
 void NotifySessionReset() noexcept {
-    // Invalidate CModifierNode edge TLS caches across Save-Reload / New Game
     g_mod_edge_session_gen.fetch_add(1u, std::memory_order_acq_rel);
-    for (uint32_t i = 0u; i < 4096u; ++i) {
+    for (uint32_t i = 0u; i < 65536u; ++i) {
         g_parent_inval_gen[i].fetch_add(2u, std::memory_order_acq_rel);
     }
 
-    // Invalidate CGalaxy hyperlane distance L1+L2 caches (preserve even/odd parity)
     g_galaxy_dist_epoch.fetch_add(2ULL, std::memory_order_acq_rel);
 
-    // Clear CTimer linked-list index under lock so stale TimerListNode* can never dangle
     LockTimerMap();
     g_timer_map.clear();
     g_timer_map_used = 0u;
     g_timer_map_tomb = 0u;
     UnlockTimerMap();
 
-    // Reset CLocalisationDatabase sidecar tables safely under exclusive SRWLOCK
     for (uint32_t i = 0u; i < kMaxLocDbSlots; ++i) {
         AcquireSRWLockExclusive(&g_loc_db_slots[i].rw_lock);
         g_loc_db_slots[i].valid           = false;
@@ -2181,4 +2158,4 @@ bool IsScopeBstDispatchOpcode(const uint8_t* bytes4) noexcept {
     return IsBstDispatchHead(bytes4);
 }
 
-} // namespace stellaris_sim_deep
+}

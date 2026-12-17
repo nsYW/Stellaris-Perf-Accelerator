@@ -68,22 +68,28 @@ bool HookFn(const char* name, uintptr_t host_base, uint32_t rva, uint8_t near_le
     return eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 14u, detour, out_orig);
 }
 
-// Bit-exact (a * b) / 100000 truncating toward zero (identical to Stellaris CFixedPoint::operator*)
 __forceinline int64_t MulDiv1e5Exact(int64_t a, int64_t b) noexcept {
     if (a == 0 || b == 0) return 0;
-    const uint64_t ua = static_cast<uint64_t>(a + 0xB504F333LL);
-    const uint64_t ub = static_cast<uint64_t>(b + 0xB504F333LL);
+    const uint64_t ua = static_cast<uint64_t>(a) + 0xB504F333ULL;
+    const uint64_t ub = static_cast<uint64_t>(b) + 0xB504F333ULL;
     if (ua <= 0x16A09E666ULL && ub <= 0x16A09E666ULL) {
         return (a * b) / 100000LL;
     }
+    int64_t hi = 0;
+    const int64_t lo = _mul128(a, b, &hi);
+    if (hi > -50000LL && hi < 50000LL) {
+        int64_t rem = 0;
+        return _div128(hi, lo, 100000LL, &rem);
+    }
+    const uint64_t abs_a = (a < 0) ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+    const uint64_t abs_b = (b < 0) ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
     int64_t big = a, small = b;
-    if (big < small) { big = b; small = a; }
+    if (abs_a < abs_b) { big = b; small = a; }
     const int64_t q = big / 100000LL;
     const int64_t r = big - q * 100000LL;
     return q * small + (r * small) / 100000LL;
 }
 
-// Fast SIMD + J-ZMC CModifier lookup + bit-5 clamp (bit-exact with 0x002D3F00)
 __forceinline int64_t GetModValClampedFast(const uint8_t* mod, int32_t id) noexcept {
     if (!mod) return 0;
     const int32_t idx = stellaris_deep::FindEconModKeyFast(mod, id);
@@ -106,7 +112,15 @@ __forceinline const uint8_t* ResolvePoolObj(const uint8_t* const* pool_slot,
         reinterpret_cast<uintptr_t>(null_slot));
 }
 
-// FleetCombatCache (0x02EEA90) + ShipUpdate Miss (0x02EE3BF) + SObj0xAA POD MoveCtor
+__forceinline const uint8_t* ResolvePoolHitOnly(const uint8_t* const* pool_slot,
+                                                uint32_t handle_id,
+                                                uint32_t id_off) noexcept {
+    return stellaris_common::ResolvePoolHitOnly(
+        reinterpret_cast<uintptr_t>(pool_slot),
+        handle_id,
+        id_off);
+}
+
 uintptr_t g_sobj_vt0 = 0u;
 uintptr_t g_sobj_vt1 = 0u;
 uintptr_t g_sobj_vt2 = 0u;
@@ -170,7 +184,6 @@ bool ExtractSObjAaVtables(uintptr_t movector_addr) noexcept {
 }
 
 bool InstallFcCacheEmptySkipStub(uintptr_t site_addr, uintptr_t dtor_tgt, uintptr_t next_tgt) {
-    // 0x02EF07D: 44 8B 43 30 44 89 85 C0 02 00 00 (11 bytes)
     static constexpr uint8_t kExp[11] = {
         0x44u, 0x8Bu, 0x43u, 0x30u, 0x44u, 0x89u, 0x85u, 0xC0u, 0x02u, 0x00u, 0x00u
     };
@@ -183,7 +196,6 @@ bool InstallFcCacheEmptySkipStub(uintptr_t site_addr, uintptr_t dtor_tgt, uintpt
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Check if all 7 array sizes at [rsp+0x64/7C/94/AC/C4/DC/F4] and word [rsp+0xF8] are 0
     *p++ = 0x0Fu; *p++ = 0xB7u; *p++ = 0x84u; *p++ = 0x24u;
     uint32_t d = 0xF8u; std::memcpy(p, &d, 4u); p += 4u;
     static constexpr uint32_t kSizeOffs[7] = {0x64u, 0x7Cu, 0x94u, 0xACu, 0xC4u, 0xDCu, 0xF4u};
@@ -197,9 +209,8 @@ bool InstallFcCacheEmptySkipStub(uintptr_t site_addr, uintptr_t dtor_tgt, uintpt
     }
     *p++ = 0x85u; *p++ = 0xC0u;
     uint8_t* jnz_patch = p;
-    *p++ = 0x75u; *p++ = 0x00u; // rel8 patched below
+    *p++ = 0x75u; *p++ = 0x00u;
 
-    // All 7 sizes & word are 0! Check if all 7 data ptrs [rsp+0x58/70/88/A0/B8/D0/E8] are NULL
     *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x58u;
     static constexpr uint32_t kPtrOffs[6] = {0x70u, 0x88u, 0xA0u, 0xB8u, 0xD0u, 0xE8u};
     for (uint32_t off : kPtrOffs) {
@@ -214,7 +225,6 @@ bool InstallFcCacheEmptySkipStub(uintptr_t site_addr, uintptr_t dtor_tgt, uintpt
     if (!EmitRel32Jcc(p, 0x84u, next_tgt)) return false;
     if (!EmitRel32Jmp(p, dtor_tgt)) return false;
 
-    // non_empty:
     const ptrdiff_t rel8 = p - (jnz_patch + 2);
     if (rel8 < -128 || rel8 > 127) return false;
     jnz_patch[1] = static_cast<uint8_t>(rel8);
@@ -226,7 +236,6 @@ bool InstallFcCacheEmptySkipStub(uintptr_t site_addr, uintptr_t dtor_tgt, uintpt
 }
 
 bool InstallShipUpdMissStaticEmptyStub(uintptr_t site_addr) {
-    // 0x02EE3BF: 0F 57 C0 33 C0 0F 11 44 24 20 (10 bytes), +0xD1 has 41 0F BA EE 08 (bts r14d, 8), +0xD6 = join target
     static constexpr uint8_t kExpHead[10] = {0x0Fu, 0x57u, 0xC0u, 0x33u, 0xC0u, 0x0Fu, 0x11u, 0x44u, 0x24u, 0x20u};
     static constexpr uint8_t kExpBts[5]   = {0x41u, 0x0Fu, 0xBAu, 0xEEu, 0x08u};
     uint8_t orig[10]{};
@@ -250,7 +259,6 @@ bool InstallShipUpdMissStaticEmptyStub(uintptr_t site_addr) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_ShipUpd_StaticEmpty", site_addr, orig, sizeof(orig), stub);
 }
 
-// CCheckModifierValueTrigger::GetValue (0x01B1C2B0) Fast Fuse
 using FnGetModHolder    = const uint8_t*(__fastcall*)(const void* scope);
 using FnCheckModValTrig = uint8_t(__fastcall*)(const uint8_t* trig, const void* scope, int64_t* out_val);
 using FnHolderIsValid   = uint8_t(__fastcall*)(const uint8_t* holder);
@@ -263,7 +271,6 @@ uint8_t __fastcall DetourCheckModValTrigger(const uint8_t* trig, const void* sco
     if (!holder) return 0u;
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(holder);
     const uint8_t* v78 = *reinterpret_cast<const uint8_t* const*>(vt + 0x78u);
-    // Fast skip virtual call when v[0x78] is trivial `mov al, 1; ret` (B0 01 C3)
     bool valid = false;
     if (v78[0] == 0xB0u && v78[1] == 0x01u && v78[2] == 0xC3u) {
         valid = true;
@@ -278,7 +285,6 @@ uint8_t __fastcall DetourCheckModValTrigger(const uint8_t* trig, const void* sco
     return 1u;
 }
 
-// CScopeSwitchTrigger ErrorLog Once-Dedup (0x01AF74AC -> 0x01AF768D)
 constexpr uint32_t kErrDedupSlots = 4096u;
 constexpr uint32_t kErrDedupMask  = kErrDedupSlots - 1u;
 alignas(64) std::atomic<uint64_t> g_scope_err_keys[kErrDedupSlots]{};
@@ -294,27 +300,25 @@ uint8_t __fastcall HelperShouldSuppressScopeErr(const void* trig_ptr, const void
     h ^= (h >> 27u);
     h *= 0x94D049BB133111EBULL;
     h ^= (h >> 31u);
-    const uint64_t key = h | 1ULL; // never 0
+    const uint64_t key = h | 1ULL;
 
     uint32_t sl = static_cast<uint32_t>(key) & kErrDedupMask;
     for (uint32_t probe = 0u; probe < 8u; ++probe) {
         uint64_t cur = g_scope_err_keys[sl].load(std::memory_order_relaxed);
-        if (cur == key) return 1u; // already logged once -> suppress duplicate!
+        if (cur == key) return 1u;
         if (cur == 0ULL) {
             if (g_scope_err_keys[sl].compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
-                return 0u; // first occurrence -> allow engine to log verbatim!
+                return 0u;
             }
             if (cur == key) return 1u;
         }
         sl = (sl + 1u) & kErrDedupMask;
     }
-    // Table probe saturated -> overwrite primary slot and allow log
     g_scope_err_keys[static_cast<uint32_t>(key) & kErrDedupMask].store(key, std::memory_order_relaxed);
     return 0u;
 }
 
 bool InstallScopeSwitchErrDedupStub(uintptr_t site_addr, uintptr_t skip_tgt) {
-    // 0x01AF74AC (20B): mov rax, [rdi+0xC8]; cmp byte [rax+0x199], 0; jne skip_tgt
     static constexpr uint8_t kExp[16] = {
         0x48u, 0x8Bu, 0x87u, 0xC8u, 0x00u, 0x00u, 0x00u,
         0x80u, 0xB8u, 0x99u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x85u
@@ -323,7 +327,6 @@ bool InstallScopeSwitchErrDedupStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (std::memcmp(orig, kExp, sizeof(kExp)) != 0) return false;
 
-    // Detect scope_ptr reg at site-0x3E: 4D 8B C6 (r14) vs 4C 8B C6 (rsi).
     uint8_t mov_r8[3]{};
     if (!perf_hook::SafeReadBytes(site_addr - 0x3Eu, mov_r8, sizeof(mov_r8)) ||
         (mov_r8[0] != 0x4Cu && mov_r8[0] != 0x4Du) || mov_r8[1] != 0x8Bu || mov_r8[2] != 0xC6u) {
@@ -336,26 +339,23 @@ bool InstallScopeSwitchErrDedupStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Original fast check: mov rax, [rdi+0xC8]; cmp byte ptr [rax+0x199], 0; jne skip_tgt
     std::memcpy(p, orig, 14u); p += 14u;
     if (!EmitRel32Jcc(p, 0x85u, skip_tgt)) return false;
 
-    // Save volatile regs (6 pushes = 48B + sub rsp 0x20 = 80B; verify alignment:
-    // host function stack is 16B aligned -> 6 pushes (48B, 0 mod 16) + sub rsp, 0x20 -> 16B aligned!)
     *p++ = 0x51u;
     *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x50u;
     *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xCFu;
-    *p++ = scope_reg_rex; *p++ = 0x8Bu; *p++ = 0xD6u; // mov rdx, rsi (v4.6.2) / r14 (v4.6.1)
+    *p++ = scope_reg_rex; *p++ = 0x8Bu; *p++ = 0xD6u;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&HelperShouldSuppressScopeErr);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &helper_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u; // add rsp, 0x20
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
     *p++ = 0x41u; *p++ = 0x59u;
@@ -369,14 +369,12 @@ bool InstallScopeSwitchErrDedupStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_ScopeSwitch_ErrDedup", site_addr, orig, sizeof(orig), stub);
 }
 
-// CModifierChildren::Clear (0x002D8330) + CopyChildren (0x002D7A10) Devirt
-// + ModClearParFor (0x0039D0E0) 256-Slot TLS Deferred Refcount Batching
 struct alignas(8) SChildEntry {
-    uint8_t* child;    // +0x00
-    uint64_t weight;   // +0x08
-    uint8_t* source;   // +0x10
-    uint32_t flags32;  // +0x18
-    uint8_t  flag8;    // +0x1C
+    uint8_t* child;
+    uint64_t weight;
+    uint8_t* source;
+    uint32_t flags32;
+    uint8_t  flag8;
     uint8_t  pad[3];
 };
 static_assert(sizeof(SChildEntry) == 0x20u);
@@ -399,12 +397,12 @@ struct ModClearBatchSlot {
     uint8_t* ch          = nullptr;
     uint8_t* pool        = nullptr;
     int32_t  pending_dec = 0;
-    uint32_t dirty_pos   = 0u; // index inside ModClearBatchTable::dirty[]
+    uint32_t dirty_pos   = 0u;
 };
 static_assert(sizeof(ModClearBatchSlot) == 24u, "ModClearBatchSlot must be 24 bytes");
 
 struct ModClearBatchTable {
-    static constexpr uint32_t kSlots  = 1024u; // 1024 x 24B + 2KB dirty list = 26 KB heap-allocated per thread
+    static constexpr uint32_t kSlots  = 1024u;
     static constexpr uint32_t kMask   = kSlots - 1u;
     static constexpr uint32_t kProbes = 8u;
     ModClearBatchSlot slots[kSlots]{};
@@ -470,7 +468,6 @@ __declspec(noinline) void FlushModClearSlot(ModClearBatchTable& tbl, uint32_t id
     sl.ch          = nullptr;
     sl.pool        = nullptr;
     sl.pending_dec = 0;
-    // O(1) swap-remove from dirty[] BEFORE recursive ReleasePooledChildWithDec!
     const uint32_t dpos = sl.dirty_pos;
     const uint32_t last = --tbl.dirty_cnt;
     if (dpos != last) {
@@ -488,8 +485,6 @@ __declspec(noinline) void FlushAllModClearSlots(ModClearBatchTable& tbl) noexcep
     }
 }
 
-// Probe batch_tbl BEFORE touching *ch! Because batch_tbl only ever stores verified pooled_vt pointers,
-// a hit increments pending_dec immediately with ZERO dereference of *ch.
 __forceinline bool ProbeModClearBatchHit(ModClearBatchTable& tbl,
                                          uint8_t* ch,
                                          uint8_t* pool,
@@ -612,7 +607,6 @@ void __fastcall DetourModChildrenClear(uint8_t* arr, uint8_t* pool) {
     }
 
     if (cnt >= 4 && pool != nullptr) {
-        // 16-slot direct-mapped stack coalescer for unbatched clears (e.g. 0x04039D0)
         uint8_t* c_keys[16]{};
         LONG     c_cnts[16]{};
         for (int32_t i = 0; i < cnt; ++i) {
@@ -687,11 +681,9 @@ void __fastcall DetourModChildrenCopy(uint8_t* dst, const uint8_t* src, uint8_t*
     const uintptr_t pooled_vt = g_pooled_mod_vtable;
     const uintptr_t null_src  = g_cmod_null_source;
 
-    // Bulk copy SChildEntry payload once; only patch non-pooled children or non-null sources below.
     std::memcpy(ddata, sdata, static_cast<size_t>(src_cnt) * sizeof(SChildEntry));
 
     if (src_cnt < 16) {
-        // Fast consecutive duplicate coalescing (zero stack setup for small copies)
         uint8_t* prev_ch  = nullptr;
         LONG     prev_inc = 0;
         for (int32_t i = 0; i < src_cnt; ++i) {
@@ -726,7 +718,6 @@ void __fastcall DetourModChildrenCopy(uint8_t* dst, const uint8_t* src, uint8_t*
             _InterlockedExchangeAdd(reinterpret_cast<volatile LONG*>(prev_ch + 0xB8u), prev_inc);
         }
     } else {
-        // 32-slot direct-mapped stack coalescer for larger copies (coalesces both consecutive & non-consecutive duplicates)
         uint8_t* c_keys[32]{};
         LONG     c_cnts[32]{};
         for (int32_t i = 0; i < src_cnt; ++i) {
@@ -766,7 +757,6 @@ void __fastcall DetourModChildrenCopy(uint8_t* dst, const uint8_t* src, uint8_t*
     *reinterpret_cast<int32_t*>(dst + 0x14u) = needed;
 }
 
-// CCountry::ExpandSensorBFS (0x00834BA0) — Dial's Algorithm O(V + E)
 using FnExpandSensorBfs = void(__fastcall*)(const uint8_t* country, uint8_t* state, uint8_t* out_arr, uint8_t flag);
 using FnSensorOutInsert = void(__fastcall*)(uint8_t* out_arr, int32_t idx, const uint32_t* val);
 using FnBfsBypass1      = uint8_t(__fastcall*)(const uint8_t* btype, const uint8_t* country, uint32_t z);
@@ -793,7 +783,7 @@ FnBfsBypass8      g_fn_bfs_b8 = nullptr;
 struct SensorDialTls {
     static constexpr uint32_t kMaxRange  = 256u;
     static constexpr uint32_t kMaxSys    = 65536u;
-    static constexpr uint32_t kBuckets   = 512u; // power-of-2 > kMaxRange + 1
+    static constexpr uint32_t kBuckets   = 512u;
     uint32_t                                             gen    = 1u;
     bool                                                 in_use = false;
     algo_core::DialBucketQueue<const uint8_t*, kBuckets> dial{};
@@ -821,7 +811,6 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
         return;
     }
 
-    // Check max initial range fits in Dial's buckets
     const uint8_t* q_entries = *reinterpret_cast<const uint8_t* const*>(queue + 0x08u);
     uint32_t max_r = 0u;
     for (int32_t i = 0; i < init_cnt; ++i) {
@@ -849,13 +838,14 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
     }
     const uint32_t cur_gen = d.gen;
     d.dial.Reset(0u);
-    d.dial.Push(0u, nullptr); // Pin cur_cost = 0 so initial frontier entries in arbitrary r order all fit
+    d.dial.Push(0u, nullptr);
 
     int32_t* pos_arr = **reinterpret_cast<int32_t***>(state + 8u);
 
     auto push_bucket = [&](const uint8_t* sys, uint32_t r) {
+        if (!sys) return;
         const uint32_t sidx = *reinterpret_cast<const uint32_t*>(sys + 8u) & 0x00FFFFFFu;
-        if (sidx >= SensorDialTls::kMaxSys) return;
+        if (sidx >= gal_cap || sidx >= SensorDialTls::kMaxSys) return;
         if (pos_arr[sidx] == -2) return;
         if (d.best_gen[sidx] == cur_gen && d.best_r[sidx] >= r) return;
         d.best_gen[sidx] = cur_gen;
@@ -863,11 +853,10 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
         (void)d.dial.Push(max_r - r, sys);
     };
 
-    // Move initial frontier into Dial buckets (preserve LIFO order by iterating 0..init_cnt-1)
     for (int32_t i = 0; i < init_cnt; ++i) {
         const uint8_t* sys = *reinterpret_cast<const uint8_t* const*>(q_entries + static_cast<size_t>(i) * 16u);
         const uint32_t r   = *reinterpret_cast<const uint32_t*>(q_entries + static_cast<size_t>(i) * 16u + 8u);
-        push_bucket(sys, r);
+        if (sys) push_bucket(sys, r);
     }
     *reinterpret_cast<int32_t*>(queue + 0x14u) = 0;
 
@@ -883,7 +872,6 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
 
         pos_arr[sidx] = -2;
 
-        // Append sys_id to out_arr (inline when capacity permits)
         const int32_t o_sz  = *reinterpret_cast<const int32_t*>(out_arr + 0x14u);
         const int32_t o_cap = *reinterpret_cast<const int32_t*>(out_arr + 0x10u);
         if (o_sz < o_cap) {
@@ -896,19 +884,17 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
         if (r <= 1u) continue;
         const uint32_t next_r = r - 1u;
 
-        // 1. Hyperlane neighbors (sys + 0x650, count +0x65C, stride 0x20, target id at +0x08)
         const int32_t hl_cnt = *reinterpret_cast<const int32_t*>(sys + 0x65Cu);
         if (hl_cnt > 0) {
             const uint8_t* hl_arr = *reinterpret_cast<const uint8_t* const*>(sys + 0x650u);
             for (int32_t h = 0; h < hl_cnt; ++h) {
                 const uint32_t nb_id = *reinterpret_cast<const uint32_t*>(
                     hl_arr + static_cast<size_t>(h) * 0x20u + 8u);
-                const uint8_t* nb = ResolvePoolObj(g_galactic_db_slot, g_invalid_gal_slot, nb_id, 8u);
+                const uint8_t* nb = ResolvePoolHitOnly(g_galactic_db_slot, nb_id, 8u);
                 if (nb) push_bucket(nb, next_r);
             }
         }
 
-        // 2. Bypasses (sys + 0x670, count +0x67C, uint32_t bypass handles)
         const int32_t bp_cnt = *reinterpret_cast<const int32_t*>(sys + 0x67Cu);
         if (bp_cnt > 0) {
             const uint32_t* bp_ids = *reinterpret_cast<const uint32_t* const*>(sys + 0x670u);
@@ -966,8 +952,7 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
                             g_bypass_pool_slot, g_null_bypass_slot, conn_ids[ci], 8u);
                         if (!dst_bp) continue;
                         const uint32_t dst_sys_id = *reinterpret_cast<const uint32_t*>(dst_bp + 0x78u);
-                        const uint8_t* dst_sys = ResolvePoolObj(
-                            g_galactic_db_slot, g_invalid_gal_slot, dst_sys_id, 8u);
+                        const uint8_t* dst_sys = ResolvePoolHitOnly(g_galactic_db_slot, dst_sys_id, 8u);
                         if (dst_sys) push_bucket(dst_sys, next_r);
                     }
                 }
@@ -976,7 +961,6 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
     }
 }
 
-// CTechnology::CanResearch (0x0085B090) Cheap-Checks-First Reorder
 using FnTechCanRes      = uint8_t(__fastcall*)(const uint8_t* tech, const uint8_t* country, void* tooltip);
 using FnTechCheckPot    = uint8_t(__fastcall*)(const uint8_t* tech, const uint8_t* country);
 using FnTechInQueue     = uint8_t(__fastcall*)(const uint8_t* tech_mgr, const uint8_t* tech);
@@ -1003,11 +987,9 @@ uint8_t __fastcall DetourTechCanResearch(const uint8_t* tech, const uint8_t* cou
     if (!(*reinterpret_cast<const FnObjValidV1*>(cvt + 8u))(c18)) return 0u;
 
     const uint8_t* tmgr = country + 0x1AA0u;
-    // O(1) checks BEFORE expensive CheckPotential script trigger!
     if (g_fn_tech_already_res(tmgr, tech, 0u)) return 0u;
     if (g_fn_tech_in_queue(tmgr, tech)) return 0u;
 
-    // Guaranteed research options bypass prereqs & tier check (still require CheckPotential)
     const int32_t guar_cnt = *reinterpret_cast<const int32_t*>(country + 0x1B74u);
     if (guar_cnt > 0) {
         const uint8_t* const* guar_arr = *reinterpret_cast<const uint8_t* const* const*>(country + 0x1B68u);
@@ -1026,9 +1008,7 @@ uint8_t __fastcall DetourTechCanResearch(const uint8_t* tech, const uint8_t* cou
     return g_fn_tech_check_pot(tech, country);
 }
 
-// 8 EconCategory Twins (16 Site A/B + 8 Site C) + Sibling 0x04641CE
 bool InstallEconTwinAbStub(uintptr_t site_addr) {
-    // 33 DB 49 63 46 1C 48 85 C0 7E rel8 49 8B 4E 10 [90] 39 34 99 0F 84 rel32
     uint8_t orig[28]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0x33u || orig[1] != 0xDBu || orig[9] != 0x7Eu) return false;
@@ -1049,36 +1029,33 @@ bool InstallEconTwinAbStub(uintptr_t site_addr) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Fast empty check: mov eax, [r14+0x1C]; test eax, eax; jle miss_tgt
     *p++ = 0x41u; *p++ = 0x8Bu; *p++ = 0x46u; *p++ = 0x1Cu;
     *p++ = 0x85u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x8Eu, miss_tgt)) return false;
 
-    // Save rcx, rdx, r8, r9, r10, r11 (6 pushes = 48B + sub rsp 0x20 -> 16B aligned!)
     *p++ = 0x51u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x50u; *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u; *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCEu;
-    *p++ = 0x8Bu; *p++ = 0xD6u;               // mov edx, esi
+    *p++ = 0x8Bu; *p++ = 0xD6u;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&stellaris_deep::FindEconModKeyFast);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
+    *p++ = 0xFFu; *p++ = 0xD0u;
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u;
     *p++ = 0x41u; *p++ = 0x5Bu; *p++ = 0x41u; *p++ = 0x5Au;
     *p++ = 0x41u; *p++ = 0x59u; *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au; *p++ = 0x59u;
     *p++ = 0x85u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false;
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD8u; // movsxd rbx, eax
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD8u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_EconTwin_AB", site_addr, orig, 9u, stub);
 }
 
 bool InstallEconTwinCStub(uintptr_t site_addr) {
-    // 33 C0 49 63 4E 1C 48 85 C9 0F 8E rel32 49 8B 56 10 [pad] 39 34 82 0F 84 rel32
     uint8_t orig[40]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0x33u || orig[1] != 0xC0u || orig[9] != 0x0Fu || orig[10] != 0x8Eu) return false;
@@ -1104,7 +1081,6 @@ bool InstallEconTwinCStub(uintptr_t site_addr) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Fast empty check: mov ecx, [r14+0x1C]; test ecx, ecx; jle miss_tgt
     *p++ = 0x41u; *p++ = 0x8Bu; *p++ = 0x4Eu; *p++ = 0x1Cu;
     *p++ = 0x85u; *p++ = 0xC9u;
     if (!EmitRel32Jcc(p, 0x8Eu, miss_tgt)) return false;
@@ -1114,7 +1090,7 @@ bool InstallEconTwinCStub(uintptr_t site_addr) {
     *p++ = 0x41u; *p++ = 0x52u; *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCEu;
-    *p++ = 0x8Bu; *p++ = 0xD6u;               // mov edx, esi
+    *p++ = 0x8Bu; *p++ = 0xD6u;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&stellaris_deep::FindEconModKeyFast);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
@@ -1125,14 +1101,13 @@ bool InstallEconTwinCStub(uintptr_t site_addr) {
     *p++ = 0x5Au; *p++ = 0x59u;
     *p++ = 0x85u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false;
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xC0u; // movsxd rax, eax
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xC0u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_EconTwin_C", site_addr, orig, 9u, stub);
 }
 
 bool InstallEconTrigSiblingStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_t miss_tgt) {
-    // 0x04641CE: 8B C3 41 8B 48 1C 85 C9 0F 8E rel32 (14 bytes), r8=mod, edi=id, hit expects rdx=idx
     static constexpr uint8_t kExp[8] = {0x8Bu, 0xC3u, 0x41u, 0x8Bu, 0x48u, 0x1Cu, 0x85u, 0xC9u};
     uint8_t orig[8]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
@@ -1143,7 +1118,6 @@ bool InstallEconTrigSiblingStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Fast empty check: mov ecx, [r8+0x1C]; test ecx, ecx; jle miss_tgt
     *p++ = 0x41u; *p++ = 0x8Bu; *p++ = 0x48u; *p++ = 0x1Cu;
     *p++ = 0x85u; *p++ = 0xC9u;
     if (!EmitRel32Jcc(p, 0x8Eu, miss_tgt)) return false;
@@ -1151,8 +1125,8 @@ bool InstallEconTrigSiblingStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_
     *p++ = 0x41u; *p++ = 0x50u; *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u; *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xC8u; // mov rcx, r8
-    *p++ = 0x8Bu; *p++ = 0xD7u;               // mov edx, edi
+    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xC8u;
+    *p++ = 0x8Bu; *p++ = 0xD7u;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&stellaris_deep::FindEconModKeyFast);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
@@ -1162,16 +1136,13 @@ bool InstallEconTrigSiblingStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_
     *p++ = 0x41u; *p++ = 0x59u; *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x85u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false;
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u; // movsxd rdx, eax
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_EconTrig_Sib", site_addr, orig, sizeof(orig), stub);
 }
 
-// ParallelEconResourceReduce (0x17CA630) — 6 Zero-Skip Atomic Stubs
 bool InstallEconRedCmpxchgZeroSkip(uintptr_t site_addr) {
-    // 0x17CAE12: 4F 8B 04 D0 (mov r8, [r8+r10*8]); 49 8B 01 (mov rax, [r9]) (7 bytes)
-    // Skip target when r8 == 0: site_addr + 0x2A (0x17CAE3C: inc r10)
     static constexpr uint8_t kExp[7] = {0x4Fu, 0x8Bu, 0x04u, 0xD0u, 0x49u, 0x8Bu, 0x01u};
     uint8_t orig[7]{};
     uint8_t next_chk[3]{};
@@ -1186,7 +1157,7 @@ bool InstallEconRedCmpxchgZeroSkip(uintptr_t site_addr) {
 
     uint8_t* p = stub;
     std::memcpy(p, orig, 4u); p += 4u;
-    *p++ = 0x4Du; *p++ = 0x85u; *p++ = 0xC0u; // test r8, r8 (strictly == 0, NOT <= 0!)
+    *p++ = 0x4Du; *p++ = 0x85u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x84u, site_addr + 0x2Au)) return false;
     std::memcpy(p, orig + 4u, 3u); p += 3u;
     if (!EmitRel32Jmp(p, site_addr + 7u)) return false;
@@ -1218,7 +1189,6 @@ bool InstallEconRedXaddZeroSkip(const char* name, uintptr_t site_addr,
     return perf_hook::InstallRawNear5Jump(name, site_addr, orig, total_len, stub);
 }
 
-// CMemoryFile::Write (0x01D04900) Fast Sequential-EOF Append
 using FnMemFileWrite   = void(__fastcall*)(uint8_t* file, const void* data, int32_t len);
 using FnByteArrReserve = void(__fastcall*)(uint8_t* arr, int32_t cap);
 
@@ -1257,7 +1227,6 @@ void __fastcall DetourMemFileWrite(uint8_t* file, const void* data, int32_t len)
     g_orig_memfile_write(file, data, len);
 }
 
-// FixedVec2::operator/= (0x003E16B0) + CalcQuadModDiff1e5 (0x006E758E)
 using FnVec2DivAssign = int64_t*(__fastcall*)(int64_t* vec, const int64_t* denom);
 FnVec2DivAssign g_orig_vec2_div_assign = nullptr;
 
@@ -1289,10 +1258,9 @@ int64_t* __fastcall DetourVec2DivAssign(int64_t* vec, const int64_t* denom) {
 
 void __fastcall HelperCalcQuadModDiff(const uint32_t* const* keys_a_slot,
                                       const int32_t* cnt_a_ptr,
-                                      const uint8_t* const* /*vals_a_slot*/,
+                                      const uint8_t* const* ,
                                       const uint8_t* mod_b,
                                       int64_t* out_res) noexcept {
-    // mod_a is aligned so keys_a_slot == &mod_a+0x10, cnt_a_ptr == &mod_a+0x1C, vals_a_slot == &mod_a+0x38
     const uint8_t* mod_a = reinterpret_cast<const uint8_t*>(keys_a_slot) - 0x10u;
     const uint8_t* db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
 
@@ -1331,8 +1299,6 @@ void __fastcall HelperCalcQuadModDiff(const uint32_t* const* keys_a_slot,
 }
 
 bool InstallCalcQuadModDiffStub(uintptr_t site_addr, uintptr_t done_tgt) {
-    // 0x006E758E: 33 C9 8B C1 44 8B 02 41 BF A0 86 01 00 (13 bytes)
-    // Live inputs: r10 = &modA->keys, rdx = &modA->cnt, rdi = &modA->vals, rbp = modB, r14 = out_res
     static constexpr uint8_t kExp[13] = {
         0x33u, 0xC9u, 0x8Bu, 0xC1u, 0x44u, 0x8Bu, 0x02u, 0x41u, 0xBFu, 0xA0u, 0x86u, 0x01u, 0x00u
     };
@@ -1345,24 +1311,21 @@ bool InstallCalcQuadModDiffStub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Host rsp is 16B-aligned; sub rsp, 0x30 reserves shadow + 5th arg while keeping 16B alignment.
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u;
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x74u; *p++ = 0x24u; *p++ = 0x20u; // mov [rsp+0x20], r14
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCAu; // mov rcx, r10
-    // rdx already holds cnt_a_ptr!
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x74u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCAu;
     *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xC7u;
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xCDu; // mov r9, rbp
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xCDu;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&HelperCalcQuadModDiff);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x30u; // add rsp, 0x30
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x30u;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_CalcQuadModDiff", site_addr, orig, sizeof(orig), stub);
 }
 
-// CEventScope::IsValid (0x004280F0) — Complete Auto-Decoded O(1) LUT + Zero-RFO Cache
 using FnEventScopeIsValid = uint8_t(__fastcall*)(const uint8_t* scope);
 using FnScopeGetter       = const uint8_t*(__fastcall*)(const uint8_t* scope);
 
@@ -1372,14 +1335,14 @@ alignas(64) std::atomic<uint32_t>  g_parfor_mt_epoch{1u};
 alignas(64) std::atomic<int32_t>   g_parfor_mt_active{0};
 
 enum class IsValidCaseKind : uint8_t {
-    None            = 0, // Fallback to original CEventScope::IsValid
-    PoolOrGetter    = 1, // Pool lookup (when pool_slot != nullptr) or getter(scope) + iface->vt[vfn_off]
-    InlinePtrAt24   = 2, // Inline pointer at [scope + 0x24] + obj->vt[vfn_off] (e.g. PopGroup 0x8000000)
-    PtrOrNullGlobal = 3, // ptr ? ptr : *null_slot + obj->vt[vfn_off] (0x4000000000)
-    RetPtrNonNull   = 4, // return (ptr != nullptr) (0x8000000000)
-    RetIdEqNeg1     = 5, // return (id == -1) (0x200000)
-    RetAlwaysFalse  = 6, // return 0 (0x1000000000)
-    GlobalCmpNe     = 7  // return *(*(pool_slot) + 0x550)->+8 != *(uint32_t*)(null_slot) (0x100000000)
+    None            = 0,
+    PoolOrGetter    = 1,
+    InlinePtrAt24   = 2,
+    PtrOrNullGlobal = 3,
+    RetPtrNonNull   = 4,
+    RetIdEqNeg1     = 5,
+    RetAlwaysFalse  = 6,
+    GlobalCmpNe     = 7
 };
 
 struct alignas(64) IsValidLutEntry {
@@ -1390,7 +1353,7 @@ struct alignas(64) IsValidLutEntry {
     uint16_t               this_off  = 0u;
     uint16_t               vfn_off   = 0u;
     IsValidCaseKind        kind      = IsValidCaseKind::None;
-    std::atomic<uint8_t>   null_icf_state{0u}; // 0=unchecked, 1=icf_false, 2=non_icf
+    std::atomic<uint8_t>   null_icf_state{0u};
     // Write-once 2-slot vtable caches packed into the SAME 64B cache line!
     std::atomic<uintptr_t> icf_true_vt[2]{};
     std::atomic<uintptr_t> non_icf_vt[2]{};
@@ -1398,7 +1361,6 @@ struct alignas(64) IsValidLutEntry {
 static_assert(sizeof(IsValidLutEntry) == 64u, "IsValidLutEntry must fit in 1 cache line");
 alignas(64) IsValidLutEntry g_isvalid_lut[64]{};
 
-// 16-slot direct-mapped RO-ParFor TLS memo (512B, NO alignas(64) on TLS struct!)
 struct IsValidRoMemoSlot {
     uint64_t       stype    = 0ULL;
     const uint8_t* ptr      = nullptr;
@@ -1421,13 +1383,13 @@ __forceinline bool IsIcfRetTrueVfn(uintptr_t vfn) noexcept {
     if (vfn < 0x10000ULL) return false;
     if (g_addr_icf_ret_true != 0u && vfn == g_addr_icf_ret_true) return true;
     const auto* b = reinterpret_cast<const uint8_t*>(vfn);
-    return (b[0] == 0xB0u && b[1] == 0x01u && b[2] == 0xC3u); // mov al, 1; ret
+    return (b[0] == 0xB0u && b[1] == 0x01u && b[2] == 0xC3u);
 }
 
 __forceinline bool IsIcfRetFalseVfn(uintptr_t vfn) noexcept {
     if (vfn < 0x10000ULL) return false;
     const auto* b = reinterpret_cast<const uint8_t*>(vfn);
-    return ((b[0] == 0x32u || b[0] == 0x33u || b[0] == 0x31u) && b[1] == 0xC0u && b[2] == 0xC3u); // xor al/eax, al/eax; ret
+    return ((b[0] == 0x32u || b[0] == 0x33u || b[0] == 0x31u) && b[1] == 0xC0u && b[2] == 0xC3u);
 }
 
 __forceinline uint8_t EvalIfaceIsValidCached(IsValidLutEntry& e, const uint8_t* obj) noexcept {
@@ -1451,7 +1413,6 @@ __forceinline uint8_t EvalIfaceIsValidCached(IsValidLutEntry& e, const uint8_t* 
     }
 
     if (IsIcfRetTrueVfn(vfn)) {
-        // Write-once publish: only claim empty slot (0), never overwrite a populated slot!
         if (t0 == 0u) {
             uintptr_t exp = 0u;
             e.icf_true_vt[0].compare_exchange_strong(exp, vt, std::memory_order_release, std::memory_order_relaxed);
@@ -1479,11 +1440,9 @@ bool TryDecodeLeafGetter(uintptr_t getter_va, uint64_t expected_type, IsValidLut
     size_t lookup = 0u;
     uint64_t checked_type = 0ULL;
 
-    // Entry Form 1 (low-bit getters): mov rdx, [rcx+0x1C]; test rdx, rdx; je pool_lookup
     if (b[0] == 0x48u && b[1] == 0x8Bu && b[2] == 0x51u && b[3] == 0x1Cu &&
         b[4] == 0x48u && b[5] == 0x85u && b[6] == 0xD2u && b[7] == 0x74u) {
         lookup = 9u + b[8];
-        // Verify getter checks `cmp qword ptr [rcx+8], expected_type` on the fast path
         if (b[9] == 0x48u && b[10] == 0x83u && b[11] == 0x79u && b[12] == 0x08u) {
             checked_type = static_cast<uint64_t>(b[13]);
         } else if (b[9] == 0x48u && b[10] == 0x81u && b[11] == 0x79u && b[12] == 0x08u) {
@@ -1494,7 +1453,6 @@ bool TryDecodeLeafGetter(uintptr_t getter_va, uint64_t expected_type, IsValidLut
             return false;
         }
     } else if (b[0] == 0x4Cu && b[1] == 0x8Bu && b[2] == 0x41u && b[3] == 0x1Cu) {
-        // Entry Form 2 (high-bit getters): mov r8, [rcx+0x1C]; mov/movabs rdx, type; test r8, r8; je pool_lookup
         size_t test_pos = 0u;
         if (b[4] == 0xBAu) {
             uint32_t imm32 = 0u;
@@ -1512,7 +1470,6 @@ bool TryDecodeLeafGetter(uintptr_t getter_va, uint64_t expected_type, IsValidLut
             b[test_pos + 3u] != 0x74u) {
             return false;
         }
-        // Verify `cmp qword ptr [rcx+8], rdx` right after `je`
         const size_t cmp_pos = test_pos + 5u;
         if (b[cmp_pos] != 0x48u || b[cmp_pos + 1u] != 0x39u ||
             b[cmp_pos + 2u] != 0x51u || b[cmp_pos + 3u] != 0x08u) {
@@ -1523,7 +1480,6 @@ bool TryDecodeLeafGetter(uintptr_t getter_va, uint64_t expected_type, IsValidLut
         return false;
     }
 
-    // Must check the exact same scope type as the caller (e.g. rejects bit 4 sharing bit 5's getter)
     if (checked_type != expected_type) return false;
     if (lookup + 0x44u > sizeof(b)) return false;
 
@@ -1581,7 +1537,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
     uint8_t b[32]{};
     if (!perf_hook::SafeReadBytes(case_va, b, sizeof(b))) return false;
 
-    // Pattern A & B: call rel32 getter; [lea rcx, [rax+off8]]; mov vt; add rsp, 0x28; jmp [vt+vfn8]
     if (b[0] == 0xE8u) {
         int32_t rel = 0;
         std::memcpy(&rel, b + 1u, 4u);
@@ -1612,7 +1567,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return false;
     }
 
-    // Pattern C (PopGroup 0x8000000): mov rcx, [rcx+0x24]; mov rax, [rcx]; add rsp, 0x28; jmp [rax+vfn8]
     if (b[0] == 0x48u && b[1] == 0x8Bu && b[2] == 0x49u && b[3] == 0x24u &&
         b[4] == 0x48u && b[5] == 0x8Bu && b[6] == 0x01u &&
         b[7] == 0x48u && b[8] == 0x83u && b[9] == 0xC4u && b[10] == 0x28u &&
@@ -1623,7 +1577,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return true;
     }
 
-    // Pattern D (0x4000000000): mov rcx, [rip+disp32]; test rdx, rdx; cmovne rcx, rdx; mov rax, [rcx]; add rsp, 0x28; jmp [rax+vfn8]
     if (b[0] == 0x48u && b[1] == 0x8Bu && b[2] == 0x0Du &&
         b[7] == 0x48u && b[8] == 0x85u && b[9] == 0xD2u &&
         b[10] == 0x48u && b[11] == 0x0Fu && b[12] == 0x45u && b[13] == 0xCAu &&
@@ -1640,7 +1593,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return true;
     }
 
-    // Pattern E (0x8000000000): test rdx, rdx; setne al; add rsp, 0x28; ret
     if (b[0] == 0x48u && b[1] == 0x85u && b[2] == 0xD2u &&
         b[3] == 0x0Fu && b[4] == 0x95u && b[5] == 0xC0u &&
         b[6] == 0x48u && b[7] == 0x83u && b[8] == 0xC4u && b[9] == 0x28u &&
@@ -1649,7 +1601,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return true;
     }
 
-    // Pattern F (0x200000): cmp dword ptr [rcx+0x10], -1; sete al; add rsp, 0x28; ret
     if (b[0] == 0x83u && b[1] == 0x79u && b[2] == 0x10u && b[3] == 0xFFu &&
         b[4] == 0x0Fu && b[5] == 0x94u && b[6] == 0xC0u &&
         b[7] == 0x48u && b[8] == 0x83u && b[9] == 0xC4u && b[10] == 0x28u &&
@@ -1658,7 +1609,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return true;
     }
 
-    // Pattern G (0x1000000000): xor al, al; add rsp, 0x28; ret
     if (b[0] == 0x32u && b[1] == 0xC0u &&
         b[2] == 0x48u && b[3] == 0x83u && b[4] == 0xC4u && b[5] == 0x28u &&
         b[6] == 0xC3u) {
@@ -1666,7 +1616,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
         return true;
     }
 
-    // Pattern H (0x100000000): mov rax, [rip+d1]; mov rcx, [rax+0x550]; mov eax, [rip+d2]; cmp [rcx+8], eax; setne al
     if (b[0] == 0x48u && b[1] == 0x8Bu && b[2] == 0x05u &&
         b[7] == 0x48u && b[8] == 0x8Bu && b[9] == 0x88u &&
         b[10] == 0x50u && b[11] == 0x05u && b[12] == 0x00u && b[13] == 0x00u &&
@@ -1688,7 +1637,6 @@ bool TryDecodeIsValidCase(uintptr_t case_va, uint64_t scope_type, IsValidLutEntr
 }
 
 uint32_t AutoBuildEventScopeIsValidLut(uintptr_t fn_addr) noexcept {
-    // Walk ALL power-of-2 cmp/movabs/sub chains inside CEventScope::IsValid (0x004280F0, 0x56C bytes)
     uint8_t code[0x600]{};
     size_t read_len = sizeof(code);
     if (!perf_hook::SafeReadBytes(fn_addr, code, read_len)) {
@@ -1699,7 +1647,6 @@ uint32_t AutoBuildEventScopeIsValidLut(uintptr_t fn_addr) noexcept {
         }
     }
 
-    // Find exact function end by decoding instructions until `int3` (0xCC)
     size_t fn_len = 0u;
     while (fn_len < read_len) {
         if (code[fn_len] == 0xCCu) break;
@@ -1752,8 +1699,6 @@ uint32_t AutoBuildEventScopeIsValidLut(uintptr_t fn_addr) noexcept {
         }
     };
 
-    // Pass 1 (run first!): linear `sub rax, delta; je case` chains (e.g. 1,2,4,8 and 0x20,0x40,0x80,0x100,0x200).
-    // Track consumed byte ranges so Pass 2 never misinterprets chain-final `cmp rax, delta` as absolute values!
     struct ByteRange { size_t lo; size_t hi; };
     ByteRange sub_chains[8]{};
     uint32_t  sub_chain_cnt = 0u;
@@ -1826,7 +1771,6 @@ uint32_t AutoBuildEventScopeIsValidLut(uintptr_t fn_addr) noexcept {
         return false;
     };
 
-    // Pass 2: instruction-decoded walk handling cmp imm8/imm32, mov edx imm32, and movabs rdx/r8/r9 imm64!
     uint64_t reg_rdx = 0ULL;
     uint64_t reg_r8  = 0ULL;
     uint64_t reg_r9  = 0ULL;
@@ -1903,7 +1847,6 @@ uint8_t __fastcall DetourEventScopeIsValid(const uint8_t* scope) {
     }
 
     if ((stype & (stype - 1ULL)) == 0ULL) {
-        // 16-slot direct-mapped TLS memo active ONLY inside read-only ParallelFor contexts!
         IsValidRoMemoSlot* memo_slot = nullptr;
         const uint8_t*     memo_ptr  = ptr;
         uint32_t           deep_ep   = 0u;
@@ -2037,14 +1980,11 @@ uint8_t __fastcall DetourEventScopeIsValid(const uint8_t* scope) {
     return g_orig_event_scope_isvalid(scope);
 }
 
-// CEventScope::CopyCtor (0x00428B00) Shallow POD Fast Path
 using FnEventScopeCopyCtor = uint8_t*(__fastcall*)(uint8_t* dst, const uint8_t* src);
 FnEventScopeCopyCtor g_orig_event_scope_copyctor = nullptr;
 
 uint8_t* __fastcall DetourEventScopeCopyCtor(uint8_t* dst, const uint8_t* src) {
-    // Fast path when extra-targets ptr (+0x48) == 0 AND inline array count (+0x84) == 0 (~96% of calls!)
-    if (*reinterpret_cast<const uint64_t*>(src + 0x48u) == 0ULL &&
-        *reinterpret_cast<const int32_t*>(src + 0x84u) == 0) {
+    if (stellaris_common::IsSimpleEventScopeFast(src)) {
         *reinterpret_cast<uintptr_t*>(dst + 0x00u) = g_scope_vtbl_a;
         const uint64_t stype = *reinterpret_cast<const uint64_t*>(src + 0x08u);
         *reinterpret_cast<uint64_t*>(dst + 0x08u)  = stype;
@@ -2074,7 +2014,7 @@ uint8_t* __fastcall DetourEventScopeCopyCtor(uint8_t* dst, const uint8_t* src) {
 
         *reinterpret_cast<uintptr_t*>(dst + 0x70u) = g_scope_vtbl_b;
         *reinterpret_cast<uint8_t**>(dst + 0x78u)  = dst + 0x88u;
-        *reinterpret_cast<uint64_t*>(dst + 0x80u)  = 4ULL; // cap = 4, size = 0
+        *reinterpret_cast<uint64_t*>(dst + 0x80u)  = 4ULL;
 
         *reinterpret_cast<uint16_t*>(dst + 0x168u) = *reinterpret_cast<const uint16_t*>(src + 0x168u);
         return dst;
@@ -2082,10 +2022,8 @@ uint8_t* __fastcall DetourEventScopeCopyCtor(uint8_t* dst, const uint8_t* src) {
     return g_orig_event_scope_copyctor(dst, src);
 }
 
-// SStagingMovement In-Place Reset (0x00F511B1 & 0x00F513A7)
 void __fastcall ResetStagingMovementInPlace(uint8_t* dst) noexcept {
     // Fast dirty-check: test +0xF0 sentinel FIRST, then branchless sentinel OR + SSE2 zero-block OR
-    // so already-reset idle ships return in read-only MESI-Shared state with minimal branch pressure!
     const __m128i z = _mm_setzero_si128();
     if (*reinterpret_cast<const int32_t*>(dst + 0xF0u) == -1) {
         const uint64_t s_diff =
@@ -2121,7 +2059,6 @@ void __fastcall ResetStagingMovementInPlace(uint8_t* dst) noexcept {
         }
     }
 
-    // Exact bit-for-bit match of SStagingMovement::Ctor(tmp) + Assign(dst, tmp), preserving all vtables!
     *reinterpret_cast<int32_t*>(dst + 0x00u)  = -1;
     *reinterpret_cast<uint8_t*>(dst + 0x04u)  = 0u;
     *reinterpret_cast<uint8_t*>(dst + 0x08u)  = 0u;
@@ -2150,7 +2087,6 @@ void __fastcall ResetStagingMovementInPlace(uint8_t* dst) noexcept {
 }
 
 bool InstallApplyMovResetStub(uintptr_t site_addr) {
-    // 0x00F511B1..0x00F511DC (43 bytes): dst = rbx + 0x188
     static constexpr uint8_t kExp[13] = {
         0x33u, 0xD2u, 0x41u, 0xB8u, 0x00u, 0x01u, 0x00u, 0x00u, 0x48u, 0x8Du, 0x4Cu, 0x24u, 0x68u
     };
@@ -2170,12 +2106,10 @@ bool InstallApplyMovResetStub(uintptr_t site_addr) {
     *p++ = 0xFFu; *p++ = 0xD0u;
     if (!EmitRel32Jmp(p, site_addr + sizeof(orig))) return false;
 
-    // Note: pass len=8 (33 D2 + 41 B8 00 01 00 00, <= 24B limit of InstallRawNear5Jump) while jumping to site+43!
     return perf_hook::InstallRawNear5Jump("STELLARIS_ApplyMov_InPlaceReset", site_addr, orig, 8u, stub);
 }
 
 bool InstallUpdMovResetStub(uintptr_t site_addr) {
-    // 0x00F513A7..0x00F513D3 (44 bytes): rbx = rsi + 0x188; dst = rbx
     static constexpr uint8_t kExp[12] = {
         0x33u, 0xD2u, 0x48u, 0x8Du, 0x4Du, 0x30u, 0x41u, 0xB8u, 0x00u, 0x01u, 0x00u, 0x00u
     };
@@ -2196,7 +2130,6 @@ bool InstallUpdMovResetStub(uintptr_t site_addr) {
     *p++ = 0xFFu; *p++ = 0xD0u;
     if (!EmitRel32Jmp(p, site_addr + sizeof(orig))) return false;
 
-    // Note: pass len=12 (33 D2 + 48 8D 4D 30 + 41 B8 00 01 00 00, <= 24B limit) while jumping to site+44!
     return perf_hook::InstallRawNear5Jump("STELLARIS_UpdMov_InPlaceReset", site_addr, orig, 12u, stub);
 }
 
@@ -2222,7 +2155,6 @@ __forceinline uint32_t GetErrorDedupSessionGen() noexcept {
            stellaris_sim::GetSessionResetEpoch();
 }
 
-// 2-layer ErrorLog dedup: 4 pre-format skip sites (first 4) + variadic LogError (first 8).
 constexpr uint32_t kErrL1TlsSlots   = 2048u;
 constexpr uint32_t kErrL1TlsMask    = kErrL1TlsSlots - 1u;
 constexpr uint32_t kErrL1GlobalSlots = 16384u;
@@ -2240,7 +2172,6 @@ thread_local ErrL1Tls t_err_l1_tls;
 
 uint8_t __fastcall ErrorSpamCheckSite(uint64_t site_id, uint64_t k1, uint64_t k2) noexcept {
     if (site_id == 2ULL && k2 >= 0x10000ULL) {
-        // Site 2 passes CEventScope* in rsi; extract stable scope-type mask at [rsi + 8].
         uint64_t smask = 0ULL;
         if (perf_hook::SafeReadBytes(static_cast<uintptr_t>(k2) + 8u, &smask, sizeof(smask))) {
             k2 = smask;
@@ -2287,7 +2218,6 @@ uint8_t __fastcall ErrorSpamCheckSite(uint64_t site_id, uint64_t k1, uint64_t k2
 }
 
 bool InstallErrorLayer1SiteStub(const char* name, uintptr_t site_addr, uintptr_t skip_tgt, uint32_t site_id) {
-    // Expected 12B: 48 8D 05 <disp32> 48 89 44 24 30 (lea rax, [rip+disp32]; mov [rsp+0x30], rax)
     uint8_t orig[12]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0x48u || orig[1] != 0x8Du || orig[2] != 0x05u ||
@@ -2313,35 +2243,34 @@ bool InstallErrorLayer1SiteStub(const char* name, uintptr_t site_addr, uintptr_t
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
 
-    // Load (rcx = site_id, rdx = k1, r8 = k2) from non-volatile live regs
     if (site_id == 0u) {
-        *p++ = 0x31u; *p++ = 0xC9u;             // xor ecx, ecx
-        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu; // mov rdx, rdi
-        *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xF0u; // mov r8d, esi
+        *p++ = 0x31u; *p++ = 0xC9u;
+        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;
+        *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xF0u;
     } else if (site_id == 1u) {
-        *p++ = 0xB9u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // mov ecx, 1
-        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu; // mov rdx, rdi
-        *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xF0u; // mov r8d, esi
+        *p++ = 0xB9u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;
+        *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xF0u;
     } else if (site_id == 2u) {
-        *p++ = 0xB9u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // mov ecx, 2
-        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu; // mov rdx, rdi
-        *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF0u; // mov r8, rsi
+        *p++ = 0xB9u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+        *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;
+        *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF0u;
     } else {
-        *p++ = 0xB9u; *p++ = 0x03u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // mov ecx, 3
-        *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xFAu; // mov rdx, r15
-        *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xF0u; // mov r8, r14
+        *p++ = 0xB9u; *p++ = 0x03u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+        *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xFAu;
+        *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xF0u;
     }
 
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&ErrorSpamCheckSite);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
+    *p++ = 0xFFu; *p++ = 0xD0u;
 
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -2353,7 +2282,6 @@ bool InstallErrorLayer1SiteStub(const char* name, uintptr_t site_addr, uintptr_t
     *p++ = 0x84u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x85u, skip_tgt)) return false;
 
-    // Emit error: replay `mov rax, file_str_va; mov [rsp+0x30], rax; jmp site_addr + 12`
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &file_str_va, 8u); p += 8u;
     *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x30u;
@@ -2425,17 +2353,16 @@ bool InstallLogErrorVariadicStub(uintptr_t host_base, uint32_t rva, uint8_t near
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Entry: rsp % 16 == 8. Save 4 register args + align stack for call to HelperShouldSkipLogError(rcx, rdx).
     *p++ = 0x51u;
     *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x50u;
     *p++ = 0x41u; *p++ = 0x51u;
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u; // sub rsp, 0x28 (32B shadow + 8B align -> rsp % 16 == 0)
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&HelperShouldSkipLogError);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &helper_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u; // add rsp, 0x28
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u;
     *p++ = 0x41u; *p++ = 0x59u;
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
@@ -2443,17 +2370,15 @@ bool InstallLogErrorVariadicStub(uintptr_t host_base, uint32_t rva, uint8_t near
     *p++ = 0x84u; *p++ = 0xC0u;
     *p++ = 0x74u; *p++ = 0x01u;
     *p++ = 0xC3u;
-    // forward_orig: jmp qword ptr [g_orig_log_error] preserving all reg args & stack varargs untouched!
     const uintptr_t orig_slot_va = reinterpret_cast<uintptr_t>(&g_orig_log_error);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &orig_slot_va, 8u); p += 8u;
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u; // mov rax, qword ptr [rax]
-    *p++ = 0xFFu; *p++ = 0xE0u;               // jmp rax
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u;
+    *p++ = 0xFFu; *p++ = 0xE0u;
 
     return HookFn("STELLARIS_LogError_Dedup", host_base, rva, near_len, stub, &g_orig_log_error);
 }
 
-// HasFullSensorRange (0x00630590), SystemBlocksSensors (0x00635090), ExpandSensorBFS2 (0x00BE2F00).
 using FnHasFullSensor    = uint8_t(__fastcall*)(const void* rules, const void* country);
 using FnParForMtPump     = uint64_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
 using FnAsyncAiDispatch  = uint64_t(__fastcall*)(void* a1, void* a2);
@@ -2485,7 +2410,7 @@ struct SensorRuleCacheSlot {
     uint8_t     pad[3]{};
 };
 struct SensorRuleTls {
-    static constexpr uint32_t kSets = 1024u; // 1024 sets x 2 ways = 2048 TLS slots
+    static constexpr uint32_t kSets = 1024u;
     static constexpr uint32_t kMask = kSets - 1u;
     SensorRuleCacheSlot ways[kSets][2]{};
     uint8_t             lru[kSets]{};
@@ -2499,7 +2424,7 @@ struct SensorRuleL2Slot {
     uint8_t               pad[7]{};
 };
 struct alignas(64) SensorRuleL2Shard {
-    static constexpr uint32_t kSlots = 64u; // 64 shards x 64 slots = 4096 L2 slots
+    static constexpr uint32_t kSlots = 64u;
     static constexpr uint32_t kMask  = kSlots - 1u;
     SensorRuleL2Slot slots[kSlots]{};
 };
@@ -2565,7 +2490,6 @@ uint8_t __fastcall DetourHasFullSensorRange(const void* rules, const void* count
     const uint64_t  h  = ErrMix64(((a >> 4u) * 0x9E3779B97F4A7C15ULL) ^
                                   ((b >> 4u) * 0xBF58476D1CE4E5B9ULL));
 
-    // L1: 2048-slot 2-way set-associative TLS cache keyed strictly on (rules, country)
     const uint32_t l1_set = static_cast<uint32_t>(h) & SensorRuleTls::kMask;
     auto* set_ways = t_sensor_rule_tls.ways[l1_set];
     if (set_ways[0].epoch == ep && set_ways[0].rules == rules && set_ways[0].country == country) {
@@ -2623,18 +2547,17 @@ uint8_t __fastcall DetourHasFullSensorRange(const void* rules, const void* count
     return res;
 }
 
-// CGameRules::SystemBlocksSensors (0x00635090)
 // 4-Bank SRWLOCK-Protected Atomic 2-Bit Table (16384 systems x 4 banks, ABA-free)
 constexpr uint32_t kSbsBanks  = 4u;
 constexpr uint32_t kSbsMaxSys = 16384u;
-constexpr uint32_t kSbsWords  = kSbsMaxSys / 32u; // 512 uint64_t words per bank
+constexpr uint32_t kSbsWords  = kSbsMaxSys / 32u;
 alignas(64) SRWLOCK                g_sbs_bank_lock[kSbsBanks] = {
     SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT
 };
 alignas(64) std::atomic<uint64_t>  g_sbs_bank_state[kSbsBanks]{};
 alignas(64) std::atomic<uint64_t>  g_sbs_words[kSbsBanks][kSbsWords]{};
 alignas(64) std::atomic<uintptr_t> g_sbs_checked_rules{0u};
-alignas(64) std::atomic<uint32_t>  g_sbs_pure_this_state{0u}; // 0=unchecked, 1=pure_this, 2=uses_root
+alignas(64) std::atomic<uint32_t>  g_sbs_pure_this_state{0u};
 
 bool DecodeSbsRuleLookup(uintptr_t sbs_va) noexcept {
     uint8_t code[0x140]{};
@@ -2702,11 +2625,10 @@ bool CheckSbsTriggerPureThis(const uint8_t* trig, uint32_t depth, uint32_t& visi
         }
         return true;
     }
-    if (kind != 0u) return false; // reject CScriptedTrigger or unknown composites
+    if (kind != 0u) return false;
     if (g_addr_sbs_scope_change && v3 == g_addr_sbs_scope_change) return false;
     if (g_addr_sbs_has_mod && v3 == g_addr_sbs_has_mod) return true;
     if (g_addr_sbs_has_flag && v3 == g_addr_sbs_has_flag) {
-        // Static flag has *(uint64_t*)(trig + 0x248) == 0 (no dynamic @root interpolation)
         return (*reinterpret_cast<const uint64_t*>(trig + 0x248u) == 0ULL);
     }
     uintptr_t ev = 0u, opt = 0u;
@@ -2739,12 +2661,12 @@ uint8_t __fastcall DetourSystemBlocksSensors(const void* rules, const uint8_t* s
         !stellaris_sim::IsScriptProfilerOffExport()) {
         return g_orig_sys_blocks_sensors(rules, scope);
     }
-    if (*reinterpret_cast<const uint64_t*>(scope + 0x08u) != 0x80ULL ||
+    if (!stellaris_common::IsSimpleEventScopeFast(scope) ||
+        *reinterpret_cast<const uint64_t*>(scope + 0x08u) != 0x80ULL ||
         *reinterpret_cast<const uint64_t*>(scope + 0x14u) != 0ULL ||
         *reinterpret_cast<const uint64_t*>(scope + 0x1Cu) != 0ULL ||
         *reinterpret_cast<const void* const*>(scope + 0x38u) != scope ||
-        *reinterpret_cast<const void* const*>(scope + 0x40u) != scope ||
-        *reinterpret_cast<const void* const*>(scope + 0x48u) != nullptr) {
+        *reinterpret_cast<const void* const*>(scope + 0x40u) != scope) {
         return g_orig_sys_blocks_sensors(rules, scope);
     }
     const bool root_self = (*reinterpret_cast<const void* const*>(scope + 0x30u) == scope);
@@ -2800,8 +2722,6 @@ uint8_t __fastcall DetourSystemBlocksSensors(const void* rules, const uint8_t* s
     return res;
 }
 
-// CSensorData::ExpandSensorBFS2 (0x00BE2F00) — Dial's Bucket Queue O(V + E)
-// 100% 0-RVA decoded from 0x0BE2F00's bytes, exact dirty-bit & bypass parity!
 FnExpandSensorBfs2    g_orig_sensor_bfs2    = nullptr;
 const void* const*    g_bfs2_gamerules_slot = nullptr;
 FnSysBlocksSensors    g_fn_bfs2_sbs         = nullptr;
@@ -2830,7 +2750,6 @@ bool DecodeExpandSensorBfs2Targets(uintptr_t fn_addr) noexcept {
         auto info = sig_x64::DecodeInsn(code + pos, sizeof(code) - pos);
         if (info.len == 0u) break;
 
-        // Decode `mov rcx, [rip + disp32]` (48 8B 0D) followed by `call rel32` (E8) -> g_pGameRules + SystemBlocksSensors
         if (!rules_slot && info.len == 7u && pos + 12u <= sizeof(code) &&
             code[pos] == 0x48u && code[pos + 1u] == 0x8Bu && code[pos + 2u] == 0x0Du &&
             code[pos + 7u] == 0xE8u) {
@@ -2843,7 +2762,6 @@ bool DecodeExpandSensorBfs2Targets(uintptr_t fn_addr) noexcept {
             sbs_va = static_cast<uintptr_t>(static_cast<int64_t>(fn_addr + pos + 12u) + rel);
         }
 
-        // Bypass predicate chain begins immediately after `cmp byte ptr [rbp + 0x68], 0` (80 7D 68 00)
         if (!in_bypass_section && info.len == 4u &&
             code[pos] == 0x80u && code[pos + 1u] == 0x7Du &&
             code[pos + 2u] == 0x68u && code[pos + 3u] == 0x00u) {
@@ -2853,7 +2771,6 @@ bool DecodeExpandSensorBfs2Targets(uintptr_t fn_addr) noexcept {
             std::memcpy(&rel, code + pos + 1u, 4u);
             const uintptr_t tgt = static_cast<uintptr_t>(
                 static_cast<int64_t>(fn_addr + pos + 5u) + rel);
-            // Skip duplicate call to b4 (called twice in the vtable==6 branch)
             if (bp_cnt == 4u && tgt == bp_fns[3]) {
                 pos += info.len;
                 continue;
@@ -2880,9 +2797,12 @@ bool DecodeExpandSensorBfs2Targets(uintptr_t fn_addr) noexcept {
 
 __forceinline bool CheckSystemBlocksAndUpdateDirty(uint8_t* scope,
                                                    uint8_t* sensor_data,
-                                                   const uint8_t* sys) noexcept {
+                                                   const uint8_t* sys,
+                                                   uint32_t gal_cap) noexcept {
+    if (!sys) return true;
     const uint32_t sys_id = *reinterpret_cast<const uint32_t*>(sys + 8u);
     const uint32_t sidx   = sys_id & 0x00FFFFFFu;
+    if (sidx >= gal_cap) return true;
     uint8_t* cur_flags    = *reinterpret_cast<uint8_t**>(sensor_data + 0x18u);
     const uint8_t cur_b   = cur_flags[sidx];
     uint8_t dl = 0u;
@@ -2936,7 +2856,6 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
         return;
     }
 
-    // Check max initial range fits strictly in [0, 63]
     constexpr uint32_t kBfs2MaxRange = 63u;
     const uint8_t* q_entries = *reinterpret_cast<const uint8_t* const*>(queue + 0x08u);
     if (!q_entries) {
@@ -2969,7 +2888,7 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
     }
     const uint32_t cur_gen = d.gen;
     d.dial.Reset(0u);
-    d.dial.Push(0u, nullptr); // Pin cur_cost = 0 so initial frontier entries in arbitrary r order all fit
+    d.dial.Push(0u, nullptr);
 
     int32_t* pos_arr = **reinterpret_cast<int32_t***>(state + 8u);
 
@@ -2980,8 +2899,9 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
     uint8_t* sensor_data = *reinterpret_cast<uint8_t* const*>(block_ctx + 8u);
 
     auto push_bucket = [&](const uint8_t* sys, uint32_t r) {
+        if (!sys) return;
         const uint32_t sidx = *reinterpret_cast<const uint32_t*>(sys + 8u) & 0x00FFFFFFu;
-        if (sidx >= SensorDialTls::kMaxSys) return;
+        if (sidx >= gal_cap || sidx >= SensorDialTls::kMaxSys) return;
         if (pos_arr[sidx] == -2) return;
         if (d.best_gen[sidx] == cur_gen && d.best_r[sidx] >= r) return;
         d.best_gen[sidx] = cur_gen;
@@ -3010,25 +2930,23 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
         (*vis_flags_slot)[sidx] |= mark_bit;
 
         if (r <= 1u) continue;
-        if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, sys)) continue;
+        if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, sys, gal_cap)) continue;
 
         const uint32_t next_r = r - 1u;
 
-        // 1. Hyperlane neighbors (sys + 0x650, count +0x65C, stride 0x20, target id at +0x08)
         const int32_t hl_cnt = *reinterpret_cast<const int32_t*>(sys + 0x65Cu);
         if (hl_cnt > 0) {
             const uint8_t* hl_arr = *reinterpret_cast<const uint8_t* const*>(sys + 0x650u);
             for (int32_t h = 0; h < hl_cnt; ++h) {
                 const uint32_t nb_id = *reinterpret_cast<const uint32_t*>(
                     hl_arr + static_cast<size_t>(h) * 0x20u + 8u);
-                const uint8_t* nb = ResolvePoolObj(g_galactic_db_slot, g_invalid_gal_slot, nb_id, 8u);
+                const uint8_t* nb = ResolvePoolHitOnly(g_galactic_db_slot, nb_id, 8u);
                 if (!nb) continue;
-                if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, nb)) continue;
+                if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, nb, gal_cap)) continue;
                 push_bucket(nb, next_r);
             }
         }
 
-        // 2. Bypasses (sys + 0x670, count +0x67C, uint32_t bypass handles)
         const int32_t bp_cnt = *reinterpret_cast<const int32_t*>(sys + 0x67Cu);
         if (bp_cnt > 0) {
             const uint32_t* bp_ids = *reinterpret_cast<const uint32_t* const*>(sys + 0x670u);
@@ -3086,10 +3004,9 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
                             g_bypass_pool_slot, g_null_bypass_slot, conn_ids[ci], 8u);
                         if (!dst_bp) continue;
                         const uint32_t dst_sys_id = *reinterpret_cast<const uint32_t*>(dst_bp + 0x78u);
-                        const uint8_t* dst_sys = ResolvePoolObj(
-                            g_galactic_db_slot, g_invalid_gal_slot, dst_sys_id, 8u);
+                        const uint8_t* dst_sys = ResolvePoolHitOnly(g_galactic_db_slot, dst_sys_id, 8u);
                         if (!dst_sys) continue;
-                        if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, dst_sys)) continue;
+                        if (CheckSystemBlocksAndUpdateDirty(scope, sensor_data, dst_sys, gal_cap)) continue;
                         push_bucket(dst_sys, next_r);
                     }
                 }
@@ -3098,7 +3015,6 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
     }
 }
 
-// AddEconScaledMod (0x00463AF0) + SumPlanetPopModifiers (0x00B2477A)
 using FnAddEconScaled    = void(__fastcall*)(void* a1, void* a2, uint32_t mod_id, const uint8_t* mod_obj,
                                              int64_t scale, int64_t* out_accum, const uint8_t* tooltip);
 using FnRecordEconTip    = void(__fastcall*)(void* a1, void* a2, uint32_t mod_id, const uint8_t* mod_obj,
@@ -3129,8 +3045,6 @@ int64_t __fastcall HelperSumPlanetPopMods(const uint8_t* m0, const uint8_t* m1,
 }
 
 bool InstallSumPlanetPopModsStub(uintptr_t site_addr, uintptr_t done_tgt) {
-    // 0x00B2477A: 33 C0 8B 4B 1C 4C 8B 1D xx xx xx xx (12 bytes)
-    // Live inputs: rbx=m0, [rbp+0x2F0]=m1, r10=m2, r14d=mod_id, r15=out_sum*
     static constexpr uint8_t kExp[8] = {0x33u, 0xC0u, 0x8Bu, 0x4Bu, 0x1Cu, 0x4Cu, 0x8Bu, 0x1Du};
     uint8_t orig[12]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
@@ -3141,25 +3055,22 @@ bool InstallSumPlanetPopModsStub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Note: rsi, r14, r15, rbx, rbp are callee-saved; volatile regs rax/rcx/rdx/r8/r9/r10/r11 are dead at 0xB24810!
-    // Check 0xB24810: `test rsi, rsi; je ...; mov r9d, 0x186a0` — ALL volatile regs dead!
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20 (keep 16B align!)
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xCBu; // mov rcx, rbx
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x95u; *p++ = 0xF0u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u; // mov rdx, [rbp+0x2F0]
-    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0xC2u; // mov r8, r10
-    *p++ = 0x45u; *p++ = 0x8Bu; *p++ = 0xCEu; // mov r9d, r14d
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xCBu;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x95u; *p++ = 0xF0u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0xC2u;
+    *p++ = 0x45u; *p++ = 0x8Bu; *p++ = 0xCEu;
     const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&HelperSumPlanetPopMods);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u; // add rsp, 0x20
-    *p++ = 0x49u; *p++ = 0x01u; *p++ = 0x07u; // add qword ptr [r15], rax
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u;
+    *p++ = 0x49u; *p++ = 0x01u; *p++ = 0x07u;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_SumPlanetPopMods", site_addr, orig, sizeof(orig), stub);
 }
 
-// StripCRToCString (0x01D061C0) Zero-Temp-Malloc Fast Path
 using FnStripCrToCString = uint8_t*(__fastcall*)(const uint8_t* arr, uint8_t* out_cstr);
 using FnCStringAssign    = void(__fastcall*)(uint8_t* cstr, const char* data, size_t len);
 
@@ -3187,7 +3098,6 @@ uint8_t* __fastcall DetourStripCrToCString(const uint8_t* arr, uint8_t* out_cstr
     }
     const auto* cr = static_cast<const char*>(std::memchr(data, '\r', static_cast<size_t>(len)));
     if (!cr) {
-        // Common case: zero '\r' bytes -> assign directly, zero temporary heap allocation!
         ZeroInitCString(out_cstr);
         g_fn_cstring_assign(out_cstr, data, static_cast<size_t>(len));
         return out_cstr;
@@ -3216,11 +3126,10 @@ uint8_t* __fastcall DetourStripCrToCString(const uint8_t* arr, uint8_t* out_cstr
     return g_orig_strip_cr(arr, out_cstr);
 }
 
-} // namespace
+}
 
 bool FixedVec2DivExactFast(int64_t x, int64_t y, int64_t d, int64_t* out_x, int64_t* out_y) noexcept {
     if (d == 0) return false;
-    // Fast range: |x|, |y| <= 45,000,000,000 (so |v * 100000| < 2^52) and |d| < 2^52
     static constexpr int64_t kMaxCoord = 45000000000LL;
     static constexpr int64_t kMaxDenom = (1LL << 52) - 1LL;
     const int64_t abs_d = (d < 0) ? -d : d;
@@ -3260,7 +3169,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
 
     bool any_ok = false;
 
-    // FleetCombatCache + ShipUpdate static empty + SObj0xAA POD move-ctor
     if (cfg.fleet_combat_cache_opt && s.rva_sobj_aa_movector) {
         uint32_t cnt = 0u;
         const bool vt_ok = ExtractSObjAaVtables(host_base + s.rva_sobj_aa_movector);
@@ -3349,7 +3257,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // ExpandSensorBFS & ExpandSensorBFS2 Dial's Algorithm
     if (cfg.sensor_bfs_dials) {
         if (s.rva_expand_sensor_bfs_fn && s.rva_sensor_out_insert_fn &&
             s.rva_bfs_bypass_fn1 && s.rva_bfs_bypass_fn2 && s.rva_bfs_bypass_fn3 && s.rva_bfs_bypass_fn4 &&
@@ -3400,7 +3307,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         }
     }
 
-    // 8 EconCategory twins (16 AB + 8 C) + sibling 0x04641CE
     if (cfg.econ_twin_simd_patch) {
         uint32_t cnt = 0u;
         for (uint32_t i = 0u; i < s.econ_twin_ab_count; ++i) {
@@ -3419,7 +3325,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // 6 Zero-Skip Atomic Stubs in ParallelEconResourceReduce
     if (cfg.econ_red_zero_skip) {
         uint32_t cnt = 0u;
         if (s.rva_econ_red_cmpxchg_site &&
@@ -3433,21 +3338,21 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         static constexpr uint8_t kX4_rdi[6] = {0xF0u, 0x48u, 0x0Fu, 0xC1u, 0x3Cu, 0xC8u};
         if (s.rva_econ_red_xadd_0 &&
             InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd0", host_base + s.rva_econ_red_xadd_0,
-                                       kX0, 4u, 9u, 0x48u, 0xC9u)) ++cnt; // test rcx, rcx
+                                       kX0, 4u, 9u, 0x48u, 0xC9u)) ++cnt;
         if (s.rva_econ_red_xadd_1 &&
             InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd1", host_base + s.rva_econ_red_xadd_1,
                                        kX1, 4u, 9u, 0x48u, 0xC0u)) ++cnt;
         if (s.rva_econ_red_xadd_2 &&
             InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd2", host_base + s.rva_econ_red_xadd_2,
-                                       kX2, 0u, 6u, 0x4Du, 0xC0u)) ++cnt; // test r8, r8
+                                       kX2, 0u, 6u, 0x4Du, 0xC0u)) ++cnt;
         if (s.rva_econ_red_xadd_3 &&
             InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd3", host_base + s.rva_econ_red_xadd_3,
-                                       kX3, 0u, 6u, 0x48u, 0xDBu)) ++cnt; // test rbx, rbx
+                                       kX3, 0u, 6u, 0x48u, 0xDBu)) ++cnt;
         if (s.rva_econ_red_xadd_4 &&
             (InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd4", host_base + s.rva_econ_red_xadd_4,
-                                        kX3, 0u, 6u, 0x48u, 0xDBu) || // test rbx, rbx
+                                        kX3, 0u, 6u, 0x48u, 0xDBu) ||
              InstallEconRedXaddZeroSkip("STELLARIS_EconRed_Xadd4", host_base + s.rva_econ_red_xadd_4,
-                                        kX4_rdi, 0u, 6u, 0x48u, 0xFFu))) ++cnt; // test rdi, rdi
+                                        kX4_rdi, 0u, 6u, 0x48u, 0xFFu))) ++cnt;
         g_stats.g9_econ_red_patches = cnt;
         if (cnt > 0u) any_ok = true;
     }
@@ -3463,7 +3368,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         }
     }
 
-    // FixedVec2::operator/= + CalcQuadModDiff1e5
     if (cfg.fixed_math_fast) {
         uint32_t cnt = 0u;
         if (s.rva_vec2_div_assign_fn) {
@@ -3516,7 +3420,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // HasFullSensorRange + SystemBlocksSensors + ParFor MT Pump
     if (cfg.sensor_rules_tls_cache) {
         if (s.rva_resolve_scope_link_fn)  g_addr_sbs_resolve_link = host_base + s.rva_resolve_scope_link_fn;
         if (s.rva_scope_get_country_fn)   g_addr_sbs_get_country  = host_base + s.rva_scope_get_country_fn;
@@ -3537,7 +3440,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         }
         if (s.rva_async_ai_dispatch_fn && s.near_async_ai_dispatch_fn >= 5u) {
             if (stellaris_sim::IsParForLauncherHooked(s.rva_async_ai_dispatch_fn)) {
-                // Already wrapped by STELLARIS_ParForLauncher, which delegates Enter/LeaveParForMtScope()
                 ++cnt;
             } else {
                 void* orig = nullptr;
@@ -3569,7 +3471,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // AddEconScaledMod + SumPlanetPopModifiers
     if (cfg.econ_scaled_pop_sum) {
         uint32_t cnt = 0u;
         if (s.rva_add_econ_scaled_fn && s.rva_add_econ_tooltip_fn) {
@@ -3601,7 +3502,6 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
         }
     }
 
-    // 2-Layer ErrorLog Mutex Storm Elimination (4 Layer-1 sites + Layer-2 variadic LogError)
     if (cfg.enable_error_log_dedup) {
         uint32_t l1_cnt = 0u;
         if (s.rva_err_var_not_set_site && s.rva_err_var_skip_tgt &&
@@ -3687,4 +3587,4 @@ uintptr_t GetEventScopeIsValidDetourAddr() noexcept {
     return g_event_scope_isvalid_detour_va.load(std::memory_order_acquire);
 }
 
-} // namespace stellaris_engine
+}

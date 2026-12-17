@@ -55,7 +55,6 @@ std::atomic<bool>     g_asset_spin_patched{false};
 std::atomic<bool>     g_loading_pump_patched{false};
 alignas(64) std::atomic<uint64_t> g_neg_open_hits{0};
 alignas(64) std::atomic<uint64_t> g_neg_stat_hits{0};
-// Main-thread-only loading pump state (no atomic lock prefix needed)
 uint64_t g_last_pump_ms         = 0ULL;
 uint64_t g_loading_pump_skipped = 0ULL;
 
@@ -102,29 +101,26 @@ __forceinline wchar_t ToLowerSlashW(wchar_t c) noexcept {
     return c;
 }
 
-// Single-pass allowlist + denylist over normalized backslash-lowercase path (zero repeated memchr scans!).
 __forceinline bool CheckNormalizedStaticPath(const char* norm,
                                              size_t len,
                                              const char* game_dir_lower,
                                              size_t gd_len) noexcept {
     if (len < 6u) return false;
 
-    // 1. O(1) suffix denylist on last 4..6 bytes
     const char* tail4 = norm + len - 4u;
     if (tail4[0] == '.') {
         uint32_t ext = 0u;
         std::memcpy(&ext, tail4, 4u);
-        if (ext == 0x7661732Eu || // ".sav"
-            ext == 0x676F6C2Eu || // ".log"
-            ext == 0x706D742Eu || // ".tmp"
-            ext == 0x6B61622Eu) { // ".bak"
+        if (ext == 0x7661732Eu ||
+            ext == 0x676F6C2Eu ||
+            ext == 0x706D742Eu ||
+            ext == 0x6B61622Eu) {
             return false;
         }
     } else if (norm[len - 6u] == '.' && std::memcmp(norm + len - 6u, ".cache", 6u) == 0) {
         return false;
     }
 
-    // 2. Fast O(1) game-directory prefix allowlist
     bool   allowed = false;
     size_t pos     = 0u;
     if (gd_len > 0u && len >= gd_len && std::memcmp(norm, game_dir_lower, gd_len) == 0) {
@@ -132,7 +128,6 @@ __forceinline bool CheckNormalizedStaticPath(const char* norm,
         pos     = gd_len;
     }
 
-    // 3. Single-pass segment scan for workshop/mod allowlist + directory/file denylist
     while (pos < len) {
         while (pos < len && norm[pos] == '\\') ++pos;
         if (pos >= len) break;
@@ -140,7 +135,7 @@ __forceinline bool CheckNormalizedStaticPath(const char* norm,
         while (pos < len && norm[pos] != '\\') ++pos;
         const size_t seg_len   = pos - seg_start;
         const char*  seg       = norm + seg_start;
-        const bool   has_slash = (pos < len); // followed by '\'
+        const bool   has_slash = (pos < len);
         const size_t rem       = len - seg_start;
 
         if (!allowed) {
@@ -207,7 +202,6 @@ __forceinline bool CheckNormalizedStaticPath(const char* norm,
     return allowed;
 }
 
-// Fast 64-bit word-at-a-time deterministic 128-bit hash (baseline x86-64 scalar, 16x fewer multiplies)
 __forceinline void HashNormBytes128(const char* norm, size_t len, uint64_t& out_h1, uint64_t& out_h2) noexcept {
     uint64_t h1 = 0xCBF29CE484222325ULL ^ (static_cast<uint64_t>(len) * 0x9E3779B97F4A7C15ULL);
     uint64_t h2 = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ULL);
@@ -251,7 +245,6 @@ bool NormalizeCheckAndHashStaticPath(const char* path, uint64_t& out_h1, uint64_
     return true;
 }
 
-// Fast wide-path allowlist filter for StartupPrefetchEngine recording (handles Unicode install/user paths)
 bool IsPrefetchableStaticPathW(const wchar_t* raw_path) noexcept {
     if (!raw_path || !raw_path[0]) return false;
     wchar_t norm[MAX_PATH * 2];
@@ -263,7 +256,6 @@ bool IsPrefetchableStaticPathW(const wchar_t* raw_path) noexcept {
     if (len < 6u) return false;
     norm[len] = L'\0';
 
-    // Strip Win32 extended-length prefix \\?\ for prefix matching
     const wchar_t* p = norm;
     size_t plen = len;
     if (plen >= 4u && p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\') {
@@ -272,7 +264,6 @@ bool IsPrefetchableStaticPathW(const wchar_t* raw_path) noexcept {
     }
     if (plen < 6u) return false;
 
-    // Fast suffix reject (never prefetch/trigger on executables, DLLs, saves, logs, or dumps)
     if (p[plen - 4u] == L'.') {
         const wchar_t* e = p + plen - 4u;
         if ((e[1] == L's' && e[2] == L'a' && e[3] == L'v') ||
@@ -292,7 +283,6 @@ bool IsPrefetchableStaticPathW(const wchar_t* raw_path) noexcept {
         std::wmemcmp(p, g_game_dir_lower_w, g_game_dir_len_w) == 0) {
         return true;
     }
-    // Check workshop or user mod directory markers
     static constexpr wchar_t kWs[]  = L"\\workshop\\content\\281990\\";
     static constexpr wchar_t kMod[] = L"\\stellaris\\mod\\";
     const size_t ws_len  = (sizeof(kWs) / sizeof(kWs[0])) - 1u;
@@ -333,7 +323,6 @@ void OnStartupFileReadW(const wchar_t* wpath) noexcept {
         return;
     }
     if (pending_launch) {
-        // Safely inside main() on first real game/mod asset read (after /MT CRT _initterm_e completes).
         TriggerDeferredPrefetchLaunch();
         if (!recording) {
             ckit::vfs::SetStartupReadObserver(nullptr);
@@ -368,8 +357,6 @@ void RecordPrefetchFallbackUtf8(const char* fname) noexcept {
     }
 }
 
-// Fixed-Footprint 64-Shard Lock-Striped Negative VFS Path Cache (~3 MB max)
-// Caches ONLY missing static read-only game/mod paths (never saves/logs/settings).
 struct NegVfsSlot {
     uint64_t h1  = 0ULL;
     uint64_t h2  = 0ULL;
@@ -422,7 +409,6 @@ struct alignas(64) NegVfsShard {
                 first_tomb = slot_idx;
             }
         }
-        // Reuse first tombstone if encountered, else bounded-memory overwrite of probe head
         const uint32_t dst = (first_tomb < kCap) ? first_tomb : idx;
         slots[dst].h1  = h1;
         slots[dst].h2  = h2;
@@ -522,7 +508,7 @@ void* __fastcall DetourPhysfsOpenRead(const char* fname, int mode) {
     if (!handle) {
         const DWORD gle = GetLastError();
         if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) {
-            uint32_t tls_err = 5u; // PHYSFS_ERR_NOT_FOUND
+            uint32_t tls_err = 5u;
             if (uint32_t* tp = GetPhysfsTlsErrorPtr()) {
                 if (*tp != 0u) tls_err = *tp;
             }
@@ -572,8 +558,6 @@ int __fastcall DetourPhysfsPlatformStat(const char* fname, void* out_stat, int f
     return ok;
 }
 
-// Startup asset RW-spinlock backoff (0x1EA4A20 / 0x1EA4A90): returns final *lock_ptr
-// in EAX to match original `mov eax, [lock_var]`.
 uint32_t __fastcall HelperAssetRwWaitReader(const volatile uint32_t* lock_ptr) noexcept {
     uint32_t spin = 0u;
     uint32_t val = *lock_ptr;
@@ -618,8 +602,6 @@ bool EmitAssetSpinStub(const char* name,
         return false;
     }
 
-    // Save caller-saved GPRs + XMM0..5, align RSP via rbx, call helper(lock_var_addr)
-    // (returns *lock_ptr in EAX), restore XMM5..0 + GPRs, and jmp resume.
     uint8_t* p = stub;
     static constexpr uint8_t kProlog[] = {
         0x51u,
@@ -629,34 +611,34 @@ bool EmitAssetSpinStub(const char* name,
         0x41u, 0x52u,
         0x41u, 0x53u,
         0x53u,
-        0x48u, 0x89u, 0xE3u,                             // mov rbx, rsp
-        0x48u, 0x83u, 0xE4u, 0xF0u,                      // and rsp, -16
-        0x48u, 0x81u, 0xECu, 0x80u, 0x00u, 0x00u, 0x00u, // sub rsp, 0x80 (32B shadow + 96B XMM0..5)
-        0x0Fu, 0x11u, 0x44u, 0x24u, 0x20u,               // movups [rsp+0x20], xmm0
-        0x0Fu, 0x11u, 0x4Cu, 0x24u, 0x30u,               // movups [rsp+0x30], xmm1
-        0x0Fu, 0x11u, 0x54u, 0x24u, 0x40u,               // movups [rsp+0x40], xmm2
-        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x50u,               // movups [rsp+0x50], xmm3
-        0x0Fu, 0x11u, 0x64u, 0x24u, 0x60u,               // movups [rsp+0x60], xmm4
-        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x70u                // movups [rsp+0x70], xmm5
+        0x48u, 0x89u, 0xE3u,
+        0x48u, 0x83u, 0xE4u, 0xF0u,
+        0x48u, 0x81u, 0xECu, 0x80u, 0x00u, 0x00u, 0x00u,
+        0x0Fu, 0x11u, 0x44u, 0x24u, 0x20u,
+        0x0Fu, 0x11u, 0x4Cu, 0x24u, 0x30u,
+        0x0Fu, 0x11u, 0x54u, 0x24u, 0x40u,
+        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x50u,
+        0x0Fu, 0x11u, 0x64u, 0x24u, 0x60u,
+        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x70u
     };
     std::memcpy(p, kProlog, sizeof(kProlog));
     p += sizeof(kProlog);
 
-    *p++ = 0x48u; *p++ = 0xB9u; // mov rcx, imm64 (lock_var_addr)
+    *p++ = 0x48u; *p++ = 0xB9u;
     std::memcpy(p, &lock_var_addr, 8u); p += 8u;
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, imm64 (helper_fn)
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn_addr = reinterpret_cast<uint64_t>(helper_fn);
     std::memcpy(p, &fn_addr, 8u); p += 8u;
 
     static constexpr uint8_t kEpilog[] = {
-        0xFFu, 0xD0u,                                    // call rax (returns *lock_ptr in eax)
-        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x70u,               // movups xmm5, [rsp+0x70]
-        0x0Fu, 0x10u, 0x64u, 0x24u, 0x60u,               // movups xmm4, [rsp+0x60]
-        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x50u,               // movups xmm3, [rsp+0x50]
-        0x0Fu, 0x10u, 0x54u, 0x24u, 0x40u,               // movups xmm2, [rsp+0x40]
-        0x0Fu, 0x10u, 0x4Cu, 0x24u, 0x30u,               // movups xmm1, [rsp+0x30]
-        0x0Fu, 0x10u, 0x44u, 0x24u, 0x20u,               // movups xmm0, [rsp+0x20]
-        0x48u, 0x89u, 0xDCu,                             // mov rsp, rbx
+        0xFFu, 0xD0u,
+        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x70u,
+        0x0Fu, 0x10u, 0x64u, 0x24u, 0x60u,
+        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x50u,
+        0x0Fu, 0x10u, 0x54u, 0x24u, 0x40u,
+        0x0Fu, 0x10u, 0x4Cu, 0x24u, 0x30u,
+        0x0Fu, 0x10u, 0x44u, 0x24u, 0x20u,
+        0x48u, 0x89u, 0xDCu,
         0x5Bu,
         0x41u, 0x5Bu,
         0x41u, 0x5Au,
@@ -673,7 +655,6 @@ bool EmitAssetSpinStub(const char* name,
     return perf_hook::InstallRawNear5Jump(name, site_addr, orig, site_len, stub);
 }
 
-// Loading-screen SDL_PollEvent throttle (0x01D64830): 16ms GetTickCount64() gate.
 void __fastcall DetourLoadingPumpEvents() {
     const uint64_t now_ms = GetTickCount64();
     if (now_ms - g_last_pump_ms < 16ULL) {
@@ -699,10 +680,10 @@ bool InstallLoadingPumpThrottleStub(uintptr_t site_addr) {
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, &DetourLoadingPumpEvents
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&DetourLoadingPumpEvents);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xE0u; // jmp rax (tail-call, zero return to overwritten internal loop!)
+    *p++ = 0xFFu; *p++ = 0xE0u;
     return perf_hook::InstallRawNear5Jump("STELLARIS_LoadingPumpThrottle", site_addr, orig, sizeof(orig), stub);
 }
 
@@ -726,7 +707,7 @@ int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
     return g_orig_physfs_set_buffer(file, bufsize);
 }
 
-} // namespace
+}
 
 uint64_t ComputeAdaptivePhysfsBuffer(int64_t file_len, uint64_t requested_buf) noexcept {
     if (file_len <= 0 || requested_buf <= 4096u) {
@@ -783,8 +764,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 1. Zero-signature DX11 D3DCOMPILER_47.dll!D3DCompile disk DXBC cache
-    // (engine_core enforces mandatory pInclude != nullptr passthrough safety!)
     if (cfg.shader_disk_cache && cfg.dll_dir_w && cfg.dll_dir_w[0]) {
         std::wstring cache_dir(cfg.dll_dir_w);
         cache_dir += L"shader_cache";
@@ -800,7 +779,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 2. Adaptive PHYSFS_setBuffer read-buffer clamp (handles MSVC C++ mangled exports)
     const auto& s = stellaris_sigs::g_sigs;
     if (s.rva_physfs_freeze_config) {
         g_physfs_freeze_config = reinterpret_cast<FnPhysfsFreezeConfig>(host_base + s.rva_physfs_freeze_config);
@@ -823,7 +801,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 3. PhysFS Read-Only Static Negative Open/Stat Cache (eliminates ~50-mod directory probing storm)
     if (cfg.physfs_neg_vfs_cache && s.off_physfs_tls_err != 0u &&
         (s.rva_physfs_open_read || s.rva_physfs_platform_stat)) {
         g_off_physfs_tls_err = s.off_physfs_tls_err;
@@ -862,7 +839,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 4. Startup Shader/Asset Cache Global RW-Spinlock Backoff (0x1E9AD20)
     if (cfg.asset_spinlock_backoff && s.rva_asset_rwlock_var != 0u) {
         const uintptr_t lock_var = host_base + s.rva_asset_rwlock_var;
         bool ok_rd = false;
@@ -887,7 +863,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 4b. Loading-Screen SDL_PollEvent Drainer 16ms Throttle (0x01D64830)
     if (cfg.loading_pump_throttle && s.rva_loading_pump_events && s.rva_sdl_poll_event) {
         g_fn_sdl_poll_event = reinterpret_cast<FnSdlPollEvent>(host_base + s.rva_sdl_poll_event);
         if (InstallLoadingPumpThrottleStub(host_base + s.rva_loading_pump_events)) {
@@ -896,7 +871,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 5. Playset-keyed parallel OS page-cache prewarmer
     if (cfg.startup_prefetch && cfg.dll_dir_w && cfg.dll_dir_w[0]) {
         g_manifest_path = std::wstring(cfg.dll_dir_w) + L"stellaris_startup_prefetch.bin";
         uint64_t h = 14695981039346656037ULL;
@@ -907,8 +881,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         g_prefetch_engine = new eng::io::StartupPrefetchEngine();
         std::vector<std::wstring> paths;
         if (eng::io::StartupPrefetchEngine::load_manifest(g_manifest_path, g_playset_hash, paths) && !paths.empty()) {
-            // Defer spawning prefetch workers until first asset read in main(), strictly after
-            // static /MT CRT _initterm_e initializes host TLS locks (prevents 0xC0000409 AV).
             g_pending_prefetch_paths = std::move(paths);
             g_prefetch_pending_launch.store(true, std::memory_order_release);
             g_prefetch_armed.store(true, std::memory_order_release);
@@ -1012,4 +984,4 @@ StartupAccelStats GetStartupAccelStats() noexcept {
     return st;
 }
 
-} // namespace stellaris_startup
+}

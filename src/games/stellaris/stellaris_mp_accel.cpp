@@ -16,20 +16,18 @@ namespace stellaris_mp {
 
 namespace {
 
-// Verified live offsets of Stellaris CLargeFile (sizeof = 0x108, vtable = 0x0276F5C0)
-// Cross-checked fail-closed by VerifySendNextOffsets() during 0-RVA resolution.
-constexpr size_t kOffChunksData    = 0x20u; // CArray<uint8_t>* _Chunks.data (element stride 0x18)
-constexpr size_t kOffChunksSize    = 0x2Cu; // int32_t          _Chunks.size
-constexpr size_t kOffNumChunks     = 0x60u; // int32_t          _nNumChunks
-constexpr size_t kOffRecvChunks    = 0x64u; // int32_t          _nReceivedChunks
-constexpr size_t kOffChunkSize     = 0x68u; // int32_t          _nChunkSize
-constexpr size_t kOffSessionPtr    = 0x70u; // CSession*        _pSession
-constexpr size_t kOffTargetPlayer  = 0x78u; // int32_t          _nTargetPlayerId
-constexpr size_t kOffLastSentChunk = 0xB4u; // int32_t          _nLastSentChunk
-constexpr size_t kOffSendingFlag   = 0xC8u; // uint8_t          _bSending
-constexpr size_t kChunkElemStride  = 0x18u; // sizeof(CArray<uint8_t>)
-constexpr size_t kSendChunkBytes   = 0x48u; // sizeof(CSendChunk)
-constexpr size_t kDataArrSizeOff   = 0x14u; // CArray<uint8_t>::size
+constexpr size_t kOffChunksData    = 0x20u;
+constexpr size_t kOffChunksSize    = 0x2Cu;
+constexpr size_t kOffNumChunks     = 0x60u;
+constexpr size_t kOffRecvChunks    = 0x64u;
+constexpr size_t kOffChunkSize     = 0x68u;
+constexpr size_t kOffSessionPtr    = 0x70u;
+constexpr size_t kOffTargetPlayer  = 0x78u;
+constexpr size_t kOffLastSentChunk = 0xB4u;
+constexpr size_t kOffSendingFlag   = 0xC8u;
+constexpr size_t kChunkElemStride  = 0x18u;
+constexpr size_t kSendChunkBytes   = 0x48u;
+constexpr size_t kDataArrSizeOff   = 0x14u;
 
 using FnLargeFileDtor     = void*(__fastcall*)(void* self, uint32_t flags);
 using FnLargeFileStart    = void(__fastcall*)(void* self, void* data_arr, uint8_t flush_session);
@@ -98,9 +96,6 @@ bool FunctionReferencesRdataRva(const sig_engine::PeView& pe, uint32_t fn_rva, u
     return false;
 }
 
-// Decode SendNextChunk at exact instruction boundaries to extract:
-//   - op_new(0x48), CSendChunk::CSendChunk, CSession::PostCommand
-//   - AND fail-closed verify CLargeFile field offsets (+0x20, +0x2C, +0x70, +0x78, +0xB4).
 bool ExtractSendNextHelpersAndVerify(const sig_engine::PeView& pe,
                                      uint32_t send_next_rva,
                                      uint32_t blob_str_rva,
@@ -128,15 +123,12 @@ bool ExtractSendNextHelpersAndVerify(const sig_engine::PeView& pe,
         if (ins.len == 0u) break;
         const uint8_t* b = p + off;
 
-        // Track `mov ecx, 0x48` (B9 48 00 00 00) immediately preceding operator new.
         if (ins.len == 5u && b[0] == 0xB9u) {
             std::memcpy(&last_mov_ecx_imm, b + 1u, 4u);
         }
 
-        // Check expected CLargeFile struct displacements in [rdi + disp] (RDI holds `this`).
         for (uint32_t k = 0u; k + 2u <= ins.len; ++k) {
             if (b[k] == 0x57u || b[k] == 0x7Fu || b[k] == 0x5Fu || b[k] == 0x47u || b[k] == 0x4Fu) {
-                // ModRM disp8 on [rdi + disp8]
                 const uint8_t d8 = b[k + 1u];
                 if (d8 == kOffChunksData)   saw_off_20 = true;
                 if (d8 == kOffChunksSize)   saw_off_2c = true;
@@ -150,7 +142,6 @@ bool ExtractSendNextHelpersAndVerify(const sig_engine::PeView& pe,
             }
         }
 
-        // Direct relative CALL (E8 rel32) at exact instruction boundary.
         if (ins.len == 5u && b[0] == 0xE8u) {
             int32_t rel = 0;
             std::memcpy(&rel, b + 1u, 4u);
@@ -169,7 +160,6 @@ bool ExtractSendNextHelpersAndVerify(const sig_engine::PeView& pe,
                 }
             }
         } else if (ins.len == 5u && b[0] == 0xE9u && saw_ctor_call && post_rva == 0u) {
-            // Tail-call JMP to CSession::PostCommand on retry branch
             int32_t rel = 0;
             std::memcpy(&rel, b + 1u, 4u);
             const int64_t tgt64 = static_cast<int64_t>(fn_beg + off + 5u) + static_cast<int64_t>(rel);
@@ -205,8 +195,6 @@ bool SafeReadDataArrSize(const void* data_arr, int32_t& out_size) noexcept {
     }
 }
 
-// In-place O(1) chunk dispatch: indexes _Chunks[c] directly without calling _Chunks.Remove(0)
-// or copying into _LastSentChunk -> completely eliminates Stellaris's O(N^2) 6.5 GB copy bug.
 void PumpWindowInPlace(void* self, const ckit::mp::PumpPlan& plan) {
     if (!self || plan.start_chunk >= plan.end_chunk_excl) return;
     if (!g_fn_op_new || !g_fn_chunk_ctor || !g_fn_post_cmd) return;
@@ -261,7 +249,6 @@ void __fastcall DetourLargeFileStart(void* self, void* data_arr, uint8_t flush_s
         }
         auto* bytes = reinterpret_cast<uint8_t*>(self);
         const int32_t chunk_sz = ckit::mp::ComputeAdaptiveChunkSize(static_cast<size_t>(total_bytes), tk, g_policy);
-        // Set _nChunkSize BEFORE vanilla StartSend so CStartFileTransfer transparently syncs it to vanilla clients.
         *reinterpret_cast<int32_t*>(bytes + kOffChunkSize) = chunk_sz;
 
         g_orig_start(self, data_arr, flush_session);
@@ -329,7 +316,7 @@ uint8_t __fastcall DetourNakamaSend(void* self, const void* data, int32_t len, u
     return ok;
 }
 
-} // namespace
+}
 
 bool ProbeStellarisMpSigs(uintptr_t mapped_base,
                           bool is_live_relocated,
@@ -357,7 +344,6 @@ bool ProbeStellarisMpSigs(uintptr_t mapped_base,
 
     if (!out_sigs.rva_lf_send_next || !out_sigs.rva_lf_update) return false;
 
-    // Reverse-locate CLargeFile VTable in .rdata: v[11] (+0x58) == SendNextChunk && v[15] (+0x78) == Update.
     const uint64_t img_base  = is_live_relocated ? static_cast<uint64_t>(mapped_base) : pe.image_base;
     const uint64_t want_send = img_base + out_sigs.rva_lf_send_next;
     const uint64_t want_upd  = img_base + out_sigs.rva_lf_update;
@@ -406,15 +392,15 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
     g_qpc_to_sec = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
 
     ckit::mp::MpTransferPolicy pol{};
-    pol.wire_is_base64                 = false; // Stellaris sends raw binary chunk arrays
+    pol.wire_is_base64                 = false;
     pol.min_chunk_bytes                = 32u * 1024u;
     pol.max_chunk_bytes                = 256u * 1024u;
     pol.steam_chunk_bytes              = std::clamp(cfg.steam_chunk_kb, 32u, 256u) * 1024u;
     pol.nakama_chunk_bytes             = std::clamp(cfg.nakama_chunk_kb, 32u, 256u) * 1024u;
     pol.steam_max_window               = std::clamp(cfg.steam_window, 1u, 16u);
     pol.nakama_max_window              = std::clamp(cfg.nakama_window, 1u, 32u);
-    pol.steam_max_in_flight_wire_bytes = 640u * 1024u;  // Guard against Steam P2P 1 MB buffer Sleep(1ms) stall
-    pol.max_in_flight_wire_bytes       = 1536u * 1024u; // Nakama 1.5 MB pipeline budget
+    pol.steam_max_in_flight_wire_bytes = 640u * 1024u;
+    pol.max_in_flight_wire_bytes       = 1536u * 1024u;
     pol.retransmit_timeout_sec         = std::clamp(cfg.timeout_sec, 2.0, 30.0);
     pol.rx_flush_grace_sec             = 3.0;
     pol.compress_hotjoin               = false;
@@ -488,4 +474,4 @@ void ShutdownMpAccel(bool process_terminating) noexcept {
     g_active = false;
 }
 
-} // namespace stellaris_mp
+}

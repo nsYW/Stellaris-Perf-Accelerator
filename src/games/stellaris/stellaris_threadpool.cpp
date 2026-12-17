@@ -150,7 +150,6 @@ inline void RecordPoolWorkTimestamp(uint64_t now) noexcept {
     }
 }
 
-// Stellaris lane->slots (stride 0xA0, state byte at +0x98, 1 == SLEEPING)
 inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const int32_t count = *reinterpret_cast<const volatile int32_t*>(lane + 0x18);
     if (count <= 0 || count > 256) return false;
@@ -165,7 +164,6 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     return false;
 }
 
-// WorkerWake (0x01CFD500): avoids N-mutex broadcast storm when all lane workers are active.
 void __fastcall DetourWorkerWake(void* lane_ptr, int32_t wake_all) {
     if (wake_all != 0 || !lane_ptr) {
         g_orig_worker_wake(lane_ptr, wake_all);
@@ -183,14 +181,11 @@ void __fastcall DetourWorkerWake(void* lane_ptr, int32_t wake_all) {
     for (int32_t i = 0; i < count; ++i) {
         if (*reinterpret_cast<const volatile uint8_t*>(
                 slots + static_cast<size_t>(i) * 0xA0u + 0x98u) == 1u) {
-            // At least one worker is genuinely sleeping: let original wake ONLY that 1 slot.
             g_orig_worker_wake(lane_ptr, 0);
             return;
         }
     }
 
-    // Only skip broadcast when active >= count; when active < count preserve vanilla state=2
-    // handoff so an in-transit sleeping worker can never miss a local-deque child task wake.
     const int32_t active = *reinterpret_cast<const volatile int32_t*>(lane + 0x80u);
     if (active >= count) {
         return;
@@ -198,8 +193,6 @@ void __fastcall DetourWorkerWake(void* lane_ptr, int32_t wake_all) {
     g_orig_worker_wake(lane_ptr, 0);
 }
 
-// 1. Bounded Signal-Free CTask::Wait (Stellaris 0x0171BC0: impl=+0x10, state=+0x4C)
-// NEVER uses infinite WaitOnAddress (workers write state=2/3 without signaling!).
 void __fastcall DetourTaskWait(const void* task) {
     if (!task) return;
     const auto* impl = *reinterpret_cast<const uint8_t* const*>(
@@ -232,8 +225,6 @@ void __fastcall DetourTaskWait(const void* task) {
         nullptr);
 }
 
-// CTaskGroup::WaitAll (0x1D08480): skips done tasks (state 2/3) and helps execute
-// state == 0 DAG tasks inline via the 0x1D08510 claim-and-run sequence.
 __forceinline bool TryClaimAndRunTaskInline(uint8_t* task) noexcept {
     if ((*reinterpret_cast<const uint8_t*>(task + 0x18u) & 1u) != 0u) {
         return false;
@@ -288,7 +279,6 @@ void __fastcall DetourTaskGroupWaitAll(uint8_t* group) {
             BatchIncCounter(t_wait_calls_acc, 1u, g_wait_calls);
             const auto* const state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_off_task_state);
             uint8_t st = *state_ptr;
-            // Fast path: state == 2 (done) or 3 (destroyed) -> skip BOTH TryRunInline (0x171B60) and CTask::Wait!
             if (static_cast<uint8_t>(st - 2u) <= 1u) {
                 BatchIncCounter(t_wait_fast_hits_acc, 1u, g_wait_fast_hits);
             } else {
@@ -302,8 +292,6 @@ void __fastcall DetourTaskGroupWaitAll(uint8_t* group) {
                     st = *state_ptr;
                 }
 
-                // While waiting on a running (state == 1) task, scan ahead & wrap in [0..cnt)
-                // to execute any remaining or newly-unlocked state == 0 DAG tasks in this group!
                 if (static_cast<uint8_t>(st - 2u) > 1u) {
                     uint32_t empty_scans = 0u;
                     while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
@@ -337,7 +325,7 @@ void __fastcall DetourTaskGroupWaitAll(uint8_t* group) {
                             if (g_has_waitpkg) {
                                 _umonitor(const_cast<uint8_t*>(state_ptr));
                                 if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
-                                (void)_umwait(0u /* C0.2 */, deadline);
+                                (void)_umwait(0u , deadline);
                             } else {
                                 _mm_pause();
                             }
@@ -380,8 +368,6 @@ bool DecodeTaskGroupWaitHelpers(uintptr_t fn_addr, uintptr_t expected_task_wait)
     return true;
 }
 
-// TryPopOrSleep (0x1CFC500) + AtomicQueue::try_pop (0x016DC10); lane offsets:
-// prio==2 -> +0x100, prio==1 -> +0x400, prio==0 -> +0x700 (stride 0x300).
 __forceinline uint32_t SwizzleAtomicQueueIdx(uint32_t idx) noexcept {
     const uint32_t m = idx & 0x7FFFFu;
     const uint32_t d = ((m >> 3u) ^ m) & 7u;
@@ -448,8 +434,6 @@ __forceinline bool TryFastPopOnce(uint8_t* lane,
     }
     BatchIncCounter(t_fast_pop_hits_acc, 1u, g_fast_pop_hits);
 
-    // Wake a sleeping peer if remaining queued tasks exceed other active scouts.
-    // LaneHoldGuard accounts for itself in [lane + g_off_lane_scouting], so subtract 1 when in_hold.
     const int32_t rem = static_cast<int32_t>(static_cast<uint32_t>(*glob_head) - static_cast<uint32_t>(*glob_tail));
     if (rem > 0) {
         int32_t other_scouts = *reinterpret_cast<const volatile int32_t*>(lane + g_off_lane_scouting) - (in_hold ? 1 : 0);
@@ -489,15 +473,12 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     const auto* glob_head  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q) : nullptr;
     const auto* glob_tail  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q + 0x40u) : nullptr;
 
-    // Fast path: zero `lock inc [lane + 0xC0]` when work is already visible in MESI-Shared state!
     if (g_fast_pop_enabled && global_q &&
         (HasQueuedItems(local_head, local_tail) || HasQueuedItems(glob_head, glob_tail)) &&
         TryFastPopOnce(lane, local_q, global_q, local_head, local_tail, glob_head, glob_tail, out_task, false)) {
         return 1u;
     }
 
-    // On non-WAITPKG CPUs cap scouts to 1 to avoid PAUSE burn; on WAITPKG CPUs keep up to 4
-    // (or min(norm_clamped, 10) on the normal lane during active ticks) warm in low-power C0.2.
     const auto* lane_active_ptr = reinterpret_cast<const volatile int32_t*>(lane + 0x80u);
     if (g_cfg.worker_spin_hold_us > 0u && global_q && *stop_flag != 2u) {
         const uint64_t enter_tsc = __rdtsc();
@@ -555,8 +536,6 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                         t_spin_ctrl.RecordTimeout();
                         break;
                     }
-                    // Strictly enforce AdaptiveSpinController Ski-Rental horizon (capped by worker_spin_hold_us)
-                    // on BOTH WAITPKG and non-WAITPKG CPUs so scouts never spin-burn through long serial phases.
                     if (static_cast<int64_t>(now_tsc - spin_deadline) >= 0) {
                         t_spin_ctrl.RecordTimeout();
                         break;
@@ -570,7 +549,6 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
                     const bool in_fast_phase = static_cast<int64_t>(now_tsc - fast_phase_end) < 0;
                     if (in_fast_phase) {
-                        // First 200 us: 25 us UMWAIT(C0.2) chunks (~50 ns wake on glob_head write)
                         if (g_has_waitpkg && glob_head) {
                             _umonitor(const_cast<int32_t*>(glob_head));
                             if (HasQueuedItems(local_head, local_tail) || HasQueuedItems(glob_head, glob_tail)) {
@@ -583,14 +561,13 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                             if (static_cast<int64_t>(dl - spin_deadline) > 0) {
                                 dl = spin_deadline;
                             }
-                            (void)_umwait(0u /* C0.2 */, dl);
+                            (void)_umwait(0u , dl);
                         } else {
                             for (int p = 0; p < 8; ++p) {
                                 _mm_pause();
                             }
                         }
                     } else {
-                        // Past 200 us with queues empty: 100 us UMWAIT(C0.2) + yield every 4 rounds
                         if (g_has_waitpkg && glob_head) {
                             _umonitor(const_cast<int32_t*>(glob_head));
                             if (HasQueuedItems(local_head, local_tail) || HasQueuedItems(glob_head, glob_tail)) {
@@ -600,7 +577,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                             const uint64_t dl = (static_cast<int64_t>(next_dl - spin_deadline) > 0)
                                                     ? spin_deadline
                                                     : next_dl;
-                            (void)_umwait(0u /* C0.2 */, dl);
+                            (void)_umwait(0u , dl);
                         } else {
                             for (int p = 0; p < 16; ++p) {
                                 _mm_pause();
@@ -625,7 +602,6 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     return keep;
 }
 
-// 3. WorkerEntry Hybrid P/E Core Soft Affinity (SetThreadSelectedCpuSets)
 uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
     eng::fpu::EnsureDeterministicMxcsr();
     if (g_cfg.pin_hybrid_cores && worker_ctx && eng::os::IsAsymmetricTopology()) {
@@ -635,8 +611,6 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
             eng::os::SteerBackgroundThreadToEfficiencyCores();
             g_pinned_eff.fetch_add(1u, std::memory_order_relaxed);
         } else {
-            // Separate prio == 2 (high) vs prio == 1 (normal) counters so high-priority
-            // workers never consume normal simulation workers' P-core slots.
             const uint32_t seq = (prio == 2)
                                      ? g_high_worker_seq.fetch_add(1u, std::memory_order_relaxed)
                                      : g_normal_worker_seq.fetch_add(1u, std::memory_order_relaxed);
@@ -652,7 +626,6 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
     return g_orig_worker_entry(worker_ctx);
 }
 
-// 4. AddWorkers Physical P-Core Cap (eliminates 49-thread oversubscription)
 void __fastcall DetourAddWorkers(void* mgr, int32_t count, int32_t prio) {
     const auto& topo = eng::os::GetTopologyInfo();
     int32_t capped = count;
@@ -674,11 +647,9 @@ void __fastcall DetourAddWorkers(void* mgr, int32_t count, int32_t prio) {
         } else if (g_cfg.normal_worker_cap == 0) {
             uint32_t target = 6u;
             if (topo.is_hybrid_p_e && topo.perf_cpu_set_count >= 8u && topo.bg_cpu_set_count >= 8u) {
-                // Large hybrid (e.g. 8P+16E): map (perf-1) P-cores + up to 4 E-cores (cap 12), leaving bulk E-cores free
                 target = std::min<uint32_t>(
                     12u, (topo.perf_cpu_set_count - 1u) + std::min<uint32_t>(4u, topo.bg_cpu_set_count / 4u));
             } else if ((topo.is_hybrid_p_e || topo.is_asymmetric_l3) && topo.perf_cpu_set_count >= 4u) {
-                // Reserve 1 P-Core for Main Thread so normal workers map 1:1 to P-Cores with zero E-Core stragglers
                 target = std::clamp<uint32_t>(topo.perf_cpu_set_count - 1u, 3u, 12u);
             } else {
                 const uint32_t phys = (topo.logical_cpus >= 8u) ? (topo.logical_cpus >> 1u) : topo.logical_cpus;
@@ -703,7 +674,7 @@ void __fastcall DetourAddWorkers(void* mgr, int32_t count, int32_t prio) {
 
 uint32_t g_parfor_grain_patched = 0u;
 
-} // namespace
+}
 
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_ch) {
     g_cfg    = cfg;
@@ -816,9 +787,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
-    // Never suppress the 0->1 scout wake at rva_worker_loop_wake_site on empty global_q:
-    // worker tasks push local-deque children without calling WorkerWake and rely on a peer scout.
-
     if (cfg.pin_hybrid_cores && s.rva_worker_entry && s.near_worker_entry >= 5u) {
         if (g_off_worker_prio == 0u) {
             log_skip_offset("WorkerEntry", "off_worker_prio");
@@ -850,11 +818,9 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
-    // 5. 3-Site Native CPdxParallelFor Grain Refinement (0-RVA, 0-LSB, zero index reordering)
     g_parfor_grain_patched = 0u;
     if (cfg.parfor_grain_refine) {
         uint32_t gcnt = 0u;
-        // Site 1: UpdateShipParallel inlined (N/W)/3 -> (N/W)/7 (0x55555556 -> 0x24924925) & mode 1 -> 2
         if (s.rva_parfor_grain_ship_div3 && s.rva_parfor_grain_ship_mode) {
             const uintptr_t div3_addr = host_base + s.rva_parfor_grain_ship_div3;
             const uintptr_t mode_addr = host_base + s.rva_parfor_grain_ship_mode;
@@ -875,7 +841,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
                 }
             }
         }
-        // Site 2: PopFaction ParFor `mov r9d, 1` -> `mov r9d, 3` (grain=1)
         if (s.rva_parfor_grain_faction_mode) {
             const uintptr_t fac_addr = host_base + s.rva_parfor_grain_faction_mode;
             const auto* p_fac = reinterpret_cast<const uint8_t*>(fac_addr - 2u);
@@ -888,7 +853,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
                 }
             }
         }
-        // Site 3: PlanetDaily caller `mov dword ptr [rbp+disp32], 1` -> `2` ((N/W)/7)
         if (s.rva_parfor_grain_planet_mode) {
             const uintptr_t pln_addr = host_base + s.rva_parfor_grain_planet_mode;
             const auto* p_pln = reinterpret_cast<const uint8_t*>(pln_addr - 6u);
@@ -944,4 +908,4 @@ uint32_t AtomicQueueSwizzleIndex(uint32_t idx) noexcept {
     return SwizzleAtomicQueueIdx(idx);
 }
 
-} // namespace stellaris_tp
+}

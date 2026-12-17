@@ -34,6 +34,7 @@
 #include <vector>
 
 namespace stellaris_ultra {
+bool IsModNodeGenTrackingReady() noexcept;
 namespace {
 
 alignas(64) std::atomic<uint32_t> g_local_epoch{1u};
@@ -79,8 +80,6 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
     return ep ? ep : 1ull;
 }
 
-// Read-only phase epoch: omits ParForMtEpoch and preserves warm caches across inner sub-ParFors
-// inside read-only AI/Focus windows (invalidated on daily tick, session reset, Focus mutation, and outer barriers).
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
     const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
@@ -220,7 +219,6 @@ __forceinline bool VCallIsValidAt(const uint8_t* subobj) noexcept {
     return reinterpret_cast<FnIsValid>(vtbl[1])(subobj) != 0u;
 }
 
-// COpinionModifier::EvaluateValue (rva_opmod_eval_val_fn)
 using FnOpModEvalVal = int64_t*(__fastcall*)(const uint8_t* opmod, int64_t* out_val, void* scope);
 using FnCValueEval   = int64_t*(__fastcall*)(const uint8_t* cval, int64_t* out_val, void* scope);
 
@@ -229,8 +227,6 @@ FnCValueEval   g_fn_opmod_cval_eval  = nullptr;
 
 int64_t* __fastcall DetourOpModEvalVal(const uint8_t* opmod, int64_t* out_val, void* scope) noexcept {
     if (opmod && out_val && stellaris_sim::IsScriptProfilerOffExport()) {
-        // Dynamic modifier array count at opmod + 0x80 + 0x2C = opmod + 0xAC;
-        // base fixed-point constant value at opmod + 0x80 + 0x10 = opmod + 0x90.
         if (*reinterpret_cast<const int32_t*>(opmod + 0xACu) == 0) {
             thread_local uint32_t t_n4b_acc = 0u;
             BumpStatCold4096(g_stat_n4b, t_n4b_acc);
@@ -249,7 +245,6 @@ void InstallN4b(uintptr_t host_base) noexcept {
     if (!sigs.rva_opmod_eval_val_fn || sigs.near_opmod_eval_val_fn < 5u) return;
 
     const uintptr_t fn_addr = host_base + sigs.rva_opmod_eval_val_fn;
-    // Scan for: 48 8D 8E 80 00 00 00 4D 8B C7 48 8B D7 E8 (lea rcx,[rsi+0x80]; mov r8,r15; mov rdx,rdi; call CValue::Eval)
     static constexpr uint8_t kPat[]  = {
         0x48u, 0x8Du, 0x8Eu, 0x80u, 0x00u, 0x00u, 0x00u,
         0x4Du, 0x8Bu, 0xC7u,
@@ -263,7 +258,6 @@ void InstallN4b(uintptr_t host_base) noexcept {
     uintptr_t cval_eval_va = 0u;
     if (!DecodeCallE8Target(hit + 13u, &cval_eval_va)) return;
 
-    // Verify dynamic modifier count offset (+0x2C: `48 63 41 2C` movsxd rax, [rcx+0x2C]) inside CValue::Eval
     static constexpr uint8_t kCvalCheckPat[]  = { 0x48u, 0x63u, 0x41u, 0x2Cu };
     static constexpr uint8_t kCvalCheckMask[] = { 1u, 1u, 1u, 1u };
     if (!FindPatternInSpan(cval_eval_va, 0x60u, kCvalCheckPat, kCvalCheckMask, sizeof(kCvalCheckPat))) {
@@ -279,7 +273,6 @@ void InstallN4b(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_opmod_eval_val));
 }
 
-// CFleetOrder::DailyProgress (rva_fleet_order_prog_fn)
 using FnFleetOrderProg   = void(__fastcall*)(uint8_t* order, uint8_t* fleet);
 using FnCountryModUpdate = void(__fastcall*)(uint8_t* country_mod_holder);
 
@@ -308,8 +301,6 @@ __forceinline int64_t LookupModClamped(const uint8_t* cmod,
         }
     }
     if (mod_def_db && mod_id >= 0) {
-        // Each modifier definition record has stride 0xB0, flags uint32 at +0xA8.
-        // Bit 5 (0x20): clamp to [0, 100000].
         const uint8_t* def_rec = mod_def_db + static_cast<size_t>(mod_id) * 0xB0u;
         const uint32_t flags = *reinterpret_cast<const uint32_t*>(def_rec + 0xA8u);
         if (flags & 0x20u) {
@@ -348,7 +339,6 @@ void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
         ? *reinterpret_cast<uint8_t**>(g_n5_mod_def_db_slot)
         : nullptr;
 
-    // Resolve target modifier ID matching 0x00EA3050 exactly
     bool has_target = false;
     int32_t target_id = 0x25F;
     const uint8_t* target_obj = *reinterpret_cast<const uint8_t* const*>(order + 0x30u);
@@ -383,7 +373,6 @@ void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
         const uint8_t* sub40 = lead_ship + 0x40u;
         const auto* vtbl = *reinterpret_cast<void* const* const*>(sub40);
         const uint8_t* ship_mod = reinterpret_cast<FnGetShipMod>(vtbl[0x90u / 8u])(sub40);
-        // 0x00E34020 replaces (not adds) 0x11C and 0x11D from lead ship's modifier
         m_11c = LookupModClamped(ship_mod, 0x11C, mod_def_db);
         m_11d = LookupModClamped(ship_mod, 0x11D, mod_def_db);
         MarkModFlagBit29(mod_def_db, 0x11C);
@@ -416,13 +405,11 @@ void InstallN5(uintptr_t host_base) noexcept {
     if (!sigs.rva_fleet_order_prog_fn || sigs.near_fleet_order_prog_fn < 5u) return;
 
     const uintptr_t fn_addr = host_base + sigs.rva_fleet_order_prog_fn;
-    // Locate call to build_order_mod (after cmp byte ptr [rcx+0x5D0], 0) and calc_order_prog
     static constexpr uint8_t kFlagPat[]  = { 0x80u, 0xB9u, 0xD0u, 0x05u, 0x00u, 0x00u, 0x00u };
     static constexpr uint8_t kFlagMask[] = { 1u, 1u, 1u, 1u, 1u, 1u, 1u };
     const uintptr_t flag_hit = FindPatternInSpan(fn_addr, 0x40u, kFlagPat, kFlagMask, sizeof(kFlagPat));
     if (!flag_hit) return;
 
-    // Collect first two E8 calls after flag_hit: [0]=build_order_mod, [1]=calc_order_prog
     uint8_t body[0x80];
     if (!eng::patch::SafeReadBytes(flag_hit, body, sizeof(body))) return;
     uintptr_t build_fn = 0u;
@@ -443,15 +430,12 @@ void InstallN5(uintptr_t host_base) noexcept {
     }
     if (!build_fn || !calc_fn) return;
 
-    // Decode CountryPool, NullCountry, CountryModUpdate, ShipPool, NullShip, ModDefDb from build_fn
-    // CountryPool: 4C 8B 05 ?? ?? ?? ?? 4D 85 C0 (mov r8, [rip+disp]; test r8, r8)
     {
         static constexpr uint8_t p[] = { 0x4Cu, 0x8Bu, 0x05u, 0, 0, 0, 0, 0x4Du, 0x85u, 0xC0u };
         static constexpr uint8_t m[] = { 1, 1, 1, 0, 0, 0, 0, 1, 1, 1 };
         const uintptr_t h = FindPatternInSpan(build_fn, 0x160u, p, m, sizeof(p));
         if (!h || !DecodeRel32Target(h, 7u, 3u, &g_n5_country_pool_slot)) return;
     }
-    // NullCountry + CountryModUpdate: 48 8B 3D ?? ?? ?? ?? 48 8D 8F <0x35E0+delta> E8 ?? ?? ?? ??
     {
         uint8_t p[] = {
             0x48u, 0x8Bu, 0x3Du, 0, 0, 0, 0,
@@ -468,7 +452,6 @@ void InstallN5(uintptr_t host_base) noexcept {
         if (!DecodeCallE8Target(h + 14u, &upd_va)) return;
         g_fn_n5_country_mod_update = reinterpret_cast<FnCountryModUpdate>(upd_va);
     }
-    // ShipPool: 48 8B 15 ?? ?? ?? ?? 48 85 D2 (after cmp dword ptr [rbp+0x32C], 0)
     {
         static constexpr uint8_t p[] = { 0x83u, 0xBDu, 0x2Cu, 0x03u, 0x00u, 0x00u, 0x00u };
         static constexpr uint8_t m[] = { 1,1,1,1,1,1,1 };
@@ -479,13 +462,11 @@ void InstallN5(uintptr_t host_base) noexcept {
         const uintptr_t h_sp = FindPatternInSpan(h_cmp, 0x40u, p2, m2, sizeof(p2));
         if (!h_sp || !DecodeRel32Target(h_sp, 7u, 3u, &g_n5_ship_pool_slot)) return;
 
-        // NullShip: 48 8B 0D ?? ?? ?? ?? 48 83 C1 40
         static constexpr uint8_t p3[] = { 0x48u, 0x8Bu, 0x0Du, 0, 0, 0, 0, 0x48u, 0x83u, 0xC1u, 0x40u };
         static constexpr uint8_t m3[] = { 1,1,1,0,0,0,0, 1,1,1,1 };
         const uintptr_t h_ns = FindPatternInSpan(h_sp, 0x80u, p3, m3, sizeof(p3));
         if (!h_ns || !DecodeRel32Target(h_ns, 7u, 3u, &g_n5_null_ship_slot)) return;
 
-        // ModDefDb: `48 8B 05 <disp32> 8B 88 E8 C3 00 00` (0x11C * 0xB0 + 0xA8 == 0xC3E8)
         static constexpr uint8_t p4[] = {
             0x48u, 0x8Bu, 0x05u, 0, 0, 0, 0,
             0x8Bu, 0x88u, 0xE8u, 0xC3u, 0x00u, 0x00u
@@ -495,7 +476,6 @@ void InstallN5(uintptr_t host_base) noexcept {
         if (!h_db || !DecodeRel32Target(h_db, 7u, 3u, &g_n5_mod_def_db_slot)) return;
     }
 
-    // Decode target_mod_tbl_slot from calc_fn: `48 8B 2D <disp32> FF 50 08` (mov rbp, [rip+disp]; call [rax+8])
     {
         static constexpr uint8_t p[] = {
             0x48u, 0x8Bu, 0x2Du, 0, 0, 0, 0,
@@ -514,7 +494,6 @@ void InstallN5(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_fleet_order_prog));
 }
 
-// CPooledModifier::Clone: pops from active free-list and skips ModChildrenCopy when 0 children.
 using FnPooledModClone   = uint8_t*(__fastcall*)(const uint8_t* src, uint8_t* pool);
 using FnCModCopyScaledN6 = void(__fastcall*)(uint8_t* dst, const uint8_t* src, int64_t scale);
 using FnCModChCopyN6     = void(__fastcall*)(uint8_t* dst, const uint8_t* src, uint8_t* pool);
@@ -528,7 +507,6 @@ uint8_t* __fastcall DetourPooledModClone(const uint8_t* src, uint8_t* pool) noex
         return g_orig_pooled_mod_clone(src, pool);
     }
 
-    // Fast free-list pop matching vanilla 0x002D7B0F..0x002D7B6B
     uint8_t* obj = *reinterpret_cast<uint8_t**>(pool);
     if (obj) {
         uint8_t* next = *reinterpret_cast<uint8_t**>(obj + 0xC0u);
@@ -633,13 +611,12 @@ struct alignas(64) N9L2Shard {
 alignas(64) N9L2Shard g_n9_l2[1024]{};
 thread_local N9TlsMemo t_n9_memo;
 
-// Dynamically verified 0-RVA diplomatic action type token IDs (fail-closed: 0xFFFFFFFF = unverified)
-uint32_t g_n9_tok_res_agr    = 0xFFFFFFFFu; // ResearchAgreement
-uint32_t g_n9_tok_def_pact   = 0xFFFFFFFFu; // DefensivePact
-uint32_t g_n9_tok_base_only  = 0xFFFFFFFFu; // Base-only pure 2-country action
-uint32_t g_n9_tok_join_fed   = 0xFFFFFFFFu; // AskToJoinFederation
-uint32_t g_n9_tok_comm_pact  = 0xFFFFFFFFu; // CommercialPact
-uint32_t g_n9_tok_invite_fed = 0xFFFFFFFFu; // InviteToFederation (requires action+0x50 == 0 && action+0xB0 == 0)
+uint32_t g_n9_tok_res_agr    = 0xFFFFFFFFu;
+uint32_t g_n9_tok_def_pact   = 0xFFFFFFFFu;
+uint32_t g_n9_tok_base_only  = 0xFFFFFFFFu;
+uint32_t g_n9_tok_join_fed   = 0xFFFFFFFFu;
+uint32_t g_n9_tok_comm_pact  = 0xFFFFFFFFu;
+uint32_t g_n9_tok_invite_fed = 0xFFFFFFFFu;
 
 __forceinline bool IsVerifiedPure2CountryDiploAction(const uint8_t* action, uint32_t type_id) noexcept {
     if (type_id == 0xFFFFFFFFu) return false;
@@ -774,7 +751,6 @@ thread_local bool    t_n9_ra_prune_active  = false;
 thread_local int32_t t_n9_ra_post_bonus    = 0;
 thread_local bool    t_n9_ra_was_pruned    = false;
 
-// Returns packed int64: bit 32 set => pruned (skip 2x 0x08FE360 tech scan) and low 32 bits = safe adjusted esi.
 int64_t __fastcall HelperPruneResAgrTech(int32_t running_score,
                                          const uint8_t* country_a,
                                          const uint8_t* country_b,
@@ -937,7 +913,6 @@ uint8_t __fastcall DetourDiploWillAccept(const uint8_t* action) noexcept {
                     BumpStatCold4096(g_stat_u8, t_u8_wa_acc);
                     return (l2_hit.flags & kN9FlagWillAcceptYes) != 0u ? 1u : 0u;
                 }
-                // Miss on WillAccept: call vanilla once with exact RA tech bound-pruning active.
                 const uint8_t wa = CallOrigWillAcceptWithRaPrune(action, type_id, extra_mod);
                 const uint32_t wa_flags = kN9FlagHasWillAccept | (wa ? kN9FlagWillAcceptYes : 0u);
                 const bool l1_still_match = (e.epoch == ep &&
@@ -967,7 +942,6 @@ uint8_t __fastcall DetourDiploWillAccept(const uint8_t* action) noexcept {
     return g_orig_diplo_will_accept(action);
 }
 
-// Diplomatic distance factor (0x00C9C940): single relation lookup + ParFor TLS pair memo.
 using FnDiploDistFactor = int32_t(__fastcall*)(const uint32_t* ca_id_ptr,
                                                const uint32_t* cb_id_ptr,
                                                int64_t dist_mult_fp,
@@ -1060,7 +1034,6 @@ int32_t __fastcall DetourDiploDistFactor(const uint32_t* ca_id_ptr,
     const uint8_t* cb     = ResolvePoolHitOnly(pool, cb_id, 0x20u);
     if (!cb) cb = null_c;
 
-    // Single relation lookup (fuses 0x0C9CA12 + 0x0BB5960/0x0BC22B0!)
     const uint8_t* p3320 = *reinterpret_cast<const uint8_t* const*>(ca + 0x3320u + g_country_hi_delta);
     const uint8_t* p2f10 = *reinterpret_cast<const uint8_t* const*>(p3320 + 0x2F10u + g_country_hi_delta);
     const uintptr_t vt   = *reinterpret_cast<const uintptr_t*>(p2f10);
@@ -1099,14 +1072,12 @@ int32_t __fastcall DetourDiploDistFactor(const uint32_t* ca_id_ptr,
     return ComputeDiploDistFactorExact(dist, dist_mult_fp, min_val);
 }
 
-// Near stub at 6B `mov eax/esi, [rip+disp32]`: skips dead tooltip block when r12 == nullptr.
 bool PatchDiploZeroTooltipBranch(const char* name,
                                  uintptr_t site_addr,
                                  uintptr_t skip_target,
                                  bool set_rbx_neg1) noexcept {
     uint8_t orig6[6] = {};
     if (!eng::patch::SafeReadBytes(site_addr, orig6, 6u)) return false;
-    // Must be 8B 05 <disp32> (mov eax, [rip+disp32]) or 8B 35 <disp32> (mov esi, [rip+disp32])
     if (orig6[0] != 0x8Bu || (orig6[1] != 0x05u && orig6[1] != 0x35u)) return false;
 
     uintptr_t global_va = 0u;
@@ -1134,7 +1105,6 @@ bool PatchDiploZeroTooltipBranch(const char* name,
     return true;
 }
 
-// Locates dead-localization branches (`8B 05/35 <G>` + `E8` -> `+0xB0..+0x260` `03/8B 35/05 <G> E9`).
 void PatchDiploFnZeroTooltipBranches(const char* base_name,
                                      uintptr_t fn_addr,
                                      size_t scan_len,
@@ -1143,7 +1113,6 @@ void PatchDiploFnZeroTooltipBranches(const char* base_name,
     uint8_t buf[0x1000];
     if (!eng::patch::SafeReadBytes(fn_addr, buf, scan_len)) return;
 
-    // Verify tooltip register is r12 in prologue (`4C 8B E2` = mov r12, rdx OR `4D 8B E1` = mov r12, r9)
     bool has_r12_tooltip = false;
     for (size_t i = 0u; i + 3u <= 0x40u && i + 3u <= scan_len; ++i) {
         if ((buf[i] == 0x4Cu && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xE2u) ||
@@ -1158,7 +1127,6 @@ void PatchDiploFnZeroTooltipBranches(const char* base_name,
     for (size_t i = 0x80u; i + 0x20u < scan_len && patched_here < 12; ++i) {
         if (buf[i] != 0x8Bu || (buf[i + 1u] != 0x05u && buf[i + 1u] != 0x35u)) continue;
 
-        // Require `E8` call within next 24 bytes (building localization string)
         bool has_call = false;
         for (size_t k = 6u; k <= 22u && i + k + 5u <= scan_len; ++k) {
             if (buf[i + k] == 0xE8u) {
@@ -1171,7 +1139,6 @@ void PatchDiploFnZeroTooltipBranches(const char* base_name,
         uintptr_t g_site = 0u;
         if (!DecodeRel32Target(fn_addr + i, 6u, 2u, &g_site)) continue;
 
-        // Search forward [+0x90 .. +0x250] for matching `03 35 <g_site> E9` or `8B 05 <g_site> E9`
         size_t match_end = 0u;
         for (size_t j = i + 0x90u; j + 11u <= scan_len && j <= i + 0x250u; ++j) {
             const bool is_add_esi = (buf[j] == 0x03u && buf[j + 1u] == 0x35u);
@@ -1204,8 +1171,6 @@ void PatchDiploFnZeroTooltipBranches(const char* base_name,
     }
 }
 
-// Patches personality & RA tech-diff dead-tooltip blocks when tooltip == nullptr;
-// in 0x0CA2E20 tooltip is at [rbp+0xD8] and r12 must remain 0 across the skip.
 void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
                                     const char* name_tech,
                                     uintptr_t fn_addr,
@@ -1214,8 +1179,6 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
     uint8_t buf[0x1000];
     if (!eng::patch::SafeReadBytes(fn_addr, buf, scan_len)) return;
 
-    // Personality 0x0C48B80 block: `74 <rel8> 48 8D 55 <disp8> E8 <rel32>`
-    // where target = (je_pos + 2 + rel8) and [target - 3 .. target) == `41 03 F7` (add esi, r15d).
     for (size_t i = 0x200u; i + 16u < scan_len; ++i) {
         if (buf[i] != 0x74u) continue;
         const size_t rel8 = static_cast<size_t>(buf[i + 1u]);
@@ -1226,7 +1189,7 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
         if (je_tgt < 3u || je_tgt >= scan_len) continue;
         if (buf[je_tgt - 3u] != 0x41u || buf[je_tgt - 2u] != 0x03u || buf[je_tgt - 1u] != 0xF7u) continue;
 
-        const uintptr_t site = fn_addr + i + 2u; // `lea rdx, [rbp + disp8]; call rel32` (4 + 5 = 9B)
+        const uintptr_t site = fn_addr + i + 2u;
         uintptr_t call_tgt = 0u;
         if (!DecodeCallE8Target(site + 4u, &call_tgt)) continue;
 
@@ -1237,9 +1200,7 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
         uint8_t* p = stub;
         *p++ = 0x4Du; *p++ = 0x85u; *p++ = 0xE4u;
         *p++ = 0x75u; *p++ = 0x05u;
-        // fast_skip: jmp (fn_addr + je_tgt - 3) -> executes `add esi, r15d` directly
         if (!EmitRel32Jmp(p, fn_addr + je_tgt - 3u)) continue;
-        // slow_path: replay `lea rdx, [rbp+disp8]` (4B) + `call call_tgt` (5B) + `jmp site+9` (5B)
         std::memcpy(p, buf + i + 2u, 4u);
         p += 4u;
         if (!EmitRel32Call(p, call_tgt)) continue;
@@ -1251,7 +1212,6 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
         break;
     }
 
-    // Tech-diff block in 0x0CA2E20: skip to `add esi, r15d; jmp +7` when [rbp+0xD8] == nullptr.
     if (name_tech) {
         for (size_t i = 0x800u; i + 20u < scan_len; ++i) {
             if (buf[i] != 0x45u || buf[i + 1u] != 0x85u || buf[i + 2u] != 0xFFu) continue;
@@ -1269,7 +1229,7 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
                 buf[je_off + 3u] != 0xD8u || buf[je_off + 4u] != 0x00u) {
                 continue;
             }
-            const uintptr_t site = fn_addr + i + 9u; // 7B `lea rax, [rip+disp32]`
+            const uintptr_t site = fn_addr + i + 9u;
             uintptr_t str_va = 0u;
             if (!DecodeRel32Target(site, 7u, 3u, &str_va)) continue;
 
@@ -1280,13 +1240,12 @@ void PatchDiploExtraZeroTooltipLocs(const char* name_pers,
             uint8_t* p = stub;
             static constexpr uint8_t kCmpTip[] = {
                 0x48u, 0x83u, 0xBDu, 0xD8u, 0x00u, 0x00u, 0x00u, 0x00u,
-                0x75u, 0x08u,       // jnz slow_path (+3 xor r12d +5 jmp)
-                0x45u, 0x33u, 0xE4u // xor r12d, r12d (keeps r12 == nullptr for subsequent pers block)
+                0x75u, 0x08u,
+                0x45u, 0x33u, 0xE4u
             };
             std::memcpy(p, kCmpTip, sizeof(kCmpTip));
             p += sizeof(kCmpTip);
-            if (!EmitRel32Jmp(p, je_va - 5u)) continue; // executes `add esi, r15d; jmp +7`
-            // slow_path: replay `lea rax, [rip+disp32]` + `jmp site+7`
+            if (!EmitRel32Jmp(p, je_va - 5u)) continue;
             static constexpr uint8_t kLeaRax[3] = { 0x48u, 0x8Du, 0x05u };
             if (!EmitRipMemOp(p, kLeaRax, 3u, str_va)) continue;
             if (!EmitRel32Jmp(p, site + 7u)) continue;
@@ -1368,7 +1327,6 @@ bool N9FnHasSelfTokCmp(uintptr_t fn_va, size_t max_bytes, uint32_t tok) noexcept
     return FindPatternInSpan(fn_va, max_bytes, pat, mask, sizeof(pat)) != 0u;
 }
 
-// Decodes the 6 pure 2-country diplo action token IDs from CalcDiploAcceptance (fail-closed 0xFFFFFFFF).
 void ResolveN9PureDiploActionTokens(uintptr_t host_base) noexcept {
     g_n9_tok_res_agr    = 0xFFFFFFFFu;
     g_n9_tok_def_pact   = 0xFFFFFFFFu;
@@ -1390,7 +1348,6 @@ void ResolveN9PureDiploActionTokens(uintptr_t host_base) noexcept {
     uint8_t buf[0x1000]{};
     if (!eng::patch::SafeReadBytes(fn_va, buf, fn_len)) return;
 
-    // Locate `mov ecx, dword ptr [rax + 0x88]` (`8B 88 88 00 00 00`)
     size_t sw_start = 0u;
     for (size_t i = 0u; i + 6u <= fn_len; ++i) {
         if (buf[i] == 0x8Bu && buf[i + 1u] == 0x88u &&
@@ -1436,7 +1393,7 @@ void ResolveN9PureDiploActionTokens(uintptr_t host_base) noexcept {
         for (int step = 0; step < 64 && cur + 2u < fn_len; ++step) {
             const uint8_t b0 = buf[cur];
             const uint8_t b1 = buf[cur + 1u];
-            if (b0 == 0x81u && b1 == 0xF9u && cur + 6u <= fn_len) { // cmp ecx, imm32
+            if (b0 == 0x81u && b1 == 0xF9u && cur + 6u <= fn_len) {
                 uint32_t imm = 0u;
                 std::memcpy(&imm, buf + cur + 2u, 4u);
                 last_cmp = cur_off + imm;
@@ -1444,14 +1401,14 @@ void ResolveN9PureDiploActionTokens(uintptr_t host_base) noexcept {
                 cur += 6u;
                 continue;
             }
-            if (b0 == 0x83u && b1 == 0xF9u && cur + 3u <= fn_len) { // cmp ecx, imm8
+            if (b0 == 0x83u && b1 == 0xF9u && cur + 3u <= fn_len) {
                 const int32_t imm = static_cast<int8_t>(buf[cur + 2u]);
                 last_cmp = cur_off + static_cast<uint32_t>(imm);
                 has_cmp  = true;
                 cur += 3u;
                 continue;
             }
-            if (b0 == 0x81u && b1 == 0xE9u && cur + 6u <= fn_len) { // sub ecx, imm32
+            if (b0 == 0x81u && b1 == 0xE9u && cur + 6u <= fn_len) {
                 uint32_t imm = 0u;
                 std::memcpy(&imm, buf + cur + 2u, 4u);
                 cur_off += imm;
@@ -1460,7 +1417,7 @@ void ResolveN9PureDiploActionTokens(uintptr_t host_base) noexcept {
                 cur += 6u;
                 continue;
             }
-            if (b0 == 0x83u && b1 == 0xE9u && cur + 3u <= fn_len) { // sub ecx, imm8
+            if (b0 == 0x83u && b1 == 0xE9u && cur + 3u <= fn_len) {
                 const int32_t imm = static_cast<int8_t>(buf[cur + 2u]);
                 cur_off += static_cast<uint32_t>(imm);
                 last_cmp = cur_off;
@@ -1585,7 +1542,6 @@ void InstallN9(uintptr_t host_base) noexcept {
     const auto& sigs = stellaris_sigs::g_sigs;
     if (sigs.rva_calc_diplo_acc_fn && sigs.near_calc_diplo_acc_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_calc_diplo_acc_fn;
-        // Decode g_yesmen_ptr: 80 3D ?? ?? ?? ?? 00 (first cmp byte ptr [rip+disp], 0)
         static constexpr uint8_t kCmpPat[]  = { 0x80u, 0x3Du, 0, 0, 0, 0, 0x00u };
         static constexpr uint8_t kCmpMask[] = { 1, 1, 0, 0, 0, 0, 1 };
         const uintptr_t h1 = FindPatternInSpan(fn_addr, 0x60u, kCmpPat, kCmpMask, sizeof(kCmpPat));
@@ -1599,8 +1555,6 @@ void InstallN9(uintptr_t host_base) noexcept {
             }
         }
 
-        // Decode post-acceptance bonus helpers (0x0C9A250 & 0x0C9A370) for RA exact bound-pruning:
-        // 8B D8 48 8B D5 41 8B CF E8 <post_extra> 03 D8 48 8B D5 48 8B CE E8 <post_action> 03 D8
         {
             static constexpr uint8_t kPostPat[] = {
                 0x8Bu, 0xD8u,
@@ -1626,15 +1580,13 @@ void InstallN9(uintptr_t host_base) noexcept {
             }
         }
 
-        // Skip dead WillFederationVoteYes (0x0C971F0) calls when tooltip (rbp) == nullptr inside 0x0C99CB0:
-        // Site: `83 FB 01 7D 22` followed by `call [rax+0xE0] ... call 0x0C971F0; mov eax, ebx; jmp epilogue`
         {
             static constexpr uint8_t kFedPat[] = {
-                0x83u, 0xFBu, 0x01u,       // cmp ebx, 1
-                0x7Du, 0x22u,              // jge +0x22
-                0x48u, 0x8Bu, 0x06u,       // mov rax, [rsi]
-                0x48u, 0x8Bu, 0xCEu,       // mov rcx, rsi
-                0xFFu, 0x90u, 0xE0u, 0x00u, 0x00u, 0x00u // call [rax+0xE0]
+                0x83u, 0xFBu, 0x01u,
+                0x7Du, 0x22u,
+                0x48u, 0x8Bu, 0x06u,
+                0x48u, 0x8Bu, 0xCEu,
+                0xFFu, 0x90u, 0xE0u, 0x00u, 0x00u, 0x00u
             };
             static constexpr uint8_t kFedMask[] = {
                 1,1,1, 1,1, 1,1,1, 1,1,1, 1,1,1,1,1,1
@@ -1653,7 +1605,6 @@ void InstallN9(uintptr_t host_base) noexcept {
                     *p++ = 0x75u; *p++ = 0x07u;
                     *p++ = 0x8Bu; *p++ = 0xC3u;
                     if (EmitRel32Jmp(p, epilogue_va)) {
-                        // slow: cmp ebx, 1 (83 FB 01); jl +5 (7C 05); jmp jge_va; jmp h_fed+5
                         *p++ = 0x83u; *p++ = 0xFBu; *p++ = 0x01u;
                         *p++ = 0x7Cu; *p++ = 0x05u;
                         if (EmitRel32Jmp(p, jge_va) &&
@@ -1701,31 +1652,30 @@ void InstallN9(uintptr_t host_base) noexcept {
         PatchDiploFnZeroTooltipBranches("N9.ResAgrZeroTip", ra_addr, 0xD00u, false);
         PatchDiploExtraZeroTooltipLocs("N9.ResAgrPersZeroTip", "N9.ResAgrTechZeroTip", ra_addr, 0xD00u);
 
-        // Research Agreement exact bound-pruning at 0x0CA3700 (skipping 2x 0x08FE360 when tech diff cannot flip accept/reject)
         if (g_n9_fn_post_extra_mod && g_n9_fn_post_action_mod && sigs.rva_diplo_dist_factor_fn) {
             static constexpr uint8_t kRaSitePat[] = {
-                0x49u, 0x8Du, 0x8Eu, 0xA0u, 0x1Au, 0x00u, 0x00u, // lea rcx, [r14+0x1AA0]
-                0x41u, 0xB1u, 0x03u,                             // mov r9b, 3
-                0x41u, 0xB0u, 0x01u,                             // mov r8b, 1
-                0x48u, 0x8Bu, 0xD7u,                             // mov rdx, rdi
-                0xE8u                                            // call 0x08FE360
+                0x49u, 0x8Du, 0x8Eu, 0xA0u, 0x1Au, 0x00u, 0x00u,
+                0x41u, 0xB1u, 0x03u,
+                0x41u, 0xB0u, 0x01u,
+                0x48u, 0x8Bu, 0xD7u,
+                0xE8u
             };
             static constexpr uint8_t kRaSiteMask[] = {
                 1,1,1,1,1,1,1, 1,1,1, 1,1,1, 1,1,1, 1
             };
             static constexpr uint8_t kCapPat[] = {
-                0x44u, 0x8Bu, 0x3Du, 0, 0, 0, 0, // mov r15d, [rip+min_cap]
-                0x45u, 0x3Bu, 0xE7u,             // cmp r12d, r15d
-                0x7Cu, 0x12u,                    // jl +0x12
-                0x45u, 0x8Bu, 0xFCu,             // mov r15d, r12d
-                0x44u, 0x3Bu, 0x25u, 0, 0, 0, 0  // cmp r12d, [rip+max_cap]
+                0x44u, 0x8Bu, 0x3Du, 0, 0, 0, 0,
+                0x45u, 0x3Bu, 0xE7u,
+                0x7Cu, 0x12u,
+                0x45u, 0x8Bu, 0xFCu,
+                0x44u, 0x3Bu, 0x25u, 0, 0, 0, 0
             };
             static constexpr uint8_t kCapMask[] = {
                 1,1,1,0,0,0,0, 1,1,1, 1,1, 1,1,1, 1,1,1,0,0,0,0
             };
             uint8_t kSkipPat[] = {
-                0x4Cu, 0x8Bu, 0xA5u, 0xD8u, 0x00u, 0x00u, 0x00u, // mov r12, [rbp+0xD8]
-                0x49u, 0x8Bu, 0x8Eu, 0x88u, 0x38u, 0x00u, 0x00u  // mov rcx, [r14+0x3888+delta]
+                0x4Cu, 0x8Bu, 0xA5u, 0xD8u, 0x00u, 0x00u, 0x00u,
+                0x49u, 0x8Bu, 0x8Eu, 0x88u, 0x38u, 0x00u, 0x00u
             };
             const uint32_t off_pers = 0x3888u + g_country_hi_delta;
             std::memcpy(kSkipPat + 10u, &off_pers, 4u);
@@ -1733,8 +1683,8 @@ void InstallN9(uintptr_t host_base) noexcept {
                 1,1,1,1,1,1,1, 1,1,1,1,1,1,1
             };
             static constexpr uint8_t kDistMultPat[] = {
-                0x4Cu, 0x8Bu, 0x05u, 0, 0, 0, 0, // mov r8, [rip+dist_mult]
-                0x48u, 0x8Du, 0x95u              // lea rdx, [rbp+disp32]
+                0x4Cu, 0x8Bu, 0x05u, 0, 0, 0, 0,
+                0x48u, 0x8Du, 0x95u
             };
             static constexpr uint8_t kDistMultMask[] = { 1,1,1,0,0,0,0, 1,1,1 };
 
@@ -1758,12 +1708,12 @@ void InstallN9(uintptr_t host_base) noexcept {
                 if (stub && is_near) {
                     uint8_t* p = stub;
                     static constexpr uint8_t kCallPrune[] = {
-                        0x89u, 0xF1u,                                     // mov ecx, esi
-                        0x48u, 0x89u, 0xFAu,                              // mov rdx, rdi
-                        0x4Du, 0x89u, 0xF0u,                              // mov r8, r14
-                        0x4Cu, 0x8Bu, 0x8Du, 0xD8u, 0x00u, 0x00u, 0x00u,  // mov r9, [rbp+0xD8]
-                        0x48u, 0x83u, 0xECu, 0x20u,                       // sub rsp, 0x20
-                        0x48u, 0xB8u                                      // mov rax, imm64
+                        0x89u, 0xF1u,
+                        0x48u, 0x89u, 0xFAu,
+                        0x4Du, 0x89u, 0xF0u,
+                        0x4Cu, 0x8Bu, 0x8Du, 0xD8u, 0x00u, 0x00u, 0x00u,
+                        0x48u, 0x83u, 0xECu, 0x20u,
+                        0x48u, 0xB8u
                     };
                     std::memcpy(p, kCallPrune, sizeof(kCallPrune));
                     p += sizeof(kCallPrune);
@@ -1771,18 +1721,17 @@ void InstallN9(uintptr_t host_base) noexcept {
                     std::memcpy(p, &helper_va, 8u);
                     p += 8u;
                     static constexpr uint8_t kPostCall[] = {
-                        0xFFu, 0xD0u,               // call rax
-                        0x48u, 0x83u, 0xC4u, 0x20u, // add rsp, 0x20
-                        0x48u, 0x89u, 0xC2u,        // mov rdx, rax
-                        0x48u, 0xC1u, 0xEAu, 0x20u, // shr rdx, 32
-                        0x85u, 0xD2u,               // test edx, edx
-                        0x74u, 0x07u,               // jz slow_path (+2 mov +5 jmp)
-                        0x89u, 0xC6u                // mov esi, eax
+                        0xFFu, 0xD0u,
+                        0x48u, 0x83u, 0xC4u, 0x20u,
+                        0x48u, 0x89u, 0xC2u,
+                        0x48u, 0xC1u, 0xEAu, 0x20u,
+                        0x85u, 0xD2u,
+                        0x74u, 0x07u,
+                        0x89u, 0xC6u
                     };
                     std::memcpy(p, kPostCall, sizeof(kPostCall));
                     p += sizeof(kPostCall);
                     if (EmitRel32Jmp(p, h_skip)) {
-                        // slow_path: replay `lea rcx, [r14+0x1AA0]` (7B) + `jmp h_site+7`
                         std::memcpy(p, kRaSitePat, 7u);
                         p += 7u;
                         if (EmitRel32Jmp(p, h_site + 7u) &&
@@ -1806,7 +1755,6 @@ void InstallN9(uintptr_t host_base) noexcept {
         PatchDiploExtraZeroTooltipLocs("N9.DiploOtherPersZeroTip", nullptr, do_addr, 0xB00u);
     }
 
-    // Diplomatic Distance Factor single-lookup fusion (0x00C9C940)
     if (sigs.rva_diplo_dist_factor_fn && sigs.near_diplo_dist_factor_fn >= 5u &&
         sigs.rva_country_pool_ptr && sigs.rva_null_country_ptr &&
         sigs.rva_null_rel_holder_ptr && sigs.rva_country_rel_lookup &&
@@ -1844,7 +1792,6 @@ void InstallN9(uintptr_t host_base) noexcept {
     }
 }
 
-// Mod DAG empty-skip, fleet movement calc early-out, and apply-movement duplicate-call skip.
 using FnModDagDispatch = void(__fastcall*)(uint8_t* mgr, int32_t* out_counter);
 using FnFleetMovCalc   = void(__fastcall*)(uint8_t* fleet_mov);
 
@@ -1908,11 +1855,8 @@ void InstallN10(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_fleet_mov_calc));
     }
 
-    // Eliminate duplicate pure call inside rva_fleet_apply_mov_fn without touching
-    // any existing patches at +0x15 or +0x1B1.
     if (sigs.rva_fleet_apply_mov_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_fleet_apply_mov_fn;
-        // Pattern at +0xF9: 48 8B CB E8 ?? ?? ?? ?? 84 C0 74 5D 83 BB 88 01 00 00 FF 75 54
         static constexpr uint8_t kDupPat[] = {
             0x48u, 0x8Bu, 0xCBu, 0xE8u, 0, 0, 0, 0,
             0x84u, 0xC0u, 0x74u, 0x5Du,
@@ -1929,18 +1873,16 @@ void InstallN10(uintptr_t host_base) noexcept {
         if (hit) {
             uintptr_t call1_tgt = 0u;
             uintptr_t call2_tgt = 0u;
-            // Second identical call is at hit + 0x69 (74 5D target = hit + 12 + 0x5D = hit + 0x69)
             const uintptr_t site2 = hit + 0x69u;
             uint8_t site2_bytes[12] = {};
             if (DecodeCallE8Target(hit + 3u, &call1_tgt) &&
                 eng::patch::SafeReadBytes(site2 - 2u, site2_bytes, sizeof(site2_bytes)) &&
-                site2_bytes[0] == 0xEBu && // jmp short before site2 (at site2 - 2)
+                site2_bytes[0] == 0xEBu &&
                 site2_bytes[2] == 0x48u && site2_bytes[3] == 0x8Bu && site2_bytes[4] == 0xCBu &&
                 site2_bytes[5] == 0xE8u &&
                 site2_bytes[10] == 0x84u && site2_bytes[11] == 0xC0u &&
                 DecodeCallE8Target(site2 + 3u, &call2_tgt) &&
                 call1_tgt == call2_tgt) {
-                // Skip second call: je +0x5D -> +0x69 (post-check), jne +0x54 -> +0x52 (true branch).
                 const uint8_t exp1[2] = { 0x74u, 0x5Du };
                 const uint8_t pat1[2] = { 0x74u, 0x69u };
                 const uint8_t exp2[2] = { 0x75u, 0x54u };
@@ -1956,8 +1898,6 @@ void InstallN10(uintptr_t host_base) noexcept {
     }
 }
 
-// Casus Belli Manager Early-Out + 10-Byte In-Place Concrete IsValid Devirt
-// (rva_cb_mgr_update_fn + rva_dec_potential_fn)
 using FnCbMgrUpdate = void(__fastcall*)(uint8_t* cb_mgr, void* arg2, void* arg3, void* arg4, uint8_t arg5);
 
 FnCbMgrUpdate g_orig_cb_mgr_update = nullptr;
@@ -1975,7 +1915,6 @@ void __fastcall DetourCbMgrUpdate(uint8_t* cb_mgr, void* arg2, void* arg3, void*
     g_orig_cb_mgr_update(cb_mgr, arg2, arg3, arg4, arg5);
 }
 
-// Devirtualizes verified 10B NullCountry IsValid() vcalls into 10B `cmp reg, [rip+null]; setne al`.
 void ScanAndDevirtNullCountryIsValid(const char* tag,
                                      uintptr_t fn_addr,
                                      size_t scan_len,
@@ -1985,7 +1924,6 @@ void ScanAndDevirtNullCountryIsValid(const char* tag,
     if (!eng::patch::SafeReadBytes(fn_addr, buf, scan_len)) return;
 
     for (size_t i = 0u; i + 19u <= scan_len; ++i) {
-        // Pattern A (rcx): 48 8B 0D <disp32> | 48 83 C1 18 48 8B 01 FF 50 08 | 84 C0
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x0Du &&
             buf[i + 7u] == 0x48u && buf[i + 8u] == 0x83u && buf[i + 9u] == 0xC1u && buf[i + 10u] == 0x18u &&
             buf[i + 11u] == 0x48u && buf[i + 12u] == 0x8Bu && buf[i + 13u] == 0x01u &&
@@ -2005,7 +1943,6 @@ void ScanAndDevirtNullCountryIsValid(const char* tag,
                 }
             }
         }
-        // Pattern B (rsi): 48 8B 35 <disp32> | 48 8D 4E 18 48 8B 01 FF 50 08 | 84 C0
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x35u &&
             buf[i + 7u] == 0x48u && buf[i + 8u] == 0x8Du && buf[i + 9u] == 0x4Eu && buf[i + 10u] == 0x18u &&
             buf[i + 11u] == 0x48u && buf[i + 12u] == 0x8Bu && buf[i + 13u] == 0x01u &&
@@ -2039,7 +1976,6 @@ void InstallN11(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_cb_mgr_update));
     }
 
-    // Discover null_country_slot 100% 0-RVA (prefer N5 decoded slot, fallback to dec_potential scan)
     uintptr_t null_country_slot = g_n5_null_country_slot;
     if (!null_country_slot && sigs.rva_dec_potential_fn) {
         const uintptr_t dp_addr = host_base + sigs.rva_dec_potential_fn;
@@ -2069,8 +2005,6 @@ void InstallN11(uintptr_t host_base) noexcept {
     }
 }
 
-// Inter-system pathfinding suite: danger memo, equivalence-class path cache,
-// gateway clique virtual hubs, passable-component pruning, and 8-landmark ALT A*.
 constexpr int32_t kSgMaxTopoStars = 4096;
 constexpr int32_t kSgMaxHubs      = 16;
 constexpr int32_t kSgNumLandmarks = 8;
@@ -2084,7 +2018,6 @@ struct ScopedBoolFlag {
     ScopedBoolFlag& operator=(const ScopedBoolFlag&) = delete;
 };
 
-// IsDangerousForCountry (0x00974240) & CanEnterSystemNavCheck (0x00F82D90)
 using FnIsDangerousForCountry  = uint8_t(__fastcall*)(const uint8_t* star, const uint8_t* country, uint8_t check_ai, int32_t cloak_str);
 using FnCanEnterSystemNavCheck = int32_t(__fastcall*)(const uint8_t* dst_star, const uint8_t* nav);
 using FnTooStrongForFleet      = uint8_t(__fastcall*)(const uint8_t* dst_star, const uint8_t* fleet);
@@ -2124,7 +2057,7 @@ struct T1DangerTlsCache {
 };
 
 struct alignas(64) T1DangerL2Slot {
-    std::atomic<uint64_t> ep_state{0ull}; // 0=empty, odd=claiming/clearing, even=(ep63<<1) ready
+    std::atomic<uint64_t> ep_state{0ull};
     const uint8_t*        country   = nullptr;
     int32_t               cloak_str = 0;
     uint8_t               check_ai  = 0u;
@@ -2204,7 +2137,6 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
             const uint32_t w   = star_id >> 6u;
             const uint64_t bit = 1ull << (star_id & 63u);
 
-            // Mode A: Inside read-only ParallelFor (TLS 128-slot L1 + Shared 128-slot lock-free L2)
             if (stellaris_deep::IsInReadOnlyParForContext()) {
                 const uint64_t ep = GetHostileCacheEpoch();
                 const uint64_t h  = HashT1DangerKey(country, check_ai, cloak_str);
@@ -2229,7 +2161,6 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
                         std::memset(l1.danger, 0, sizeof(l1.danger));
                     }
 
-                    // Probe shared 2-bank x 128-slot lock-free tri-state L2 (bank matches ep & 1)
                     const uint64_t ep63      = ep & 0x7FFFFFFFFFFFFFFFull;
                     const uint64_t ready_tag = ep63 << 1u;
                     const uint64_t init_tag  = ready_tag | 1ull;
@@ -2240,7 +2171,6 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
                         if (l2.country == country &&
                             l2.cloak_str == cloak_str &&
                             l2.check_ai == check_ai) {
-                            // Strictly load known[w] BEFORE danger[w]
                             const uint64_t k = l2.known[w].load(std::memory_order_acquire);
                             if ((k & bit) != 0ull) {
                                 const uint64_t d = l2.danger[w].load(std::memory_order_acquire);
@@ -2257,12 +2187,10 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
                         }
                     }
 
-                    // Miss in both L1 and L2: compute outside any lock
                     const uint8_t res = g_orig_is_dangerous_country(star, country, check_ai, cloak_str);
                     if (res != 0u) l1.danger[w] |= bit;
                     l1.known[w] |= bit;
 
-                    // Populate shared 2-bank L2 (odd-bit clear CAS guarantees fetch_or never corrupts a newly cleared bank)
                     if (ready_tag != 0ull) {
                         uint64_t cur = l2.ep_state.load(std::memory_order_acquire);
                         if (cur != ready_tag) {
@@ -2286,7 +2214,6 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
                                    l2.cloak_str == cloak_str &&
                                    l2.check_ai == check_ai &&
                                    l2.ep_state.load(std::memory_order_acquire) == ready_tag) {
-                            // Strictly publish danger[w] BEFORE known[w]
                             if (res != 0u) {
                                 l2.danger[w].fetch_or(bit, std::memory_order_release);
                             }
@@ -2299,7 +2226,6 @@ uint8_t __fastcall DetourIsDangerousForCountry(const uint8_t* star,
                        check_ai == 1u &&
                        t_t1_fp_memo.country == country &&
                        t_t1_fp_memo.cloak_str == cloak_str) {
-                // Mode B: Outside ParFor, inside an active FindPath call (100% immutable per query)
                 if (t_t1_fp_memo.word_gen[w] != t_t1_fp_memo.cur_gen) {
                     t_t1_fp_memo.word_gen[w] = t_t1_fp_memo.cur_gen;
                     t_t1_fp_memo.known[w]    = 0ull;
@@ -2357,7 +2283,6 @@ void InstallT1(uintptr_t host_base) noexcept {
 
     if (sigs.rva_can_enter_sys_nav_fn && sigs.near_can_enter_sys_nav_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_can_enter_sys_nav_fn;
-        // Optional fallback IsDangerousForCountry call: 41 B0 01 48 8B D6 E8 ?? ?? ?? ?? 84 C0
         {
             static constexpr uint8_t p[] = {
                 0x41u, 0xB0u, 0x01u, 0x48u, 0x8Bu, 0xD6u, 0xE8u, 0, 0, 0, 0, 0x84u, 0xC0u
@@ -2369,7 +2294,6 @@ void InstallT1(uintptr_t host_base) noexcept {
                 g_t1_fn_is_dangerous_fallback = reinterpret_cast<FnIsDangerousForCountry>(va);
             }
         }
-        // IsSystemTooStrongForFleet: 48 8B 13 48 8B CF E8 ?? ?? ?? ?? 84 C0
         uintptr_t ts_va = 0u;
         {
             static constexpr uint8_t p[] = {
@@ -2379,7 +2303,6 @@ void InstallT1(uintptr_t host_base) noexcept {
             const uintptr_t h = FindPatternInSpan(fn_addr, 0xA0u, p, m, sizeof(p));
             if (!h || !DecodeCallE8Target(h + 6u, &ts_va)) return;
         }
-        // CCountry::IsSystemUnexplored: F6 43 1C 01 75 ?? 48 8B D7 48 8B CE E8 ?? ?? ?? ?? 84 C0
         uintptr_t un_va = 0u;
         uintptr_t h_un  = 0u;
         {
@@ -2396,7 +2319,6 @@ void InstallT1(uintptr_t host_base) noexcept {
             h_un = FindPatternInSpan(fn_addr, 0xA0u, p, m, sizeof(p));
             if (!h_un || !DecodeCallE8Target(h_un + 12u, &un_va)) return;
         }
-        // CCountry::IsSystemRestricted: 48 8B D7 48 8B CE E8 ?? ?? ?? ?? 84 C0 after h_un + 17
         uintptr_t rs_va = 0u;
         {
             static constexpr uint8_t p[] = {
@@ -2421,18 +2343,17 @@ void InstallT1(uintptr_t host_base) noexcept {
     }
 }
 
-// CStarGraph::FindPath Core Structures & Decoded Callees
 struct StarGraphNode {
-    const uint8_t* star_ptr;  // +0x00
-    StarGraphNode* parent;    // +0x08
-    int64_t        g_score;   // +0x10
-    int32_t        is_bypass; // +0x18 (0=hyperlane, 1=bypass)
-    int32_t        pad;       // +0x1C
+    const uint8_t* star_ptr;
+    StarGraphNode* parent;
+    int64_t        g_score;
+    int32_t        is_bypass;
+    int32_t        pad;
 };
 static_assert(sizeof(StarGraphNode) == 32u, "StarGraphNode must be 32 bytes");
 
 struct StarGraphStateEntry {
-    uint8_t state;    // 0=unvisited, 1=open, 2=closed
+    uint8_t state;
     uint8_t pad;
     int16_t depth;
 };
@@ -2472,7 +2393,6 @@ uintptr_t           g_sg_hl_speed_ptr           = 0u;
 uint32_t            g_sg_tls_bypass_off         = 0u;
 bool                g_sg_t23_ready              = false;
 
-// Exact bit-for-bit replica of CFixedPoint::operator/ inside 0x00850490
 __forceinline int64_t FixedPointDiv1e5Exact(int64_t num, int64_t den) noexcept {
     if (den == 0LL) {
         return static_cast<int64_t>(0xFFFFFFFFULL);
@@ -2662,7 +2582,6 @@ __forceinline void T2PathStore(uint64_t h, const T2PathEntry& entry) noexcept {
     T2PathL2Publish(h, entry);
 }
 
-// Epoch Topology Snapshot, Gateway Virtual Hubs H_T, & 8-Landmark ALT
 struct StarGraphHubMember {
     const uint8_t* bypass_ptr;
     const uint8_t* star_ptr;
@@ -2714,6 +2633,7 @@ struct StarGraphTopoSnap {
 
     const uint8_t*                  hub_type[kSgMaxHubs]{};
     int64_t                         hub_base_cost[kSgMaxHubs]{};
+    int64_t                         hub_pll_bias[kSgMaxHubs]{};
     std::vector<StarGraphHubMember> hub_members[kSgMaxHubs];
 
     std::vector<int32_t>          hl_off;
@@ -2927,9 +2847,13 @@ struct StarGraphTopoSnap {
     __forceinline int64_t AltHeuristic(int32_t u, int32_t goal) const noexcept {
         int64_t h = alt.ComputeLowerBound(u, goal);
         if (pll.Ready()) {
-            const int64_t dp = pll.Query(u, goal);
-            if (dp < algo_core::PrunedLandmarkLabeling2Hop::kInf && dp > h) {
-                h = dp;
+            int64_t dp = pll.Query(u, goal);
+            if (dp < algo_core::PrunedLandmarkLabeling2Hop::kInf) {
+                if (u >= num_stars) {
+                    const int32_t h_idx = u - num_stars;
+                    if (h_idx < num_hubs) dp += hub_pll_bias[h_idx];
+                }
+                if (dp > h) h = dp;
             }
         }
         return h;
@@ -3043,7 +2967,6 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
         }
     }
 
-    // Collect candidate gateway clique types (BT->+0x654 == 0 && BT->+0x664 != 0)
     struct CliqueCand {
         const uint8_t*                  bt = nullptr;
         std::vector<StarGraphHubMember> members;
@@ -3079,7 +3002,6 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
         }
     }
 
-    // Verify exact complete-clique invariant for each candidate (up to kSgMaxHubs = 16)
     const int64_t storm_lb = (fp.storm_weight < 0LL) ? fp.storm_weight : 0LL;
     snap->num_hubs = 0;
     for (size_t ci = 0u; ci < cands.size() && snap->num_hubs < kSgMaxHubs; ++ci) {
@@ -3139,7 +3061,6 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
         return -1;
     };
 
-    // Build per-star hyperlane / hub-entry / direct-bypass CSR arrays and lower-bound G_lb
     snap->hl_off.assign(static_cast<size_t>(num_stars) + 1u, 0);
     snap->hub_entry_off.assign(static_cast<size_t>(num_stars) + 1u, 0);
     snap->dir_bp_off.assign(static_cast<size_t>(num_stars) + 1u, 0);
@@ -3247,9 +3168,6 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
 
     if (all_nonneg) {
         snap->alt.Build(num_stars, total_nodes, lb_off, lb_edges);
-        // Build exact 2-Hop PLL on the admissible undirected lower-bound graph (<= 2048 nodes):
-        // hyperlanes + direct bypasses symmetrized via min-weight; hub edges split w_lb/2 both ways
-        // so every star->hub->star path has exact weight w_lb and hub->star has w_lb/2 <= w_lb!
         if (total_nodes <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
             std::vector<std::vector<algo_core::PrunedLandmarkLabeling2Hop::WeightedEdge>> uadj(
                 static_cast<size_t>(total_nodes));
@@ -3279,10 +3197,12 @@ StarGraphTopoSnap* BuildTopoSnap(const uint8_t* star_pool, int32_t num_stars, co
                 }
             }
             for (int32_t h = 0; h < snap->num_hubs; ++h) {
-                const int64_t half_w = (snap->hub_base_cost[h] + storm_lb) >> 1;
-                const int32_t hnode  = num_stars + h;
+                const int64_t w_lb    = snap->hub_base_cost[h] + storm_lb;
+                const int64_t half_w  = (w_lb >> 1) > 0LL ? (w_lb >> 1) : 0LL;
+                snap->hub_pll_bias[h] = (w_lb > half_w) ? (w_lb - half_w) : 0LL;
+                const int32_t hnode   = num_stars + h;
                 for (const auto& m : snap->hub_members[h]) {
-                    add_undir(static_cast<int32_t>(m.star_id), hnode, half_w > 0LL ? half_w : 0LL);
+                    add_undir(static_cast<int32_t>(m.star_id), hnode, half_w);
                 }
             }
             std::vector<int32_t> pll_off(static_cast<size_t>(total_nodes) + 1u, 0);
@@ -3336,14 +3256,13 @@ const StarGraphTopoSnap* GetOrBuildTopoSnap(const uint8_t* star_pool, int32_t nu
     return next;
 }
 
-// Lazy Dynamic Passable-Component O(1) Unreachable Pruning (64-Slot TLS)
 struct T2cCompKey {
     uint64_t epoch             = 0u;
     uint32_t country_id        = 0u;
     uint32_t access_country_id = 0u;
     int32_t  access_type       = 0;
     int32_t  cloak_str         = 0;
-    uint32_t nav_flags_comp    = 0u; // nav_flags & 0x0Bu
+    uint32_t nav_flags_comp    = 0u;
 
     __forceinline bool operator==(const T2cCompKey& o) const noexcept {
         return epoch == o.epoch &&
@@ -3465,8 +3384,6 @@ void BuildT2cComponents(T2cCompTlsSlot& slot,
 
     const bool allow_hl = (nav_flags_comp & 0x08u) != 0u;
 
-    // Bit-parallel L1D SupernodeBitsetConnectivity labels all hyperlane components in ~1-2 us,
-    // avoiding scalar Union-Find pointer chasing across 3000-4000 hyperlane edges!
     if (allow_hl && topo->bitset_conn.Ready() && n <= algo_core::SupernodeBitsetConnectivity::kMaxNodes) {
         topo->bitset_conn.LabelComponents(
             n, true, slot.passable.data(), slot.comp.data(),
@@ -3474,7 +3391,6 @@ void BuildT2cComponents(T2cCompTlsSlot& slot,
         for (int32_t i = n; i < tn; ++i) {
             slot.comp[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
         }
-        // Only merge the tiny set of country-gated hub & direct bypass edges (~5-40 edges)
         for (int32_t u = 0; u < n; ++u) {
             if (slot.passable[static_cast<size_t>(u)] == 0u) continue;
             {
@@ -3571,7 +3487,6 @@ bool T2cIsProvablyUnreachable(const T2cCompTlsSlot& slot,
         return slot.comp[static_cast<size_t>(start_id)] != goal_comp;
     }
 
-    // Trapped start_id (!passable[start_id]): check all direct out-neighbors of start_id
     if ((nav_flags_comp & 0x08u) != 0u) {
         const int32_t eb = topo->hl_off[static_cast<size_t>(start_id)];
         const int32_t ee = topo->hl_off[static_cast<size_t>(start_id) + 1u];
@@ -3645,7 +3560,6 @@ void ResetT123SessionState() noexcept {
     ReleaseTopoLock();
 }
 
-// Generation-Stamped TLS Workspace (+ T2b + T3, backed by Indexed4AryHeap)
 struct StarGraphTlsWorkspace {
     bool                                                    in_use  = false;
     uint32_t                                                cur_gen = 0u;
@@ -3752,7 +3666,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         return out_cost;
     }
 
-    // Trivial start == goal check (matches vanilla: cost 0 without CanEnterStar check)
     if (start_star == goal_star) {
         StarGraphNode snode{ start_star, nullptr, 0LL, 0, 0 };
         const int64_t* res_ptr = g_fn_sg_build_path(&snode, nullptr, out_path);
@@ -3772,10 +3685,8 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
     const uint8_t* country = nav ? *reinterpret_cast<const uint8_t* const*>(nav + 0x08u) : nullptr;
     const int32_t  cloak   = nav ? *reinterpret_cast<const int32_t*>(nav + 0x18u) : 0;
 
-    // Activate per-FindPath danger memo (RAII-scoped)
     T1FindPathScope fp_scope(t123_on, country, cloak);
 
-    // Equivalence-Class Path Cache (ParFor + sound profile)
     const bool in_parfor = stellaris_deep::IsInReadOnlyParForContext();
     bool       t2_can_cache = false;
     uint64_t   t2_hash      = 0u;
@@ -3836,7 +3747,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         }
     }
 
-    // O(1) immediate goal rejection (always active when CanEnterStar is decoded)
     if (g_fn_sg_can_enter_star != nullptr && nav != nullptr && access != nullptr) {
         if (g_fn_sg_can_enter_star(goal_star, arg5, arg6) != 0) {
             if (t2_can_cache) {
@@ -3851,7 +3761,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         }
     }
 
-    // Fast Path (ParFor + valid epoch topology snapshot)
     const StarGraphTopoSnap* topo = (t123_on && in_parfor && g_sg_t23_ready && nav != nullptr && access != nullptr && country != nullptr && num_stars <= kSgMaxTopoStars)
         ? GetOrBuildTopoSnap(star_pool, num_stars)
         : nullptr;
@@ -3876,7 +3785,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         const uint32_t eff_nav_flags = *reinterpret_cast<const uint32_t*>(nav + 0x1Cu) & 0x7Fu;
         const uint32_t nav_flags_comp = eff_nav_flags & 0x0Bu;
 
-        // Lazy Dynamic Passable-Component O(1) Unreachable Pruning
         T2cCompTlsSlot* comp_slot = nullptr;
         if (t2_can_cache) {
             T2cCompTlsSlot* ctbl = t_t2c_comp_tls.Ensure();
@@ -3953,7 +3861,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
             }
         }
 
-        // Quick directed-landmark dead-end check before preparing heap
         const int64_t h0 = topo->AltHeuristic(start_id, goal_id);
         if (h0 >= kSgAltInf) {
             if (t2_can_cache) {
@@ -3975,7 +3882,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         }
         ScopedBoolFlag ws_guard(t_sg_ws.in_use);
 
-        // Pre-seed goal_id as passable (already verified above)
         t_sg_ws.enter_gen[static_cast<size_t>(goal_id)] = t_sg_ws.cur_gen;
         t_sg_ws.enter_res[static_cast<size_t>(goal_id)] = 0u;
 
@@ -4077,7 +3983,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
                     }
                 }
 
-                // B) Contracted Gateway Hub Entries (0-cost edge u -> hub_h)
                 {
                     const int32_t eb = topo->hub_entry_off[static_cast<size_t>(cur_id)];
                     const int32_t ee = topo->hub_entry_off[static_cast<size_t>(cur_id) + 1u];
@@ -4111,7 +4016,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
                     }
                 }
 
-                // C) Direct (non-hub) bypass edges (zero PopulateBypass / BypassHasTarget!)
                 {
                     const int32_t eb = topo->dir_bp_off[static_cast<size_t>(cur_id)];
                     const int32_t ee = topo->dir_bp_off[static_cast<size_t>(cur_id) + 1u];
@@ -4136,7 +4040,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
                     }
                 }
             } else {
-                // Virtual hub expansion (popped AT MOST ONCE per FindPath!)
                 const int32_t h = static_cast<int32_t>(cur_id) - num_stars;
                 StarGraphNode* u_node   = t_sg_ws.nodes[static_cast<size_t>(cur_id)].parent;
                 const uint8_t* u_star   = u_node->star_ptr;
@@ -4203,7 +4106,6 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
         return out_cost;
     }
 
-    // Serial / fallback path (generation-stamped Dijkstra + per-FindPath memo + O(1) goal rejection)
     if (!t_sg_ws.Prepare(num_stars)) {
         return g_orig_stargraph_findpath(out_cost, start_star, goal_star, out_path, arg5, arg6);
     }
@@ -4314,15 +4216,12 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
     if (!sigs.rva_stargraph_findpath_fn || sigs.near_stargraph_findpath_fn < 5u) return;
 
     const uintptr_t fn_addr = host_base + sigs.rva_stargraph_findpath_fn;
-    // StarPool slot: 48 8B 05 ?? ?? ?? ?? 44 8B 78 24
     {
         static constexpr uint8_t p[] = { 0x48u, 0x8Bu, 0x05u, 0, 0, 0, 0, 0x44u, 0x8Bu, 0x78u, 0x24u };
         static constexpr uint8_t m[] = { 1,1,1,0,0,0,0, 1,1,1,1 };
         const uintptr_t h = FindPatternInSpan(fn_addr, 0x60u, p, m, sizeof(p));
         if (!h || !DecodeRel32Target(h, 7u, 3u, &g_sg_star_pool_slot)) return;
     }
-    // PopulateBypass + TlsInit + tls_bypass_off:
-    // 83 B9 7C 06 00 00 00 74 ?? E8 <populate> ... E8 <tls_init> B8 <tls_off32>
     {
         static constexpr uint8_t p[] = { 0x83u, 0xB9u, 0x7Cu, 0x06u, 0x00u, 0x00u, 0x00u, 0x74u, 0, 0xE8u };
         static constexpr uint8_t m[] = { 1,1,1,1,1,1,1, 1, 0, 1 };
@@ -4332,7 +4231,6 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
         if (!DecodeCallE8Target(h + 9u, &pop_va)) return;
         g_fn_sg_populate_bypass = reinterpret_cast<FnPopulateBypass>(pop_va);
 
-        // Next E8 within 0x30 bytes is TlsInit, immediately followed by B8 <u32>
         uint8_t tail[0x34] = {};
         if (!eng::patch::SafeReadBytes(h + 14u, tail, sizeof(tail))) return;
         bool got_tls = false;
@@ -4349,7 +4247,6 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
         }
         if (!got_tls || g_sg_tls_bypass_off == 0u) return;
     }
-    // BypassPool, NullBypass, NullStar, CanTraverse, EdgeCost:
     uintptr_t ct_va = 0u;
     uintptr_t ec_va = 0u;
     {
@@ -4358,33 +4255,28 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
         const uintptr_t h_bp = FindPatternInSpan(fn_addr + 0x4C0u, 0xA0u, p_bp, m_bp, sizeof(p_bp));
         if (!h_bp || !DecodeRel32Target(h_bp, 8u, 3u, &g_sg_bypass_pool_slot)) return;
 
-        // NullBypass: 48 8B 05 ?? ?? ?? ?? 8B 58 78 (mov rax, [rip+disp]; mov ebx, [rax+0x78])
         static constexpr uint8_t p_nb[] = { 0x48u, 0x8Bu, 0x05u, 0, 0, 0, 0, 0x8Bu, 0x58u, 0x78u };
         static constexpr uint8_t m_nb[] = { 1,1,1,0,0,0,0, 1,1,1 };
         const uintptr_t h_nb = FindPatternInSpan(h_bp, 0x70u, p_nb, m_nb, sizeof(p_nb));
         if (!h_nb || !DecodeRel32Target(h_nb, 7u, 3u, &g_sg_null_bypass_slot)) return;
 
-        // CanTraverse: E8 <CanTraverse> 83 E8 01
         static constexpr uint8_t p_ct[] = { 0xE8u, 0, 0, 0, 0, 0x83u, 0xE8u, 0x01u };
         static constexpr uint8_t m_ct[] = { 1, 0, 0, 0, 0, 1, 1, 1 };
         const uintptr_t h_ct = FindPatternInSpan(h_nb, 0x100u, p_ct, m_ct, sizeof(p_ct));
         if (!h_ct || !DecodeCallE8Target(h_ct, &ct_va)) return;
         g_fn_sg_can_traverse = reinterpret_cast<FnCanTraverse>(ct_va);
 
-        // Scan backwards up to 0x30 bytes before h_ct for `48 8B 35 ?? ?? ?? ??` (NullStar)
         static constexpr uint8_t p_ns[] = { 0x48u, 0x8Bu, 0x35u };
         static constexpr uint8_t m_ns[] = { 1, 1, 1 };
         const uintptr_t h_ns = FindPatternInSpan(h_ct - 0x30u, 0x30u, p_ns, m_ns, sizeof(p_ns));
         if (!h_ns || !DecodeRel32Target(h_ns, 7u, 3u, &g_sg_null_star_slot)) return;
 
-        // EdgeCost: first E8 after h_ct within 0x70 bytes
         static constexpr uint8_t p_ec[] = { 0xE8u, 0, 0, 0, 0, 0x48u, 0x8Bu, 0x00u };
         static constexpr uint8_t m_ec[] = { 1, 0, 0, 0, 0, 1, 1, 1 };
         const uintptr_t h_ec = FindPatternInSpan(h_ct + 8u, 0x70u, p_ec, m_ec, sizeof(p_ec));
         if (!h_ec || !DecodeCallE8Target(h_ec, &ec_va)) return;
         g_fn_sg_edge_cost = reinterpret_cast<FnEdgeCost>(ec_va);
     }
-    // BuildPath: 49 8B CD E8 <build_path> 48 8B 08 (mov rcx, r13; call BuildPath; mov rcx, [rax])
     {
         static constexpr uint8_t p[] = { 0x49u, 0x8Bu, 0xCDu, 0xE8u, 0, 0, 0, 0, 0x48u, 0x8Bu, 0x08u };
         static constexpr uint8_t m[] = { 1,1,1, 1, 0,0,0,0, 1,1,1 };
@@ -4394,10 +4286,8 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
         g_fn_sg_build_path = reinterpret_cast<FnBuildPath>(bp_va);
     }
 
-    // Additional 0-RVA decodes for T2 + T3 (non-fatal: graceful fallback to Dijkstra)
     g_sg_t23_ready = false;
     if (enable_t123 && ct_va && ec_va) {
-        // From CanTraverse (0x00F82660): CanLeaveHyperlane, CanEnterStar, CanUseBypass
         {
             static constexpr uint8_t p_cl[] = { 0xE8u, 0, 0, 0, 0, 0x84u, 0xC0u, 0x0Fu, 0x84u };
             static constexpr uint8_t m_cl[] = { 1,0,0,0,0, 1,1, 1,1 };
@@ -4428,7 +4318,6 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
             }
         }
 
-        // From EdgeCost (0x00F83090): BaseCost, StormPool, NullStorm, StormWeight
         uintptr_t base_cost_va = 0u;
         {
             static constexpr uint8_t p_bc[] = { 0x48u, 0x8Du, 0x4Cu, 0x24u, 0x30u, 0xE8u };
@@ -4476,7 +4365,6 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
             }
         }
 
-        // From BaseCost (0x00850490): hl_windup_ptr and hl_speed_ptr
         if (base_cost_va) {
             static constexpr uint8_t p_hl[] = {
                 0x48u, 0x8Bu, 0x1Du, 0, 0, 0, 0,
@@ -4519,7 +4407,6 @@ void InstallN12b(uintptr_t host_base, bool enable_t123) noexcept {
            reinterpret_cast<void**>(&g_orig_stargraph_findpath));
 }
 
-// Ethic attraction memo + ship daily repair / UpdateStats / weapon-ratio patches.
 using FnEthicCountryAttr = int64_t*(__fastcall*)(const uint8_t* ethic, int64_t* out_val, const uint8_t* country, uint32_t seed);
 
 FnEthicCountryAttr g_orig_ethic_country_attr = nullptr;
@@ -4555,7 +4442,6 @@ int64_t* __fastcall DetourEthicCountryAttr(const uint8_t* ethic,
                                            const uint8_t* country,
                                            uint32_t seed) noexcept {
     if (ethic && out_val && stellaris_sim::IsScriptProfilerOffExport()) {
-        // Fast path: 0 dynamic attraction modifiers -> max(0, base_value)
         if (*reinterpret_cast<const int32_t*>(ethic + 0x504u) == 0) {
             int64_t base = *reinterpret_cast<const int64_t*>(ethic + 0x4E8u);
             *out_val = (base > 0) ? base : 0;
@@ -4603,15 +4489,12 @@ void InstallN14(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_ethic_country_attr));
     }
 
-    // CShip::DailyRepair: hoist fleet state byte check `[r8+0x1280]` before CountryPool lookup
     if (sigs.rva_ship_daily_repair_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_ship_daily_repair_fn;
-        // Site at +0x5F: 41 8B 80 48 04 00 00 (mov eax, dword ptr [r8+0x448], 7 bytes)
         static constexpr uint8_t kSitePat[]  = { 0x41u, 0x8Bu, 0x80u, 0x48u, 0x04u, 0x00u, 0x00u };
         static constexpr uint8_t kSiteMask[] = { 1, 1, 1, 1, 1, 1, 1 };
         const uintptr_t site = FindPatternInSpan(fn_addr + 0x40u, 0x50u, kSitePat, kSiteMask, sizeof(kSitePat));
 
-        // Skip target: 40 32 F6 89 75 77 49 8B CE (xor sil, sil; mov [rbp+0x77], esi; mov rcx, r14)
         static constexpr uint8_t kTgtPat[]  = { 0x40u, 0x32u, 0xF6u, 0x89u, 0x75u, 0x77u, 0x49u, 0x8Bu, 0xCEu };
         static constexpr uint8_t kTgtMask[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
         const uintptr_t skip_tgt = site ? FindPatternInSpan(site + 0x80u, 0x160u, kTgtPat, kTgtMask, sizeof(kTgtPat)) : 0u;
@@ -4620,11 +4503,10 @@ void InstallN14(uintptr_t host_base) noexcept {
             uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 64u, &is_near));
             if (stub && is_near) {
                 uint8_t* p = stub;
-                // Only fleet states {5, 6, 9} at [r8+0x1280] enter repair check; eax is dead at site+0x5F.
                 static constexpr uint8_t kHead[] = {
-                    0x41u, 0x0Fu, 0xB6u, 0x80u, 0x80u, 0x12u, 0x00u, 0x00u, // movzx eax, byte ptr [r8+0x1280]
-                    0x83u, 0xE8u, 0x05u,                                    // sub eax, 5
-                    0xA8u, 0xFAu                                            // test al, 0xFA
+                    0x41u, 0x0Fu, 0xB6u, 0x80u, 0x80u, 0x12u, 0x00u, 0x00u,
+                    0x83u, 0xE8u, 0x05u,
+                    0xA8u, 0xFAu
                 };
                 std::memcpy(p, kHead, sizeof(kHead));
                 p += sizeof(kHead);
@@ -4645,10 +4527,8 @@ void InstallN14(uintptr_t host_base) noexcept {
         }
     }
 
-    // CShip::UpdateStats: skip 2 duplicate FleetPool lookups (rbx already holds fleet!)
     if (sigs.rva_ship_upd_stats_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_ship_upd_stats_fn;
-        // Pattern: 48 85 D2 74 2D 44 8B 86 58 0A 00 00 ... (57 bytes total to `48 8B 46 40`)
         static constexpr uint8_t kDupPat[] = {
             0x48u, 0x85u, 0xD2u, 0x74u, 0x2Du,
             0x44u, 0x8Bu, 0x86u, 0x58u, 0x0Au, 0x00u, 0x00u
@@ -4673,7 +4553,6 @@ void InstallN14(uintptr_t host_base) noexcept {
         }
     }
 
-    // AutoShipDesigner weapon ratios: NOP duplicate 23-byte `test rcx,rcx; je; mov rax,[rcx]; call [rax+8]; test al,al; je`
     if (sigs.rva_ship_wep_ratios_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_ship_wep_ratios_fn;
         static constexpr uint8_t kPat[] = {
@@ -4701,7 +4580,6 @@ void InstallN14(uintptr_t host_base) noexcept {
     }
 }
 
-// Habitability modifiers (LTCG-wrapped pure leaf), zero-heap CalcHabitabilityFull, species collection.
 struct HabCtx {
     uint8_t* flag_a;
     uint8_t* flag_b;
@@ -4742,8 +4620,6 @@ void __fastcall DetourApplyHabMods(HabCtx* ctx, const uint8_t* mod) noexcept {
         ? *reinterpret_cast<const uint8_t* const*>(g_n15_mod_def_db_slot)
         : nullptr;
     if (db) {
-        // 0x1E4 * 0xB0 = 0x14CC0; min at +0xA0 (= 0x14D60), flags at +0xA8 (= 0x14D68)
-        // 0x1E6 * 0xB0 = 0x14E20; min at +0xA0 (= 0x14EC0), flags at +0xA8 (= 0x14EC8)
         min_1e4   = *reinterpret_cast<const int64_t*>(db + 0x14D60u);
         clamp_1e4 = ((*reinterpret_cast<const uint32_t*>(db + 0x14D68u)) & 0x20u) != 0u;
         min_1e6   = *reinterpret_cast<const int64_t*>(db + 0x14EC0u);
@@ -4818,7 +4694,6 @@ int32_t __fastcall DetourCollectOwnedSpecies(const uint8_t* country,
             const uint8_t* base_sp = g_fn_n15_base_species(sp);
             if (t_n15_species_set.Insert(base_sp)) {
                 if (unique_cnt >= 1024) {
-                    // Load factor safety: fall back cleanly if an empire ever exceeds 1024 unique base species
                     return g_orig_collect_owned_spec(country, max_out, out_buf);
                 }
                 if (unique_cnt < max_out && out_buf) {
@@ -4849,7 +4724,6 @@ void InstallN15(uintptr_t host_base) noexcept {
     // ApplyHabitabilityModifiers (TRUE PURE LEAF -> LTCG-safe wrapper!)
     if (sigs.rva_apply_hab_mods_fn && sigs.near_apply_hab_mods_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_apply_hab_mods_fn;
-        // Decode mod_def_db_slot: 48 8B 05/0D/15/35 ?? ?? ?? ?? followed by +0x14D60 / +0x14D68
         static constexpr uint8_t kPat[]  = { 0x60u, 0x4Du, 0x01u, 0x00u };
         static constexpr uint8_t kMask[] = { 1, 1, 1, 1 };
         const uintptr_t h_off = FindPatternInSpan(fn_addr, 0x100u, kPat, kMask, sizeof(kPat));
@@ -4879,27 +4753,21 @@ void InstallN15(uintptr_t host_base) noexcept {
         }
     }
 
-    // CalcHabitabilityFull: eliminate heap malloc/free of 2-element stack array
-    // Uses verified unused 8-byte stack padding [rsp+0x58..0x5F].
     if (sigs.rva_calc_hab_full_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_calc_hab_full_fn;
-        // Alloc site (+0xAE): 8D 4B 04 E8 ?? ?? ?? ?? 48 8B F0 89 38
         static constexpr uint8_t kAllocPat[]  = { 0x8Du, 0x4Bu, 0x04u, 0xE8u, 0, 0, 0, 0, 0x48u, 0x8Bu, 0xF0u, 0x89u, 0x38u };
         static constexpr uint8_t kAllocMask[] = { 1,1,1, 1, 0,0,0,0, 1,1,1, 1,1 };
         const uintptr_t alloc_site = FindPatternInSpan(fn_addr + 0x90u, 0x50u, kAllocPat, kAllocMask, sizeof(kAllocPat));
 
-        // Post-alloc target (+0x223): 0F 57 C0 0F 11 44 24 68 48 C7 44 24 78 04 00 00 00
         static constexpr uint8_t kPostPat[]  = { 0x0Fu, 0x57u, 0xC0u, 0x0Fu, 0x11u, 0x44u, 0x24u, 0x68u, 0x48u, 0xC7u, 0x44u, 0x24u, 0x78u, 0x04u, 0x00u, 0x00u, 0x00u };
         static constexpr uint8_t kPostMask[] = { 1,1,1, 1,1,1,1,1, 1,1,1,1,1,1,1,1,1 };
         const uintptr_t post_tgt = alloc_site ? FindPatternInSpan(alloc_site + 0x100u, 0x100u, kPostPat, kPostMask, sizeof(kPostPat)) : 0u;
 
-        // Free site (+0x397): 48 8B 4C 24 48 48 85 C9 74 05 E8 ?? ?? ?? ??
         static constexpr uint8_t kFreePat[]  = { 0x48u, 0x8Bu, 0x4Cu, 0x24u, 0x48u, 0x48u, 0x85u, 0xC9u, 0x74u, 0x05u, 0xE8u };
         static constexpr uint8_t kFreeMask[] = { 1,1,1,1,1, 1,1,1, 1,1, 1 };
         const uintptr_t free_site = post_tgt ? FindPatternInSpan(post_tgt + 0x100u, 0x100u, kFreePat, kFreeMask, sizeof(kFreePat)) : 0u;
 
         if (alloc_site && post_tgt && free_site) {
-            // Inline 2-element stack array in unused [rsp+0x58..0x5F], jumping to post_tgt.
             constexpr size_t kPatchLen = 43u;
             const intptr_t jmp_disp = static_cast<intptr_t>(post_tgt) - static_cast<intptr_t>(alloc_site + kPatchLen);
             if (static_cast<size_t>(post_tgt - alloc_site) >= kPatchLen &&
@@ -4917,9 +4785,8 @@ void InstallN15(uintptr_t host_base) noexcept {
                 const int32_t d = static_cast<int32_t>(jmp_disp);
                 std::memcpy(pat_alloc + 39u, &d, 4u);
 
-                // Patch free_site FIRST so no concurrent thread can ever free our stack pointer!
                 const uint8_t exp_free[2] = { 0x48u, 0x8Bu };
-                const uint8_t pat_free[2] = { 0xEBu, 0x0Du }; // jmp short +13 (skips all 15 bytes of free check)
+                const uint8_t pat_free[2] = { 0xEBu, 0x0Du };
                 if (eng::patch::SafeReadBytes(alloc_site, exp_alloc, kPatchLen) &&
                     eng::patch::InstallCodeBytesPatch("N15.CalcHabSkipFree", free_site, exp_free, pat_free, 2u)) {
                     g_patches_installed.fetch_add(1u, std::memory_order_relaxed);
@@ -4931,11 +4798,8 @@ void InstallN15(uintptr_t host_base) noexcept {
         }
     }
 
-    // CCountry::CollectOwnedSpecies (fast generation-stamped hash set)
     if (sigs.rva_collect_owned_spec_fn && sigs.near_collect_owned_spec_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_collect_owned_spec_fn;
-        // Decode all 6 pool/null slots + GetBaseSpecies (0x00503000) directly from function body
-        // PlanetPool + NullPlanet: 4C 8B 0D <planet_pool> 4C 8B 05 <null_planet>
         static constexpr uint8_t p_pl[] = { 0x4Cu, 0x8Bu, 0x0Du, 0, 0, 0, 0, 0x4Cu, 0x8Bu, 0x05u };
         static constexpr uint8_t m_pl[] = { 1,1,1,0,0,0,0, 1,1,1 };
         const uintptr_t h_pl = FindPatternInSpan(fn_addr + 0xA0u, 0x60u, p_pl, m_pl, sizeof(p_pl));
@@ -4943,7 +4807,6 @@ void InstallN15(uintptr_t host_base) noexcept {
                   DecodeRel32Target(h_pl, 7u, 3u, &g_n15_planet_pool_slot) &&
                   DecodeRel32Target(h_pl + 7u, 7u, 3u, &g_n15_null_planet_slot);
 
-        // PopGroupPool: 4C 8B 05 <pg_pool> 4D 85 C0
         uintptr_t h_pg = 0u;
         if (ok) {
             static constexpr uint8_t p_pg[] = { 0x4Cu, 0x8Bu, 0x05u, 0, 0, 0, 0, 0x4Du, 0x85u, 0xC0u };
@@ -4951,7 +4814,6 @@ void InstallN15(uintptr_t host_base) noexcept {
             h_pg = FindPatternInSpan(h_pl + 0x50u, 0x80u, p_pg, m_pg, sizeof(p_pg));
             ok = h_pg && DecodeRel32Target(h_pg, 7u, 3u, &g_n15_pg_pool_slot);
         }
-        // NullPopGroup + SpeciesPool: 48 8B 0D <null_pg> 8B 81 98 01 00 00 4C 8B 05 <sp_pool>
         uintptr_t h_sp = 0u;
         if (ok) {
             static constexpr uint8_t p_np[] = {
@@ -4965,7 +4827,6 @@ void InstallN15(uintptr_t host_base) noexcept {
                  DecodeRel32Target(h_sp, 7u, 3u, &g_n15_null_pg_slot) &&
                  DecodeRel32Target(h_sp + 13u, 7u, 3u, &g_n15_sp_pool_slot);
         }
-        // NullSpecies + GetBaseSpecies: 48 8B 3D <null_sp> 48 8D 4F 08 ... 48 8B CF E8 <base_sp>
         if (ok) {
             static constexpr uint8_t p_ns[] = { 0x48u, 0x8Bu, 0x3Du, 0, 0, 0, 0, 0x48u, 0x8Du, 0x4Fu, 0x08u };
             static constexpr uint8_t m_ns[] = { 1,1,1,0,0,0,0, 1,1,1,1 };
@@ -5034,8 +4895,6 @@ void __fastcall DetourTimedFlagsTick(uint8_t* flags) noexcept {
     const __m128i v_neg1 = _mm_set1_epi32(-1);
 
     auto expire_at = [&](int32_t k) noexcept {
-        // Exact vanilla swap-with-last + pop_back across all 3 parallel arrays:
-        // +0x10 (uint16_t ids), +0x28 (int32_t f28), +0x40 (int32_t timers)
         const int32_t n_ids = *reinterpret_cast<const int32_t*>(flags + 0x1Cu);
         uint16_t* ids = *reinterpret_cast<uint16_t**>(flags + 0x10u);
         ids[k] = ids[n_ids - 1];
@@ -5050,21 +4909,16 @@ void __fastcall DetourTimedFlagsTick(uint8_t* flags) noexcept {
         const int32_t n_t = *reinterpret_cast<const int32_t*>(flags + 0x4Cu);
         t_arr[k] = t_arr[n_t - 1];
         if (n_t != 0) {
-            // Exact pop_back equivalent of CPdxArray::RemoveRange(flags + 0x38, n_t - 1, n_t):
-            // shift count = size - end = n_t - n_t = 0, so it solely decrements size by 1.
             *reinterpret_cast<int32_t*>(flags + 0x4Cu) = n_t - 1;
         }
     };
 
     int32_t i = cnt - 1;
-    // Descending 4-wide baseline SSE2 fast loop (zero branches when no lane == 1)
     while (i >= 3) {
         const int32_t base = i - 3;
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(timers + base));
         const __m128i eq1 = _mm_cmpeq_epi32(v, v_one);
         if (_mm_movemask_epi8(eq1) == 0) {
-            // Decrement every lane >= 0 (leave negative timers <= -1 untouched):
-            // cmpgt(v, -1) is 0xFFFFFFFF (-1) iff v >= 0, else 0.
             const __m128i dec = _mm_add_epi32(v, _mm_cmpgt_epi32(v, v_neg1));
             _mm_storeu_si128(reinterpret_cast<__m128i*>(timers + base), dec);
             i -= 4;
@@ -5130,8 +4984,8 @@ struct N16IntelHandoff {
     bool     valid     = false;
 };
 thread_local N16IntelHandoff t_n16_intel_handoff{};
-uintptr_t g_n16_intel_ret_first  = 0u; // Return address inside first CIntelEntry::Update helper (0x0891900)
-uintptr_t g_n16_intel_ret_second = 0u; // Return address inside second CIntelEntry::Update helper (0x08915A0)
+uintptr_t g_n16_intel_ret_first  = 0u;
+uintptr_t g_n16_intel_ret_second = 0u;
 
 int64_t* __fastcall DetourIntelFromPacts(int64_t* out_max_intel,
                                          const uint8_t* country_a,
@@ -5422,7 +5276,6 @@ struct GalComTlsSet {
 };
 thread_local GalComTlsSet t_galcom_tls;
 
-// Returns bitmask: bit 0 = cb_id in GalCom, bit 1 = ca_id in GalCom
 uint32_t __fastcall HelperGalComBothCheck(const uint8_t* gal_com, uint32_t ca_id, uint32_t cb_id) noexcept {
     if (!gal_com) return 0u;
     const int32_t cnt = *reinterpret_cast<const int32_t*>(gal_com + 0x194u);
@@ -5441,7 +5294,6 @@ uint32_t __fastcall HelperGalComBothCheck(const uint8_t* gal_com, uint32_t ca_id
         return has_b | has_a;
     }
 
-    // Single-pass baseline-SSE2 4-wide scan for BOTH ca_id and cb_id
     uint32_t mask = 0u;
     const __m128i va = _mm_set1_epi32(static_cast<int32_t>(ca_id));
     const __m128i vb = _mm_set1_epi32(static_cast<int32_t>(cb_id));
@@ -5459,8 +5311,6 @@ uint32_t __fastcall HelperGalComBothCheck(const uint8_t* gal_com, uint32_t ca_id
     return mask;
 }
 
-// CCountry::UpdatePolicies (0x00804700): Compact Active-Policy Index +
-// Single Reused Stack CEventScope (eliminates 61x30 scan + ~150 scope ctors)
 using FnCountryUpdatePolicies = void(__fastcall*)(uint8_t* country);
 using FnUltraScopeDtor        = void(__fastcall*)(void* scope);
 using FnUltraCrtNew           = void*(__fastcall*)(size_t bytes);
@@ -5535,7 +5385,6 @@ void __fastcall DetourCountryUpdatePolicies(uint8_t* country) noexcept {
         return;
     }
 
-    // Build compact 256-slot stack active-policy index (fallback if any duplicate policy pointer)
     constexpr uint32_t kActSlots = 256u;
     constexpr uint32_t kActMask  = kActSlots - 1u;
     const uint8_t* act_pol[kActSlots]{};
@@ -5560,7 +5409,6 @@ void __fastcall DetourCountryUpdatePolicies(uint8_t* country) noexcept {
                     break;
                 }
                 if (act_pol[slot] == p_ptr) {
-                    // Duplicate active policy entry -> preserve exact vanilla loop semantics
                     g_orig_country_update_policies(country);
                     return;
                 }
@@ -5569,7 +5417,6 @@ void __fastcall DetourCountryUpdatePolicies(uint8_t* country) noexcept {
         }
     }
 
-    // Clear the 3 policy output arrays (+0x180, +0x198, +0x1B0) identically to 0x0804714..0x0804722
     *reinterpret_cast<int32_t*>(country + 0x1C4u) = 0;
     *reinterpret_cast<int32_t*>(country + 0x1ACu) = 0;
     *reinterpret_cast<int32_t*>(country + 0x194u) = 0;
@@ -5668,12 +5515,10 @@ void __fastcall DetourCountryUpdatePolicies(uint8_t* country) noexcept {
     BumpStatCold4096(g_stat_n16, t_pol_acc);
 }
 
-// Triggered-modifiers skip stub (Building/District/Zone): when profiler == 0, bypasses
-// CString alloc and skips empty count ([base+arr_off+0x14] <= 0); replays displaced bytes if on.
 enum class TrigSiteKind : uint8_t {
-    BldgOrDist, // rbx+arr_off, rcx=[rbp+0x67], rdx=rdi+8
-    ZoneSite1,  // r15+arr_off, rcx=rdi, rdx=rbx+8
-    ZoneSite2   // r15+arr_off, rcx=[rbp+0x67], rdx=rbx+8
+    BldgOrDist,
+    ZoneSite1,
+    ZoneSite2
 };
 
 bool InstallTrigColModSkipStub(const char* name,
@@ -5702,7 +5547,6 @@ bool InstallTrigColModSkipStub(const char* name,
     *p++ = 0x75u;
     uint8_t* jnz_slow = p++;
 
-    // Fast path (profiler OFF): check triggered-mods count at [base + arr_off + 0x14]
     const uint32_t cnt_off = arr_off + 0x14u;
     if (kind == TrigSiteKind::BldgOrDist) {
         *p++ = 0x83u; *p++ = 0xBBu;
@@ -5716,7 +5560,6 @@ bool InstallTrigColModSkipStub(const char* name,
     *p++ = 0x7Eu;
     uint8_t* jle_done = p++;
 
-    // Non-empty count, profiler OFF: set up args and call collect_fn directly (zero CString alloc/free!)
     if (kind == TrigSiteKind::BldgOrDist) {
         *p++ = 0x4Cu; *p++ = 0x8Du; *p++ = 0x83u;
         std::memcpy(p, &arr_off, 4u); p += 4u;
@@ -5739,7 +5582,6 @@ bool InstallTrigColModSkipStub(const char* name,
     *jle_done = static_cast<uint8_t>(p - (jle_done + 1));
     if (!EmitRel32Jmp(p, exit_addr)) return false;
 
-    // slow_path (profiler ON): replay original displaced bytes (zero RIP-rel in displaced bytes)
     *jnz_slow = static_cast<uint8_t>(p - (jnz_slow + 1));
     std::memcpy(p, orig, disp_len);
     p += disp_len;
@@ -5779,8 +5621,7 @@ void __fastcall DetourEconAddTrigRes(const uint8_t* unit,
         return;
     }
 
-    // Hoist scope->IsValid() ONCE per call instead of re-evaluating on every triggered block!
-    int8_t scope_valid = -1; // -1 = unchecked, 0 = false, 1 = true
+    int8_t scope_valid = -1;
 
     for (int32_t i = 0; i < cnt; ++i) {
         const uint8_t* trig = trig_arr + static_cast<size_t>(i) * 0xD8u;
@@ -5799,7 +5640,6 @@ void __fastcall DetourEconAddTrigRes(const uint8_t* unit,
         const uint8_t* sv = sv_arr + static_cast<size_t>(i) * 0x3D0u;
         int64_t sv_val = 0LL;
         if (*reinterpret_cast<const uint64_t*>(sv + 0x3B8u) == 0ULL) {
-            // Constant CScriptValue inline fast-path (verified 0x003E4EB9..0x003E4ECA)
             sv_val = *reinterpret_cast<const int64_t*>(sv + 0x3C8u);
         } else {
             int64_t tmp = 0LL;
@@ -5853,12 +5693,10 @@ void __fastcall DetourEconAddTrigRes(const uint8_t* unit,
 void InstallN16(uintptr_t host_base) noexcept {
     const auto& sigs = stellaris_sigs::g_sigs;
 
-    // Building / District / Zone triggered-modifiers profiler-string & empty skips
     uintptr_t collect_fn_va = 0u;
     uintptr_t prof_flag_va  = 0u;
     if (sigs.rva_bldg_trig_col_mod_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_bldg_trig_col_mod_fn;
-        // Find `lea r8, [rbx + 0x6D8]` -> `call collect_fn`
         static constexpr uint8_t kCallPat[] = {
             0x4Cu, 0x8Du, 0x83u, 0xD8u, 0x06u, 0x00u, 0x00u,
             0x48u, 0x8Du, 0x57u, 0x08u,
@@ -5869,7 +5707,6 @@ void InstallN16(uintptr_t host_base) noexcept {
         static constexpr uint8_t kCallMask[] = { 1,1,1,1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1 };
         const uintptr_t h_call = FindPatternInSpan(fn_addr + 0xF0u, 0x80u, kCallPat, kCallMask, sizeof(kCallPat));
         if (h_call && DecodeCallE8Target(h_call + 19u, &collect_fn_va)) {
-            // Decode g_bScriptProfiler from collect_fn: `44 38 25 <disp32>` (cmp [rip+disp], r12b)
             static constexpr uint8_t kProfPat[]  = { 0x44u, 0x38u, 0x25u };
             static constexpr uint8_t kProfMask[] = { 1, 1, 1 };
             const uintptr_t h_prof = FindPatternInSpan(collect_fn_va, 0x50u, kProfPat, kProfMask, sizeof(kProfPat));
@@ -5878,7 +5715,6 @@ void InstallN16(uintptr_t host_base) noexcept {
     }
 
     if (collect_fn_va && prof_flag_va) {
-        // Building (rva_bldg_trig_col_mod_fn): site `+0x82` (7 bytes: 44 89 45 87 0F 57 C0), exit `+0x158`
         if (sigs.rva_bldg_trig_col_mod_fn) {
             const uintptr_t fn_addr = host_base + sigs.rva_bldg_trig_col_mod_fn;
             static constexpr uint8_t kSite[] = { 0x44u, 0x89u, 0x45u, 0x87u, 0x0Fu, 0x57u, 0xC0u };
@@ -5891,7 +5727,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                 InstallTrigColModSkipStub("N16.BldgTrigColMod", s, 7u, e, prof_flag_va, collect_fn_va, 0x6D8u, TrigSiteKind::BldgOrDist);
             }
         }
-        // District (rva_dist_trig_col_mod_fn): site `+0x82` (7 bytes: 44 89 45 87 0F 57 C0), exit `+0x158`
         if (sigs.rva_dist_trig_col_mod_fn) {
             const uintptr_t fn_addr = host_base + sigs.rva_dist_trig_col_mod_fn;
             static constexpr uint8_t kSite[] = { 0x44u, 0x89u, 0x45u, 0x87u, 0x0Fu, 0x57u, 0xC0u };
@@ -5904,7 +5739,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                 InstallTrigColModSkipStub("N16.DistTrigColMod", s, 7u, e, prof_flag_va, collect_fn_va, 0x850u, TrigSiteKind::BldgOrDist);
             }
         }
-        // Zone (rva_zone_trig_col_mod_fn): Site 1 (+0x77 -> +0x145) and Site 2 (+0x14E -> +0x21B)
         if (sigs.rva_zone_trig_col_mod_fn) {
             const uintptr_t fn_addr = host_base + sigs.rva_zone_trig_col_mod_fn;
             static constexpr uint8_t kS1[] = { 0x44u, 0x89u, 0x65u, 0x9Fu, 0x0Fu, 0x57u, 0xC0u };
@@ -5936,7 +5770,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_planet_pop_mig));
     }
 
-    // CTimedFlags::TickDaily (TRUE PURE LEAF -> LTCG-safe wrapper, SSE2 4-wide!)
     if (sigs.rva_timed_flags_tick_fn && sigs.near_timed_flags_tick_fn >= 5u) {
         HookLeafFn("N16.TimedFlagsTickLeaf",
                    host_base,
@@ -5946,7 +5779,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                    reinterpret_cast<void**>(&g_orig_timed_flags_tick));
     }
 
-    // CEconomicUnit::AddTriggeredResources: hoisted IsValid + constant CScriptValue + scale==0 skip + SSE2/zero-skip
     if (sigs.rva_econ_add_trig_res_fn && sigs.near_econ_add_trig_res_fn >= 5u && sigs.rva_mtth_eval_sv) {
         g_n16_fn_sv_eval = reinterpret_cast<FnN16SvEval>(host_base + sigs.rva_mtth_eval_sv);
         HookFn("N16.EconAddTrigResFull",
@@ -5957,7 +5789,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_econ_add_trig_res));
     }
 
-    // CIntelManager::CalcIntelFromPacts ParFor memo + duplicate main-thread call fusion
     if (sigs.rva_intel_from_pacts_fn && sigs.near_intel_from_pacts_fn >= 5u) {
         if (sigs.rva_intel_entry_update_fn) {
             const uintptr_t upd_va   = host_base + sigs.rva_intel_entry_update_fn;
@@ -5996,14 +5827,11 @@ void InstallN16(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_intel_from_pacts));
     }
 
-    // CAnySpeciesTrigger::Evaluate: skip 0x160-byte CEventScope init/dtor when species count <= 0
     if (sigs.rva_any_species_trig_fn) {
         const uintptr_t fn_addr = host_base + sigs.rva_any_species_trig_fn;
-        // Site (+0x86): 44 8B F0 45 33 E4 (6 bytes: mov r14d, eax; xor r12d, r12d)
         static constexpr uint8_t kSite[] = { 0x44u, 0x8Bu, 0xF0u, 0x45u, 0x33u, 0xE4u };
         static constexpr uint8_t kM6[]   = { 1,1,1, 1,1,1 };
         const uintptr_t site = FindPatternInSpan(fn_addr + 0x60u, 0x50u, kSite, kM6, sizeof(kSite));
-        // Exit (+0x26A): 48 89 9D C8 00 00 00 (mov [rbp+0xC8], rbx)
         static constexpr uint8_t kExit[] = { 0x48u, 0x89u, 0x9Du, 0xC8u, 0x00u, 0x00u, 0x00u };
         static constexpr uint8_t kM7[]   = { 1,1,1,1,1,1,1 };
         const uintptr_t exit_tgt = site ? FindPatternInSpan(site + 0x180u, 0xA0u, kExit, kM7, sizeof(kExit)) : 0u;
@@ -6014,8 +5842,8 @@ void InstallN16(uintptr_t host_base) noexcept {
                 uint8_t* p = stub;
                 std::memcpy(p, kSite, 6u);
                 p += 6u;
-                *p++ = 0x45u; *p++ = 0x85u; *p++ = 0xF6u; // test r14d, r14d
-                *p++ = 0x7Fu; *p++ = 0x05u;               // jg +5 (past jmp exit_tgt)
+                *p++ = 0x45u; *p++ = 0x85u; *p++ = 0xF6u;
+                *p++ = 0x7Fu; *p++ = 0x05u;
                 if (EmitRel32Jmp(p, exit_tgt) &&
                     EmitRel32Jmp(p, site + 6u) &&
                     eng::patch::InstallRawNear5Jump("N16.AnySpeciesEmptySkip", site, kSite, 6u, stub)) {
@@ -6025,20 +5853,17 @@ void InstallN16(uintptr_t host_base) noexcept {
         }
     }
 
-    // CTechPrerequisite::IsFulfilled: 0-push pure-asm shrink-wrap fast path when r8 == nullptr
     // Uses ONLY {rax, r10, r11}, zero stack writes, preserves rcx/rdx/r8/r9 & all callee-saved regs!
     if (sigs.rva_tech_prereq_isful_fn && sigs.near_tech_prereq_isful_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_tech_prereq_isful_fn;
         uint8_t orig5[5] = {};
         bool is_near = false;
         uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(fn_addr, 128u, &is_near));
-        // Verify prologue begins with exact 5-byte non-RIP-rel `48 89 5C 24 10` (mov [rsp+0x10], rbx)
         if (stub && is_near &&
             sigs.near_tech_prereq_isful_fn == 5u &&
             eng::patch::SafeReadBytes(fn_addr, orig5, 5u) &&
             orig5[0] == 0x48u && orig5[1] == 0x89u && orig5[2] == 0x5Cu &&
             orig5[3] == 0x24u && orig5[4] == 0x10u) {
-            // Also verify the exact offsets (+0x1AE4, +0x1AD8, +0x1AC0) inside the target function body
             static constexpr uint8_t kOffPat[]  = { 0x8Bu, 0x8Au, 0xE4u, 0x1Au, 0x00u, 0x00u };
             static constexpr uint8_t kOffMask[] = { 1, 1, 1, 1, 1, 1 };
             if (FindPatternInSpan(fn_addr, 0x60u, kOffPat, kOffMask, sizeof(kOffPat))) {
@@ -6089,7 +5914,6 @@ void InstallN16(uintptr_t host_base) noexcept {
                 *p++ = 0x31u; *p++ = 0xC0u;
                 *p++ = 0xC3u;
 
-                // slow_path (r8 != nullptr): replay displaced 5B + jump to fn_addr + 5
                 *jnz_slow = static_cast<uint8_t>(p - (jnz_slow + 1));
                 std::memcpy(p, orig5, 5u); p += 5u;
                 if (EmitRel32Jmp(p, fn_addr + 5u) &&
@@ -6100,7 +5924,6 @@ void InstallN16(uintptr_t host_base) noexcept {
         }
     }
 
-    // Intel DB constant tables + Fed-ID fast check + GalCom O(1) TLS/SSE2 lookup
     if (sigs.rva_intel_level_flags_fn && sigs.near_intel_level_flags_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_intel_level_flags_fn;
         static constexpr uint8_t kCatPat[] = { 0x4Cu, 0x8Bu, 0x35u };
@@ -6202,24 +6025,24 @@ void InstallN16(uintptr_t host_base) noexcept {
             if (stub && is_near) {
                 uint8_t* p = stub;
                 static constexpr uint8_t kHead[] = {
-                    0x48u, 0x83u, 0xECu, 0x20u,       // sub rsp, 0x20
-                    0x4Cu, 0x89u, 0xE9u,              // mov rcx, r13 (gal_com)
-                    0x41u, 0x8Bu, 0x57u, 0x20u,       // mov edx, [r15 + 0x20] (ca_id)
-                    0x45u, 0x89u, 0xC8u,              // mov r8d, r9d (cb_id)
-                    0x48u, 0xB8u                      // mov rax, imm64
+                    0x48u, 0x83u, 0xECu, 0x20u,
+                    0x4Cu, 0x89u, 0xE9u,
+                    0x41u, 0x8Bu, 0x57u, 0x20u,
+                    0x45u, 0x89u, 0xC8u,
+                    0x48u, 0xB8u
                 };
                 std::memcpy(p, kHead, sizeof(kHead)); p += sizeof(kHead);
                 const uintptr_t fn_va = reinterpret_cast<uintptr_t>(&HelperGalComBothCheck);
                 std::memcpy(p, &fn_va, 8u); p += 8u;
                 static constexpr uint8_t kMid[] = {
-                    0xFFu, 0xD0u,                     // call rax
-                    0x48u, 0x83u, 0xC4u, 0x20u,       // add rsp, 0x20
-                    0x33u, 0xDBu,                     // xor ebx, ebx
-                    0xA8u, 0x01u,                     // test al, 1
-                    0x75u, 0x05u,                     // jnz +5
-                    0xBBu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,// mov ebx, -1
-                    0x3Cu, 0x03u,                     // cmp al, 3
-                    0x74u, 0x05u                      // je +5 (past jmp skip_tgt)
+                    0xFFu, 0xD0u,
+                    0x48u, 0x83u, 0xC4u, 0x20u,
+                    0x33u, 0xDBu,
+                    0xA8u, 0x01u,
+                    0x75u, 0x05u,
+                    0xBBu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+                    0x3Cu, 0x03u,
+                    0x74u, 0x05u
                 };
                 std::memcpy(p, kMid, sizeof(kMid)); p += sizeof(kMid);
                 if (EmitRel32Jmp(p, skip_tgt) &&
@@ -6231,7 +6054,6 @@ void InstallN16(uintptr_t host_base) noexcept {
         }
     }
 
-    // CCountry::UpdatePolicies (0x00804700): compact active-policy index + single reused CEventScope
     if (sigs.rva_country_update_policies_fn && sigs.near_country_update_policies_fn >= 5u &&
         sigs.rva_event_scope_vtbl_a && sigs.rva_event_scope_vtbl_b &&
         sigs.rva_event_scope_dtor_fn && sigs.rva_crt_new_fn) {
@@ -6274,8 +6096,6 @@ void InstallN16(uintptr_t host_base) noexcept {
     }
 }
 
-// ModMgr::RecalcWorker Hoist (0x03A0750) + EnsureUpToDate (0x02D1A20) +
-// CModifierNode::AddNode TLS Filtered-View Cache (0x06EA180)
 using FnModRecalcWorker    = void(__fastcall*)(uint8_t* ctx);
 using FnModNodeEnsureUpd   = void(__fastcall*)(uint8_t* node);
 using FnModNodeAddNode     = void(__fastcall*)(uint8_t* dst, uint8_t* src, int64_t scale, uint32_t allow_mask);
@@ -6304,7 +6124,6 @@ const int32_t*      g_u9_mod_def_cnt_slot       = nullptr;
 FnU9CModAddModifier g_u9_fn_cmod_add_mod        = nullptr;
 FnU9ModNodeAddDep   g_u9_fn_add_dep             = nullptr;
 
-// Compact 4B-stride modifier scope_mask LUT (replaces 176B-stride g_ModDefDB + id*0xB0 + 0x9C)
 struct U9ModCatLutSnap {
     const uint8_t*             db_base = nullptr;
     uint32_t                   cap     = 0u;
@@ -6315,28 +6134,33 @@ alignas(64) std::atomic<const U9ModCatLutSnap*> g_u9_cat_snap{nullptr};
 std::vector<std::unique_ptr<U9ModCatLutSnap>>   g_u9_cat_retired;
 
 const U9ModCatLutSnap* EnsureU9ModCatLutSlow(const uint8_t* db, uint32_t need_id) noexcept {
-    if (!db || need_id >= 262144u) return nullptr;
+    if (!db || !g_u9_mod_def_cnt_slot) return nullptr;
+    const int32_t def_cnt = *g_u9_mod_def_cnt_slot;
+    if (def_cnt <= 0 || need_id >= static_cast<uint32_t>(def_cnt) || static_cast<uint32_t>(def_cnt) > 262144u) {
+        return nullptr;
+    }
     if (g_u9_cat_lock.exchange(1u, std::memory_order_acquire) != 0u) return nullptr;
     const U9ModCatLutSnap* cur = g_u9_cat_snap.load(std::memory_order_relaxed);
     if (cur && cur->db_base == db && need_id < cur->cap) {
         g_u9_cat_lock.store(0u, std::memory_order_release);
         return cur;
     }
-    uint32_t new_cap = (g_u9_mod_def_cnt_slot && *g_u9_mod_def_cnt_slot > 0)
-        ? static_cast<uint32_t>(*g_u9_mod_def_cnt_slot)
-        : 4096u;
-    if (new_cap <= need_id) new_cap = need_id + 1024u;
-    if (new_cap > 262144u) new_cap = 262144u;
-    auto ns = std::make_unique<U9ModCatLutSnap>();
-    ns->db_base = db;
-    ns->cap     = new_cap;
-    ns->data    = std::make_unique<uint32_t[]>(new_cap);
-    for (uint32_t i = 0u; i < new_cap; ++i) {
-        ns->data[i] = *reinterpret_cast<const uint32_t*>(db + static_cast<size_t>(i) * 0xB0u + 0x9Cu);
+    const uint32_t new_cap = static_cast<uint32_t>(def_cnt);
+    const U9ModCatLutSnap* pub = nullptr;
+    try {
+        auto ns = std::make_unique<U9ModCatLutSnap>();
+        ns->db_base = db;
+        ns->cap     = new_cap;
+        ns->data    = std::make_unique<uint32_t[]>(new_cap);
+        for (uint32_t i = 0u; i < new_cap; ++i) {
+            ns->data[i] = *reinterpret_cast<const uint32_t*>(db + static_cast<size_t>(i) * 0xB0u + 0x9Cu);
+        }
+        pub = ns.get();
+        g_u9_cat_retired.push_back(std::move(ns));
+        g_u9_cat_snap.store(pub, std::memory_order_release);
+    } catch (...) {
+        pub = nullptr;
     }
-    const U9ModCatLutSnap* pub = ns.get();
-    g_u9_cat_retired.push_back(std::move(ns));
-    g_u9_cat_snap.store(pub, std::memory_order_release);
     g_u9_cat_lock.store(0u, std::memory_order_release);
     return pub;
 }
@@ -6358,7 +6182,7 @@ struct U9FilteredViewSlot {
     uint32_t          cmod_mut_gen    = 0u;
     uint32_t          deep_ep         = 0u;
     int32_t           src_cnt         = 0;
-    int32_t           filtered_cnt    = -1; // -1=invalid, 0=empty, 1..64=compact, 65=overflow
+    int32_t           filtered_cnt    = -1;
     bool              keys_fit_u16    = true;
     uint16_t          keys_u16[64]{};
     int64_t           vals_i64[64]{};
@@ -6388,7 +6212,6 @@ void __fastcall DetourModRecalcWorker(uint8_t* ctx) noexcept {
         return;
     }
 
-    // Ensure MSVC thread-safe static init of g_u9_tls_ctx_reg has completed before hoisting.
     const uint8_t* const* tls_arr = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58u));
     const int32_t tls_epoch = *reinterpret_cast<const int32_t*>(tls_arr[0] + g_u9_tls_epoch_off);
     if (*g_u9_init_guard_ptr > tls_epoch) {
@@ -6401,7 +6224,6 @@ void __fastcall DetourModRecalcWorker(uint8_t* ctx) noexcept {
     int32_t idx = static_cast<int32_t>(_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctx), static_cast<long>(chunk)));
     if (idx >= total) return;
 
-    // Hoist per-thread crash metadata and modifier pool free-list ONCE for the entire worker invocation!
     uint8_t* crash_meta    = g_u9_fn_tls_ctx_get(g_u9_tls_ctx_reg);
     uint8_t* mgr           = *reinterpret_cast<uint8_t**>(ctx + 0x30u);
     uint8_t* tls_free_list = g_u9_fn_tls_freelist(mgr + 0x48u);
@@ -6424,7 +6246,6 @@ void __fastcall DetourModRecalcWorker(uint8_t* ctx) noexcept {
             *reinterpret_cast<uint8_t*>(node + 0x108u) = 0u;
             *reinterpret_cast<uint64_t*>(node + 0x160u) = 0u;
 
-            // Exact vanilla free-list splice [node+0x150..0x158] -> tls_free_list
             uint8_t* fl_tail   = *reinterpret_cast<uint8_t**>(tls_free_list + 8u);
             uint8_t* node_head = *reinterpret_cast<uint8_t**>(node + 0x150u);
             if (fl_tail) {
@@ -6485,7 +6306,6 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
 
     const uint8_t* modmgr = *reinterpret_cast<const uint8_t* const*>(g_u9_modmgr_slot);
     const uint8_t* db     = *reinterpret_cast<const uint8_t* const*>(g_u9_mod_def_db_slot);
-    // Fallback only when invalidation tracking is active or src is still dirty (breakdown > 0 now supported!)
     if (!modmgr || !db ||
         *reinterpret_cast<const uint8_t*>(modmgr + 0x988u) != 0u ||
         *reinterpret_cast<const uint8_t*>(src + 0x108u) != 0u) {
@@ -6511,7 +6331,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         return;
     }
 
-    if (src_id == -1 || !stellaris_deep::IsInReadOnlyParForContext()) {
+    if (src_id == -1 || !stellaris_deep::IsInReadOnlyParForContext() || !IsModNodeGenTrackingReady()) {
         g_u9_fn_cmod_add_mod(dst + 0x50u, src_cmod, dst + 0x150u, scale, allow_mask, 0u, nullptr);
         g_u9_fn_add_dep(dst, src);
         bump_dst_gen();
@@ -6523,7 +6343,6 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     const uint32_t cmod_mut_gen = stellaris_lategame::GetCModMutGen(src_cmod);
     const uint32_t cur_deep_ep  = stellaris_deep::GetDeepEpoch();
 
-    // Belt-and-suspenders content guard: hash first & last (id, val) entries
     const auto* e_first = reinterpret_cast<const U9FilteredEntry16*>(src_entries);
     const auto* e_last  = e_first + (src_cnt - 1);
     const uint64_t fl_hash = MixHash64(static_cast<uint64_t>(e_first->val) ^ (static_cast<uint64_t>(static_cast<uint32_t>(e_first->id)) << 32u)) ^
@@ -6602,7 +6421,6 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
         return;
     }
 
-    // Always pass real src_cmod on fallback (breakdown, non-u16 key, overflow, or inactive merge hook)
     if (slot.filtered_cnt > 64 || !slot.keys_fit_u16 ||
         !stellaris_lategame::CModifierAddPreFiltered(dst + 0x50u,
                                                      slot.keys_u16,
@@ -6620,7 +6438,6 @@ void InstallU9(uintptr_t host_base) noexcept {
 
     if (sigs.rva_mod_recalc_worker_fn && sigs.near_mod_recalc_worker_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_mod_recalc_worker_fn;
-        // Pattern at +0x83: 39 05 <guard> 0F 8F <rel32> 48 8D 0D <reg> E8 <tls_ctx_get>
         static constexpr uint8_t kCtxPat[] = {
             0x39u, 0x05u, 0, 0, 0, 0,
             0x0Fu, 0x8Fu, 0, 0, 0, 0,
@@ -6631,7 +6448,6 @@ void InstallU9(uintptr_t host_base) noexcept {
             1,1,0,0,0,0, 1,1,0,0,0,0, 1,1,1,0,0,0,0, 1
         };
         const uintptr_t h_ctx = FindPatternInSpan(fn_addr + 0x60u, 0x60u, kCtxPat, kCtxMask, sizeof(kCtxPat));
-        // FreeList call: 49 8B 4E 30 48 83 C1 48 E8 <tls_freelist>
         static constexpr uint8_t kFlPat[]  = { 0x49u, 0x8Bu, 0x4Eu, 0x30u, 0x48u, 0x83u, 0xC1u, 0x48u, 0xE8u };
         static constexpr uint8_t kFlMask[] = { 1,1,1,1, 1,1,1,1, 1 };
         const uintptr_t h_fl = FindPatternInSpan(fn_addr + 0xB0u, 0x60u, kFlPat, kFlMask, sizeof(kFlPat));
@@ -6642,7 +6458,6 @@ void InstallU9(uintptr_t host_base) noexcept {
             DecodeRel32Target(h_ctx + 12u, 7u, 3u, &reg_va) &&
             DecodeCallE8Target(h_ctx + 19u, &ctx_fn_va) &&
             DecodeCallE8Target(h_fl + 8u, &fl_fn_va)) {
-            // Decode TLS epoch offset from `B9 <imm32>` (`mov ecx, 0x14`) near +0x44
             static constexpr uint8_t kMovEcxPat[]  = { 0xB9u, 0, 0, 0, 0 };
             static constexpr uint8_t kMovEcxMask[] = { 1, 0, 0, 0, 0 };
             const uintptr_t h_off = FindPatternInSpan(fn_addr + 0x38u, 0x20u, kMovEcxPat, kMovEcxMask, sizeof(kMovEcxPat));
@@ -6686,7 +6501,6 @@ void InstallU9(uintptr_t host_base) noexcept {
         if (sigs.rva_cmod_add_modifier) {
             g_u9_fn_cmod_add_mod = reinterpret_cast<FnU9CModAddModifier>(host_base + sigs.rva_cmod_add_modifier);
         }
-        // Decode AddDependent tail-jump `E9 <disp32>` right after `pop r14; pop rdi; pop rsi` (`41 5E 5F 5E E9`)
         static constexpr uint8_t kTailPat[]  = { 0x41u, 0x5Eu, 0x5Fu, 0x5Eu, 0xE9u };
         static constexpr uint8_t kTailMask[] = { 1, 1, 1, 1, 1 };
         const uintptr_t h_tail = FindPatternInSpan(fn_addr + 0xD0u, 0x50u, kTailPat, kTailMask, sizeof(kTailPat));
@@ -6707,7 +6521,6 @@ void InstallU9(uintptr_t host_base) noexcept {
     }
 }
 
-// PopGroup suite: CollectColonizableSpeciesPopGroups, RHTable::operator=, CalcHappiness, CalcMod16E.
 using FnCollectColonizableSp = void(__fastcall*)(const uint8_t* country, uint8_t* out_pg_arr);
 using FnU10CollectPlanets    = void(__fastcall*)(const uint8_t* country, void* out_planets_arr, const uint8_t* null_planet);
 using FnU10ResolveScObj      = const uint8_t*(__fastcall*)(const void* sc_handle);
@@ -6823,7 +6636,6 @@ void __fastcall DetourCollectColonizableSp(const uint8_t* country, uint8_t* out_
     for (int32_t pi = 0; pi < pl_cnt; ++pi) {
         const uint8_t* planet = LookupPoolObject(g_u10_planet_pool_slot, g_u10_null_planet_slot, pl_data[pi], 0x10u);
         if (!planet) continue;
-        // Skip empty planets BEFORE resolving owner_country!
         const int32_t pg_cnt = *reinterpret_cast<const int32_t*>(planet + 0x2Cu);
         if (pg_cnt <= 0) continue;
 
@@ -6959,7 +6771,6 @@ bool RHTableU64AssignCore(uint8_t* dst,
 
     if (!allow_rehash || !alloc_fn || !src_b || src_b == sentinel) return false;
 
-    // Full Robin Hood rehash fallback (used by offline unit tests when geometry changes)
     uint8_t* new_buf = static_cast<uint8_t*>(alloc_fn(total_bytes));
     if (!new_buf) return false;
     for (size_t i = 0u; i + 1u < total_bkts; ++i) {
@@ -7136,8 +6947,6 @@ void InstallU10(uintptr_t host_base) noexcept {
         const uintptr_t col_fn = host_base + sigs.rva_collect_colonizable_sp_fn;
         const uintptr_t pl_fn  = host_base + sigs.rva_collect_planet_spec_fn;
 
-        // From 0x0826A20:
-        // +0x44: 4C 8D 35 <vtbl> ... 4C 8B 05 <null_planet> 48 8D 54 24 20 48 8B CB E8 <collect_planets>
         static constexpr uint8_t kVtblPat[] = { 0x4Cu, 0x8Du, 0x35u, 0, 0, 0, 0, 0x4Cu, 0x89u, 0x74u, 0x24u, 0x20u };
         static constexpr uint8_t kVtblM[]   = { 1,1,1,0,0,0,0, 1,1,1,1,1 };
         const uintptr_t h_vt = FindPatternInSpan(col_fn + 0x30u, 0x30u, kVtblPat, kVtblM, sizeof(kVtblPat));
@@ -7155,12 +6964,10 @@ void InstallU10(uintptr_t host_base) noexcept {
         static constexpr uint8_t kPpM[]   = { 1,1, 1,1,1,0,0,0,0, 1,1,1 };
         const uintptr_t h_pp = FindPatternInSpan(col_fn + 0x70u, 0x30u, kPpPat, kPpM, sizeof(kPpPat));
 
-        // From 0x0ED4630 (+0x17, past InstallN15 entry hook): 48 8B 89 F8 10 00 00 4C 8B E2 E8 <resolve_scobj>
         static constexpr uint8_t kScPat[] = { 0x48u, 0x8Bu, 0x89u, 0xF8u, 0x10u, 0x00u, 0x00u, 0x4Cu, 0x8Bu, 0xE2u, 0xE8u };
         static constexpr uint8_t kScM[]   = { 1,1,1,1,1,1,1, 1,1,1, 1 };
         const uintptr_t h_sc = FindPatternInSpan(pl_fn + 0x10u, 0x28u, kScPat, kScM, sizeof(kScPat));
 
-        // +0xB7: 4C 8B 1D <pg_pool> 4C 8B 0D <null_pg> 48 8B 3D <sp_pool> 4C 8B 15 <null_sp>
         static constexpr uint8_t kPoolsPat[] = {
             0x4Cu, 0x8Bu, 0x1Du, 0, 0, 0, 0,
             0x4Cu, 0x8Bu, 0x0Du, 0, 0, 0, 0,
@@ -7172,7 +6979,6 @@ void InstallU10(uintptr_t host_base) noexcept {
         };
         const uintptr_t h_pools = FindPatternInSpan(pl_fn + 0x70u, 0x40u, kPoolsPat, kPoolsM, sizeof(kPoolsPat));
 
-        // +0x20D: 48 8B 0D <gamerules> 45 33 C9 48 8B D6 E8 <can_colonize>
         static constexpr uint8_t kCanPat[] = {
             0x48u, 0x8Bu, 0x0Du, 0, 0, 0, 0,
             0x45u, 0x33u, 0xC9u,
@@ -7182,7 +6988,6 @@ void InstallU10(uintptr_t host_base) noexcept {
         static constexpr uint8_t kCanM[] = { 1,1,1,0,0,0,0, 1,1,1, 1,1,1, 1 };
         const uintptr_t h_can = FindPatternInSpan(pl_fn + 0x1F0u, 0x50u, kCanPat, kCanM, sizeof(kCanPat));
 
-        // +0x2A9: 48 8D 54 24 70 49 8B CC E8 <pg_arr_push>
         static constexpr uint8_t kPushPat[] = { 0x48u, 0x8Du, 0x54u, 0x24u, 0x70u, 0x49u, 0x8Bu, 0xCCu, 0xE8u };
         static constexpr uint8_t kPushM[]   = { 1,1,1,1,1, 1,1,1, 1 };
         const uintptr_t h_push = FindPatternInSpan(pl_fn + 0x290u, 0x40u, kPushPat, kPushM, sizeof(kPushPat));
@@ -7221,13 +7026,11 @@ void InstallU10(uintptr_t host_base) noexcept {
     if (sigs.rva_rh_u64_assign_fn && sigs.near_rh_u64_assign_fn >= 5u &&
         g_u10_fn_crt_new && g_u10_fn_crt_delete) {
         const uintptr_t fn_addr = host_base + sigs.rva_rh_u64_assign_fn;
-        // Find `mov rcx, rbx; call 0x074E4E0` (`48 8B CB E8`)
         static constexpr uint8_t kResPat[]  = { 0x48u, 0x8Bu, 0xCBu, 0xE8u };
         static constexpr uint8_t kResMask[] = { 1, 1, 1, 1 };
         const uintptr_t h_res = FindPatternInSpan(fn_addr + 0x80u, 0x30u, kResPat, kResMask, sizeof(kResPat));
         uintptr_t reserve_va = 0u;
         if (h_res && DecodeCallE8Target(h_res + 3u, &reserve_va)) {
-            // Inside 0x074E4E0: `C6 41 04 FF E8 <get_sentinel> 48 3B E8`
             static constexpr uint8_t kSentPat[]  = { 0xC6u, 0x41u, 0x04u, 0xFFu, 0xE8u, 0, 0, 0, 0, 0x48u, 0x3Bu, 0xE8u };
             static constexpr uint8_t kSentMask[] = { 1,1,1,1, 1, 0,0,0,0, 1,1,1 };
             const uintptr_t h_sent = FindPatternInSpan(reserve_va + 0x80u, 0x40u, kSentPat, kSentMask, sizeof(kSentPat));
@@ -7246,12 +7049,10 @@ void InstallU10(uintptr_t host_base) noexcept {
 
     if (sigs.rva_pop_calc_happiness_fn && sigs.near_pop_calc_happiness_fn >= 5u && g_u10_mod_def_db_slot) {
         const uintptr_t fn_addr = host_base + sigs.rva_pop_calc_happiness_fn;
-        // Cheat happy global (+0x44): 8B 05 <disp32> 85 C0 0F 88
         static constexpr uint8_t kChPat[] = { 0x8Bu, 0x05u, 0, 0, 0, 0, 0x85u, 0xC0u, 0x0Fu, 0x88u };
         static constexpr uint8_t kChM[]   = { 1,1,0,0,0,0, 1,1, 1,1 };
         const uintptr_t h_ch = FindPatternInSpan(fn_addr + 0x30u, 0x30u, kChPat, kChM, sizeof(kChPat));
 
-        // Base happy global (+0x90A): 48 03 3D <disp32> 49 03 FE 48 03 FE 48 03 FB
         static constexpr uint8_t kBhPat[] = {
             0x48u, 0x03u, 0x3Du, 0, 0, 0, 0,
             0x49u, 0x03u, 0xFEu,
@@ -7261,7 +7062,6 @@ void InstallU10(uintptr_t host_base) noexcept {
         static constexpr uint8_t kBhM[] = { 1,1,1,0,0,0,0, 1,1,1, 1,1,1, 1,1,1 };
         const uintptr_t h_bh = FindPatternInSpan(fn_addr + 0x8E0u, 0x60u, kBhPat, kBhM, sizeof(kBhPat));
 
-        // SpeciesPool (+0x3EF) & NullSpecies (+0x421)
         static constexpr uint8_t kSpPat[] = { 0x41u, 0x8Bu, 0x84u, 0x24u, 0x98u, 0x01u, 0x00u, 0x00u, 0x4Cu, 0x8Bu, 0x05u };
         static constexpr uint8_t kSpM[]   = { 1,1,1,1,1,1,1,1, 1,1,1 };
         const uintptr_t h_sp = FindPatternInSpan(fn_addr + 0x3C0u, 0x60u, kSpPat, kSpM, sizeof(kSpPat));
@@ -7289,7 +7089,6 @@ void InstallU10(uintptr_t host_base) noexcept {
 
     if (sigs.rva_pop_calc_mod16e_fn && sigs.near_pop_calc_mod16e_fn >= 5u && g_u10_mod_def_db_slot) {
         const uintptr_t fn_addr = host_base + sigs.rva_pop_calc_mod16e_fn;
-        // +0x2E: 4C 8B 0D <base_val> 4C 8B 05 <mod_def_db> 4D 8B 90 40 FC 00 00
         static constexpr uint8_t kPat[] = {
             0x4Cu, 0x8Bu, 0x0Du, 0, 0, 0, 0,
             0x4Cu, 0x8Bu, 0x05u, 0, 0, 0, 0,
@@ -7312,7 +7111,6 @@ void InstallU10(uintptr_t host_base) noexcept {
     }
 }
 
-// Shared leaves: CB Loop-2 hoist, GetParentSpeciesOrSelf, GetSpeciesRights, pool IsValid devirt.
 using FnU11GetRelFlags        = const uint32_t*(__fastcall*)(const uint8_t* country_a, uint32_t* out_flags, const uint8_t* country_b);
 using FnU11CbPotential        = uint8_t(__fastcall*)(const uint8_t* cb_type, uint8_t* event_scope);
 using FnU11CbIsValid          = uint8_t(__fastcall*)(const uint8_t* cb_type, uint8_t* event_scope);
@@ -7369,8 +7167,6 @@ thread_local std::vector<const uint8_t*> t_u11_cb_valid_b;
 thread_local U11CbDedupSet               t_u11_cb_dedup_set;
 thread_local bool                        t_u11_cb_in_use = false;
 
-// Casus Belli factorization (A_only /\ B_only /\ R_pair): unknown vtables default to R_pair;
-// B_only memoized in 64-bit atomic table keyed on (epoch24, cb_idx12, country_b_id24, phase).
 uintptr_t g_u11_host_base = 0u;
 
 uintptr_t g_u11_trig_eval_profiled   = 0u;
@@ -7399,7 +7195,7 @@ alignas(64) U11LeafPuritySlot g_u11_leaf_purity_cache[4096u]{};
 
 struct U11ScriptedPureSlot {
     std::atomic<const void*> trig{nullptr};
-    std::atomic<uint8_t>     res{0u}; // 0=empty, 1=impure, 2=pure
+    std::atomic<uint8_t>     res{0u};
 };
 constexpr uint32_t kU11ScriptedPureSlots = 2048u;
 alignas(64) U11ScriptedPureSlot g_u11_scripted_pure_memo[kU11ScriptedPureSlots]{};
@@ -7430,13 +7226,10 @@ U11CbTrigPlan                                  g_u11_cb_plan_arena[kU11CbPlanAre
 alignas(64) std::atomic<uint32_t>              g_u11_cb_plan_arena_next{0u};
 alignas(64) std::atomic<const U11CbTrigPlan*>  g_u11_cb_plan_l2[kU11CbPlanL2Cap]{};
 
-// Lock-free 2-bit-state atomic table for B_only conjuncts (65536 heap-allocated slots = 512 KB):
-// [63..40] ep24 | [39..28] plan_id12 | [27..4] country_b_id24 | [3..2] reserved | [1..0] state (1=F, 2=T)
 constexpr uint32_t kU11CbBCacheSlots = 65536u;
 constexpr uint32_t kU11CbBCacheMask  = kU11CbBCacheSlots - 1u;
 std::unique_ptr<std::atomic<uint64_t>[]> g_u11_cb_b_cache;
 
-// TLS A_only conjunct memo for Loop 1 (0x0BC3B80): avoids re-evaluating A_only across a country's existing CB entries
 struct U11CbACacheEntry {
     uint64_t epoch        = 0u;
     uint32_t country_a_id = 0u;
@@ -7507,7 +7300,7 @@ __forceinline bool IsU11BadCalleeRva(uint32_t rva) noexcept {
     return false;
 }
 
-bool ScanU11LeafPureRec(uint32_t fn_rva, int depth) noexcept {
+bool ScanU11LeafPureRec(uint32_t fn_rva, int depth, uint16_t scope_mask) noexcept {
     if (IsU11BadCalleeRva(fn_rva)) return false;
     if (!g_pdata_idx.IsInText(fn_rva)) return false;
     uint32_t b = 0u, e = 0u;
@@ -7515,36 +7308,83 @@ bool ScanU11LeafPureRec(uint32_t fn_rva, int depth) noexcept {
     if ((e - b) > 2048u) return false;
 
     const uint8_t* base = reinterpret_cast<const uint8_t*>(g_u11_host_base);
-    if (depth == 0) {
-        for (uint32_t p = b; p + 3u <= e; ++p) {
-            const uint8_t op0 = base[p];
-            if (op0 == 0xFFu && (base[p + 1u] >= 0x50u && base[p + 1u] <= 0x57u) && base[p + 2u] == 0x10u) {
-                return false;
+    uint32_t p = b;
+    while (p < e) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(base + p, static_cast<size_t>(e - p));
+        if (ins.len == 0u) return false;
+        const uint8_t* code = base + p;
+        const uint8_t op = code[ins.opcode_off];
+
+        uint8_t rex = 0u;
+        uint8_t k = 0u;
+        while (k < ins.opcode_off) {
+            const uint8_t b0 = code[k];
+            if (b0 == 0x66u || b0 == 0x67u || b0 == 0xF0u || b0 == 0xF2u || b0 == 0xF3u ||
+                b0 == 0x26u || b0 == 0x2Eu || b0 == 0x36u || b0 == 0x3Eu || b0 == 0x64u || b0 == 0x65u) {
+                ++k;
+            } else if ((b0 & 0xF0u) == 0x40u) {
+                rex = b0;
+                ++k;
+            } else {
+                break;
             }
-            if ((op0 == 0x48u || op0 == 0x4Cu) && base[p + 1u] == 0x8Bu && p + 4u <= e) {
-                const uint8_t modrm = base[p + 2u];
-                const uint8_t disp  = base[p + 3u];
-                if ((modrm & 0xC7u) == 0x42u && (disp == 0x30u || disp == 0x38u || disp == 0x40u || disp == 0x48u)) {
+        }
+        const bool is_map0 = (k == ins.opcode_off);
+        const bool is_map1 = (k + 1u == ins.opcode_off && code[k] == 0x0Fu);
+
+        if (ins.modrm_off != 0u) {
+            const uint8_t modrm = code[ins.modrm_off];
+            const uint8_t mod   = (modrm >> 6) & 3u;
+            const uint8_t reg   = static_cast<uint8_t>(((modrm >> 3) & 7u) | ((rex & 0x04u) ? 8u : 0u));
+            const uint8_t rm    = static_cast<uint8_t>((modrm & 7u) | ((rex & 0x01u) ? 8u : 0u));
+            if (is_map0 && op == 0xFFu) {
+                const uint8_t ext = (modrm >> 3) & 7u;
+                if (ext == 2u || ext == 3u || ext == 4u || ext == 5u) return false;
+            }
+            if (mod == 3u) {
+                if (is_map0 && (rex & 0x08u) != 0u) {
+                    if (op == 0x89u) {
+                        if ((scope_mask & (1u << reg)) != 0u) scope_mask |= static_cast<uint16_t>(1u << rm);
+                    } else if (op == 0x8Bu) {
+                        if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                    } else if (op == 0x87u) {
+                        if ((scope_mask & (1u << reg)) != 0u) scope_mask |= static_cast<uint16_t>(1u << rm);
+                        if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                    }
+                } else if (is_map1 && (op & 0xF0u) == 0x40u && (rex & 0x08u) != 0u) {
+                    if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                }
+            } else if (ins.base_reg < 16u && (scope_mask & (1u << ins.base_reg)) != 0u) {
+                if (is_map0 && op == 0x8Du && ins.disp32 == 0) {
+                    if ((rex & 0x08u) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                } else if (ins.disp32 >= 0x30 && ins.disp32 <= 0x4F) {
                     return false;
                 }
             }
         }
-    }
 
-    for (uint32_t p = b; p + 5u <= e; ++p) {
-        if (base[p] == 0xE8u) {
-            int32_t rel = 0;
-            std::memcpy(&rel, base + p + 1u, 4u);
-            const int64_t tgt64 = static_cast<int64_t>(p) + 5 + static_cast<int64_t>(rel);
-            if (tgt64 >= static_cast<int64_t>(g_pdata_idx.text_start_rva) &&
-                tgt64 < static_cast<int64_t>(g_pdata_idx.text_end_rva)) {
-                const uint32_t tgt = static_cast<uint32_t>(tgt64);
-                if (IsU11BadCalleeRva(tgt)) return false;
-                if (depth < 2 && tgt != b) {
-                    if (!ScanU11LeafPureRec(tgt, depth + 1)) return false;
-                }
+        if (ins.is_direct_call_rel32) {
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt64 < static_cast<int64_t>(g_pdata_idx.text_start_rva) ||
+                tgt64 >= static_cast<int64_t>(g_pdata_idx.text_end_rva)) {
+                return false;
             }
+            const uint32_t tgt = static_cast<uint32_t>(tgt64);
+            if (IsU11BadCalleeRva(tgt)) return false;
+            if (tgt != b) {
+                if (depth >= 2) return false;
+                const uint16_t arg_mask = static_cast<uint16_t>(scope_mask & ((1u << 1) | (1u << 2) | (1u << 8) | (1u << 9)));
+                if (!ScanU11LeafPureRec(tgt, depth + 1, arg_mask)) return false;
+            }
+        } else if (ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt64 < static_cast<int64_t>(b) || tgt64 >= static_cast<int64_t>(e)) return false;
+        } else if (ins.is_rel8_branch) {
+            const int8_t rel8 = static_cast<int8_t>(code[ins.imm_off]);
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(rel8);
+            if (tgt64 < static_cast<int64_t>(b) || tgt64 >= static_cast<int64_t>(e)) return false;
         }
+        p += ins.len;
     }
     return true;
 }
@@ -7572,7 +7412,7 @@ bool IsU11LeafV3ScopeLocalPure(uintptr_t v3_addr) noexcept {
     }
 
     const uint32_t rva = static_cast<uint32_t>(v3_addr - g_u11_host_base);
-    const bool pure = ScanU11LeafPureRec(rva, 0);
+    const bool pure = ScanU11LeafPureRec(rva, 0, static_cast<uint16_t>(1u << 2));
 
     uint32_t cur = slot.seq.load(std::memory_order_relaxed);
     if ((cur & 1u) == 0u &&
@@ -7603,7 +7443,6 @@ bool IsU11SubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
         return true;
     }
     if (g_u11_if_trig_eval && v3 == g_u11_if_trig_eval) {
-        // CIfTrigger: limit embedded at +0xC0, then children at +0x80/+0x8C, optional else ptr at +0x180
         if (!IsU11SubtreeScopeLocalPure(trig + 0xC0u, depth + 1)) return false;
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
@@ -7617,7 +7456,6 @@ bool IsU11SubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
     }
     if ((g_u11_any_rel_country_eval && v3 == g_u11_any_rel_country_eval) ||
         (g_u11_any_country_eval && v3 == g_u11_any_country_eval)) {
-        // Pure any_relation / any_country: iterates countries pushing child scope; pure iff all children are scope-local pure
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (cnt < 0 || cnt > kU11MaxCbChildren) return false;
@@ -7652,7 +7490,6 @@ bool IsU11SubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
     return IsU11LeafV3ScopeLocalPure(v3);
 }
 
-// 2-bit dependency mask: 0 = global/const, 1 = A_only, 2 = B_only, 3 = R_pair/unknown
 constexpr uint8_t kU11DepNone = 0u;
 constexpr uint8_t kU11DepA    = 1u;
 constexpr uint8_t kU11DepB    = 2u;
@@ -7666,7 +7503,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
     uintptr_t v2 = 0u, v3 = 0u;
     const uint8_t kind = stellaris_sim::InspectTriggerVtable(vt, v2, v3);
 
-    // Safe local CScopeChangeTrigger (`from = { ... }` as B_only, `root/this/prev = { ... }` as A_only)
     if (v2 == g_u11_scope_change_eval) {
         if (scope_pushed) return kU11DepPair;
         const uint8_t* link = *reinterpret_cast<const uint8_t* const*>(trig + 0xC8u);
@@ -7699,7 +7535,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
 
     if (v2 != g_u11_trig_eval_profiled) return kU11DepPair;
 
-    // Boolean combinators (AND / OR / NOT): do not push a new scope, so `NOT = { from = { ... } }` => B_only
     if (kind == 1u || kind == 2u || kind == 3u) {
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
@@ -7712,7 +7547,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
         return dep;
     }
 
-    // CIfTrigger: union of limit (+0xC0), then children (+0x80/+0x8C), and optional else (+0x180)
     if (g_u11_if_trig_eval && v3 == g_u11_if_trig_eval) {
         uint8_t dep = ClassifyU11Subtree(trig + 0xC0u, cur_scope, scope_pushed, depth + 1);
         if (dep == kU11DepPair) return kU11DepPair;
@@ -7730,7 +7564,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
         return dep;
     }
 
-    // Pure any_relation (depends only on cur_scope) & any_country (global/independent of A and B)
     if (g_u11_any_rel_country_eval && v3 == g_u11_any_rel_country_eval) {
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
@@ -7750,7 +7583,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
         return kU11DepNone;
     }
 
-    // Scripted trigger wrapper (does not push scope)
     if (kind == 4u) {
         if (depth >= 8 || trig[0xE8u] != 1u) return kU11DepPair;
         const uint8_t* inner = *reinterpret_cast<const uint8_t* const*>(trig + 0xD0u);
@@ -7759,7 +7591,6 @@ uint8_t ClassifyU11Subtree(const uint8_t* trig, uint8_t cur_scope, bool scope_pu
         return ClassifyU11Subtree(inner, cur_scope, scope_pushed, depth + 1);
     }
 
-    // Pure leaf triggers
     if (g_u11_has_flag_eval && v3 == g_u11_has_flag_eval) {
         return (*reinterpret_cast<const uint64_t*>(trig + 0x248u) == 0ull) ? cur_scope : kU11DepPair;
     }
@@ -7784,7 +7615,6 @@ const U11CbTrigPlan* GetOrBuildU11CbPlan(const uint8_t* root_trig) noexcept {
         }
     }
 
-    // Verify top-level CAndTrigger layout before classifying
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(root_trig);
     uintptr_t v2 = 0u, v3 = 0u;
     const uint8_t kind = stellaris_sim::InspectTriggerVtable(vt, v2, v3);
@@ -7914,7 +7744,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
     const int32_t cb_cnt = *reinterpret_cast<const int32_t*>(cb_db + 0x64u);
     if (cb_cnt <= 0) return;
 
-    // O(1) country_A bit-27 gate (skips entire CB_count * country_count nested loop!)
     const uint8_t* country_a = *reinterpret_cast<const uint8_t* const*>(rbp_frame + 0x38u);
     if (!country_a) return;
     const uint8_t* ctype_a = *reinterpret_cast<const uint8_t* const*>(country_a + 0x2EE8u + g_country_hi_delta);
@@ -7924,7 +7753,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
         return;
     }
 
-    // Pre-filter valid target countries (valid_B) ONCE outside the outer CB loop
     std::vector<const uint8_t*> local_valid_b;
     const bool use_tls_vec = !t_u11_cb_in_use;
     if (use_tls_vec) {
@@ -7942,12 +7770,10 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
 
     auto test_and_push_b = [&](const uint8_t* country_b) noexcept {
         if (!country_b || country_b == null_c || country_b == country_a) return;
-        // Concrete country IsValid check (fast vtable check with fallback)
         const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(country_b + 0x18u);
         if (!g_u11_icf_ret_true_va || *reinterpret_cast<const uintptr_t*>(vt + 8u) != g_u11_icf_ret_true_va) {
             if (!VCallIsValidAt(country_b + 0x18u)) return;
         }
-        // Inline fast-path of 0x07A46C0 (CCountry::GetRelationFlags) bit 3
         const uint32_t b_idx = *reinterpret_cast<const uint32_t*>(country_b + 0x20u) & 0xFFFFFFu;
         uint32_t rel_flags = 0u;
         if (static_cast<int32_t>(b_idx) < a_rel_cnt && a_rel_arr) {
@@ -7986,7 +7812,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
         return;
     }
 
-    // Prepare O(1) dedup set over existing (cb_type, country_b) pairs in [rbp+0x18] (count [rbp+0x24])
     const int32_t  dedup_cnt = *reinterpret_cast<const int32_t*>(rbp_frame + 0x24u);
     const uint8_t* dedup_arr = (dedup_cnt > 0) ? *reinterpret_cast<const uint8_t* const*>(rbp_frame + 0x18u) : nullptr;
     const bool use_hash_dedup = use_tls_vec && (dedup_cnt > 8) && (dedup_cnt < 512) &&
@@ -8016,8 +7841,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
     uint8_t*       out_arr         = *reinterpret_cast<uint8_t**>(rbp_frame + 0x3C8u) + 0x18u;
     uint8_t*       event_scope     = rbp_frame + 0x70u;
 
-    // Pre-check O(1) hashset of existing active CBs in cb_mgr (+0x70 arr stride 0x20, +0x7C cnt)
-    // Verified 0x0076DEF0: entry+0x08 = cb_type_ptr, entry+0x14 = target_country_id
     struct ActiveCbKey {
         const uint8_t* cb_type   = nullptr;
         uint32_t       target_id = 0u;
@@ -8080,7 +7903,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
         const uint8_t* cb_type = cb_arr[i];
         if (has_single_cb && cb_type != single_cb) continue;
 
-        // O(1) disabled CB gate OUTSIDE valid_b (exact match with 0x08AB83E)
         if (!cb_type || cb_type[0x71u] != 0u) continue;
 
         const int32_t        pot_cnt  = *reinterpret_cast<const int32_t*>(cb_type + 0x10Cu);
@@ -8110,7 +7932,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
             if (is_deduped(cb_type, cb_country)) continue;
 
             const uint32_t b_id = *reinterpret_cast<const uint32_t*>(cb_country + 0x20u);
-            // Pre-check AlreadyHasCb in O(1) BEFORE evaluating expensive residual triggers!
             if (active_set_ready) {
                 if (active_cnt > 0 && t_u11_active_cb_set.Contains(cb_type, b_id)) continue;
             } else if (active_cnt > 0 && g_u11_fn_cb_already_has(cb_mgr, cb_type, cb_country) != 0u) {
@@ -8156,7 +7977,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
                 if (g_u11_fn_cb_isvalid(cb_type, event_scope) == 0u) continue;
             }
 
-            // AlreadyHasCb already verified pre-trigger above!
             const int32_t ins_idx = *reinterpret_cast<const int32_t*>(out_arr + 0x14u);
             g_u11_fn_cb_add_new(out_arr,
                                 ins_idx,
@@ -8170,7 +7990,6 @@ void __fastcall RunCbMgrLoop2Fast(uint8_t* rbp_frame) noexcept {
     BumpStatCold4096(g_stat_u11, t_u11_cb_acc);
 }
 
-// Loop-1 CB Entry Validation (0x00BC3B80) + CCountry::HasClaimOn (0x0076E130)
 using FnU11CbEntryIsValid  = uint8_t(__fastcall*)(const uint8_t* cb_entry,
                                                   void* event_scope,
                                                   uint8_t* from_slot_rbp,
@@ -8328,10 +8147,10 @@ uint8_t __fastcall DetourCbEntryIsValid(const uint8_t* cb_entry,
         const int32_t dest_cnt = *reinterpret_cast<const int32_t*>(cb_type + 0x2BCu);
         if (dest_cnt == 0) return 0u;
         if (const U11CbTrigPlan* dest_plan = GetOrBuildU11CbPlan(cb_type + 0x230u)) {
-            const bool keep = EvalU11CbTrigFactored(cb_type + 0x230u, ca_id, cb_id, in_parfor, ep, ep24, event_scope, dest_plan);
+            const bool should_destroy = EvalU11CbTrigFactored(cb_type + 0x230u, ca_id, cb_id, in_parfor, ep, ep24, event_scope, dest_plan);
             thread_local uint32_t t_cb1_acc = 0u;
             BumpStatCold4096(g_stat_u11, t_cb1_acc);
-            return keep ? 0u : 1u;
+            return should_destroy ? 1u : 0u;
         }
     }
     return g_u11_fn_cb_should_destroy(cb_type, event_scope);
@@ -8343,7 +8162,7 @@ struct U11ClaimSummaryEntry {
     uint8_t  any_claim    = 0u;
     uint8_t  has_overflow = 0u;
     uint8_t  pad[2]{};
-    uint64_t bits[16]{}; // 1024-bit claimant bitset for country_idx < 1024
+    uint64_t bits[16]{};
 };
 
 struct U11ClaimTlsCache {
@@ -8374,7 +8193,6 @@ uint8_t __fastcall DetourCountryHasClaimOn(const uint8_t* claim_mgr, const uint8
     const uint8_t* cpool    = *reinterpret_cast<const uint8_t* const*>(g_u11_country_pool_slot);
     const uint8_t* null_c   = *reinterpret_cast<const uint8_t* const*>(g_u11_null_country_slot);
 
-    // 0x0773CE0 requires claimant->IsValid() == true; invalid/null claimant can never have a valid claim
     if (!IsU11CountryValidFast(claimant, null_c)) return 0u;
 
     const uint32_t claimant_id = *reinterpret_cast<const uint32_t*>(claimant + 0x20u);
@@ -8410,8 +8228,7 @@ uint8_t __fastcall DetourCountryHasClaimOn(const uint8_t* claim_mgr, const uint8
                         const uint8_t* ent = c_arr + static_cast<size_t>(k) * 24u;
                         const uint32_t ch  = *reinterpret_cast<const uint32_t*>(ent + 0x08u);
                         const uint8_t* cobj = ResolvePoolHitOnly(cpool, ch, 0x20u);
-                        if (!cobj) continue; // resolves to g_NullCountry (invalid)
-                        // Preserve exact first-match semantics of 0x0962780 on duplicate claimant entries
+                        if (!cobj) continue;
                         bool dup_earlier = false;
                         for (int32_t j = 0; j < k; ++j) {
                             if (*reinterpret_cast<const uint32_t*>(c_arr + static_cast<size_t>(j) * 24u + 0x08u) == ch) {
@@ -8444,7 +8261,6 @@ uint8_t __fastcall DetourCountryHasClaimOn(const uint8_t* claim_mgr, const uint8
         }
     }
 
-    // Fast inlined scan (zero stack CClaim construction, zero per-claim IsValid() vcalls)
     for (int32_t s = 0; s < sys_cnt; ++s) {
         const uint8_t* sys = ResolvePoolHitOnly(gpool, sys_arr[s], 0x08u);
         if (!sys) sys = null_g;
@@ -8457,7 +8273,7 @@ uint8_t __fastcall DetourCountryHasClaimOn(const uint8_t* claim_mgr, const uint8
             const uint8_t* ent = c_arr + static_cast<size_t>(k) * 24u;
             if (*reinterpret_cast<const uint32_t*>(ent + 0x08u) == claimant_id) {
                 if (*reinterpret_cast<const int32_t*>(ent + 0x10u) > 0) return 1u;
-                break; // 0x0962780 breaks on first matching claimant entry
+                break;
             }
         }
     }
@@ -8502,11 +8318,9 @@ void* __fastcall DetourGetSpeciesRights(uint8_t* mgr, const uint8_t* sp, uint8_t
         return mgr + 0x1B0u;
     }
 
-    // Iterative parent walk (replaces up to 6 redundant IsValid() vcalls + double GetParentSpeciesOrSelf + recursion)
     for (int depth = 0; depth < 64; ++depth) {
         const uint32_t flags = *reinterpret_cast<const uint32_t*>(sp + 0x53Cu);
         if ((flags & 1u) == 0u) {
-            // Exact vanilla parity: does NOT write *out_found on this branch!
             return *reinterpret_cast<uint8_t**>(g_u11_null_rights_mgr_slot) + 0x1B0u;
         }
         if ((flags & 8u) == 0u) break;
@@ -8534,8 +8348,6 @@ void* __fastcall DetourGetSpeciesRights(uint8_t* mgr, const uint8_t* sp, uint8_t
     return g_u11_fn_rights_default(mgr, sp);
 }
 
-// Concrete-pool IsValid() devirtualizer: whitelists only single-class pools where live
-// vtable == B0 01 C3, null returns false, and no branch targets [i+9 .. test al, al).
 struct DevirtPoolSpec {
     uintptr_t null_slot;
     uint8_t   gen_off;
@@ -8548,9 +8360,8 @@ __forceinline bool IsVolatileGpr(uint8_t reg) noexcept {
     return (reg == 0u || reg == 1u || reg == 2u || (reg >= 8u && reg <= 11u));
 }
 
-// Decodes `call qword ptr [vtbl_reg + vtbl_off]` (3B or 4B): returns length (3 or 4) if exact match, else 0.
 size_t MatchCallVtblSlot(const uint8_t* p, size_t rem, uint8_t vtbl_reg, uint8_t vtbl_off) noexcept {
-    if (vtbl_reg == 4u || vtbl_reg == 12u) return 0u; // rsp/r12 require SIB
+    if (vtbl_reg == 4u || vtbl_reg == 12u) return 0u;
     if (vtbl_reg < 8u) {
         if (rem < 3u) return 0u;
         if (p[0] == 0xFFu && p[1] == static_cast<uint8_t>(0x50u | vtbl_reg) && p[2] == vtbl_off) {
@@ -8565,7 +8376,6 @@ size_t MatchCallVtblSlot(const uint8_t* p, size_t rem, uint8_t vtbl_reg, uint8_t
     return 0u;
 }
 
-// Decodes `lea rcx, [obj_reg + iface_off]` (4B, or 5B SIB for r12) or `add rcx, iface_off` (4B when obj_reg==1).
 size_t MatchLeaOrAddRcx(const uint8_t* p, size_t rem, uint8_t obj_reg, uint8_t iface_off) noexcept {
     if (obj_reg == 4u) return 0u;
     if (obj_reg == 12u) {
@@ -8579,17 +8389,15 @@ size_t MatchLeaOrAddRcx(const uint8_t* p, size_t rem, uint8_t obj_reg, uint8_t i
         return 4u;
     }
     const uint8_t want_rex = (obj_reg >= 8u) ? 0x49u : 0x48u;
-    const uint8_t want_mrm = static_cast<uint8_t>(0x48u | (obj_reg & 7u)); // mod=01, reg=1(rcx), rm=obj_reg&7
+    const uint8_t want_mrm = static_cast<uint8_t>(0x48u | (obj_reg & 7u));
     if (p[0] == want_rex && p[1] == 0x8Du && p[2] == want_mrm && p[3] == iface_off) {
         return 4u;
     }
     return 0u;
 }
 
-// Decodes `mov rcx, obj_reg` (3B).
 size_t MatchMovRcxReg(const uint8_t* p, size_t rem, uint8_t obj_reg) noexcept {
     if (rem < 3u) return 0u;
-    // 48/49 8B C8..CF (mov rcx, rm) OR 48/4C 89 <reg=obj, rm=1>
     const uint8_t rex_8b = (obj_reg >= 8u) ? 0x49u : 0x48u;
     if (p[0] == rex_8b && p[1] == 0x8Bu && p[2] == static_cast<uint8_t>(0xC8u | (obj_reg & 7u))) {
         return 3u;
@@ -8601,12 +8409,11 @@ size_t MatchMovRcxReg(const uint8_t* p, size_t rem, uint8_t obj_reg) noexcept {
     return 0u;
 }
 
-// Decodes `mov vtbl_reg, [base_reg + disp8]` (or `[base_reg]` when disp8 == 0), including r12 SIB (`49/4D 8B ... 24`).
 // Requires vtbl_reg to be a volatile non-rcx GPR (`{rax, rdx, r8, r9, r10, r11}`).
 size_t MatchLoadVtbl(const uint8_t* p, size_t rem, uint8_t base_reg, uint8_t disp8, uint8_t& out_vtbl) noexcept {
     if (rem < 3u || base_reg == 4u) return 0u;
     const uint8_t rex = p[0];
-    if ((rex & 0xFAu) != 0x48u || p[1] != 0x8Bu) return 0u; // REX.W=1, X=0, R/B allowed
+    if ((rex & 0xFAu) != 0x48u || p[1] != 0x8Bu) return 0u;
     const uint8_t rex_r = (rex & 0x04u) ? 8u : 0u;
     const uint8_t rex_b = (rex & 0x01u) ? 8u : 0u;
     const uint8_t mrm   = p[2];
@@ -8619,7 +8426,7 @@ size_t MatchLoadVtbl(const uint8_t* p, size_t rem, uint8_t base_reg, uint8_t dis
         if (disp8 == 0u) {
             if (mod == 0u) {
                 out_vtbl = dst;
-                return 4u; // e.g. 49 8B 04 24 = mov rax, [r12]
+                return 4u;
             }
             if (mod == 1u && rem >= 5u && p[4] == 0u) {
                 out_vtbl = dst;
@@ -8661,7 +8468,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
     uint8_t vtbl = 0u;
 
     if (iface_off != 0u) {
-        // Shape A1/A3: lea/add rcx, [obj_reg + iface_off]; mov vtbl, [rcx]; call [vtbl + vtbl_off]; test al, al
         if (const size_t l1 = MatchLeaOrAddRcx(tail, rem, obj_reg, iface_off)) {
             if (const size_t l2 = MatchLoadVtbl(tail + l1, rem - l1, 1u, 0u, vtbl)) {
                 if (const size_t l3 = MatchCallVtblSlot(tail + l1 + l2, rem - l1 - l2, vtbl, vtbl_off)) {
@@ -8670,7 +8476,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
                 }
             }
         }
-        // Shape A2/A4: mov vtbl, [obj_reg + iface_off]; lea/add rcx, [obj_reg + iface_off]; call [vtbl + vtbl_off]; test al, al
         if (const size_t l1 = MatchLoadVtbl(tail, rem, obj_reg, iface_off, vtbl)) {
             if (const size_t l2 = MatchLeaOrAddRcx(tail + l1, rem - l1, obj_reg, iface_off)) {
                 if (const size_t l3 = MatchCallVtblSlot(tail + l1 + l2, rem - l1 - l2, vtbl, vtbl_off)) {
@@ -8682,8 +8487,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
         return 0u;
     }
 
-    // iface_off == 0:
-    // Shape B3 (obj_reg == rcx): mov vtbl, [rcx]; call [vtbl + vtbl_off]; test al, al
     if (obj_reg == 1u) {
         if (const size_t l1 = MatchLoadVtbl(tail, rem, 1u, 0u, vtbl)) {
             if (const size_t l2 = MatchCallVtblSlot(tail + l1, rem - l1, vtbl, vtbl_off)) {
@@ -8692,7 +8495,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
             }
         }
     }
-    // Shape B1: mov vtbl, [obj_reg]; mov rcx, obj_reg; call [vtbl + vtbl_off]; test al, al
     if (const size_t l1 = MatchLoadVtbl(tail, rem, obj_reg, 0u, vtbl)) {
         if (const size_t l2 = MatchMovRcxReg(tail + l1, rem - l1, obj_reg)) {
             if (const size_t l3 = MatchCallVtblSlot(tail + l1 + l2, rem - l1 - l2, vtbl, vtbl_off)) {
@@ -8701,7 +8503,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
             }
         }
     }
-    // Shape B2: mov rcx, obj_reg; mov vtbl, [rcx or obj_reg]; call [vtbl + vtbl_off]; test al, al
     if (const size_t l1 = MatchMovRcxReg(tail, rem, obj_reg)) {
         size_t l2 = MatchLoadVtbl(tail + l1, rem - l1, 1u, 0u, vtbl);
         if (!l2) l2 = MatchLoadVtbl(tail + l1, rem - l1, obj_reg, 0u, vtbl);
@@ -8715,7 +8516,6 @@ size_t MatchStrictIsValidTail(const uint8_t* tail,
     return 0u;
 }
 
-// Verifies no other branch inside the enclosing .pdata function targets [merge_addr, merge_addr + tail_len).
 bool VerifyNoIncomingBranchToMerge(uintptr_t site_addr, uintptr_t merge_addr, size_t tail_len) noexcept {
     const uintptr_t lookup_va = site_addr ? site_addr : merge_addr;
     DWORD64 img_base = 0u;
@@ -8726,7 +8526,7 @@ bool VerifyNoIncomingBranchToMerge(uintptr_t site_addr, uintptr_t merge_addr, si
     if (lookup_va < fn_start || merge_addr + tail_len > fn_end) return false;
 
     const size_t fn_len = fn_end - fn_start;
-    if (fn_len > 0x20000u) return false; // sanity cap
+    if (fn_len > 0x20000u) return false;
     const auto* fn_bytes = reinterpret_cast<const uint8_t*>(fn_start);
     const uintptr_t merge_end = merge_addr + tail_len;
 
@@ -8765,7 +8565,7 @@ bool VerifyNullObjReturnsFalse(uintptr_t null_slot,
     if (!null_slot) return false;
     const uint8_t* null_obj = nullptr;
     if (!eng::patch::SafeReadBytes(null_slot, &null_obj, sizeof(null_obj))) return false;
-    if (null_obj == nullptr) return true; // Null singleton not yet constructed; static spec verified.
+    if (null_obj == nullptr) return true;
     uintptr_t vtbl = 0u;
     uintptr_t vfn  = 0u;
     uint8_t   fb[3] = {};
@@ -8778,10 +8578,10 @@ bool VerifyNullObjReturnsFalse(uintptr_t null_slot,
         return false;
     }
     return (fb[2] == 0xC3u) &&
-           ((fb[0] == 0x32u && fb[1] == 0xC0u) || // xor al, al; ret
-            (fb[0] == 0x30u && fb[1] == 0xC0u) || // xor al, al; ret
-            (fb[0] == 0x33u && fb[1] == 0xC0u) || // xor eax, eax; ret
-            (fb[0] == 0xB0u && fb[1] == 0x00u));  // mov al, 0; ret
+           ((fb[0] == 0x32u && fb[1] == 0xC0u) ||
+            (fb[0] == 0x30u && fb[1] == 0xC0u) ||
+            (fb[0] == 0x33u && fb[1] == 0xC0u) ||
+            (fb[0] == 0xB0u && fb[1] == 0x00u));
 }
 
 void InstallGlobalPoolIsValidDevirt(uintptr_t host_base, bool enable_c5_expand) noexcept {
@@ -8866,7 +8666,6 @@ void InstallGlobalPoolIsValidDevirt(uintptr_t host_base, bool enable_c5_expand) 
             if (specs[k].null_slot != loaded_va) continue;
             const DevirtPoolSpec& sp = specs[k];
 
-            // Verify exact preceding `cmp dword ptr [obj_reg + gen_off], reg32` ending at `i`
             bool cmp_ok = false;
             if (code[i - 3u] == 0x39u && (code[i - 2u] & 0xC0u) == 0x40u && code[i - 1u] == sp.gen_off) {
                 const uint8_t cmp_base = code[i - 2u] & 7u;
@@ -8895,18 +8694,17 @@ void InstallGlobalPoolIsValidDevirt(uintptr_t host_base, bool enable_c5_expand) 
 
         if (!VerifyNoIncomingBranchToMerge(site_va, site_va + 9u, tail_len)) continue;
 
-        // Contiguous patch [i..i+9+tail_len): je +11; mov obj,[null]; xor al,al; jmp +2; mov al,1; NOPs.
         const size_t total_patch = 9u + tail_len;
         uint8_t expected[28]{};
         uint8_t patched[28]{};
         std::memcpy(expected, code + i, total_patch);
         std::memcpy(patched,  code + i, total_patch);
         patched[1]  = 0x0Bu;
-        patched[9]  = 0x30u; // xor al, al
+        patched[9]  = 0x30u;
         patched[10] = 0xC0u;
-        patched[11] = 0xEBu; // jmp short +2
+        patched[11] = 0xEBu;
         patched[12] = 0x02u;
-        patched[13] = 0xB0u; // mov al, 1
+        patched[13] = 0xB0u;
         patched[14] = 0x01u;
         for (size_t z = 15u; z < total_patch; ++z) {
             patched[z] = 0x90u;
@@ -8919,17 +8717,15 @@ void InstallGlobalPoolIsValidDevirt(uintptr_t host_base, bool enable_c5_expand) 
         }
     }
 
-    // Dominated redundant r12->IsValid() vcall inside CCountry::UpdateSystemAccessAndStatusCache
-    // At +0x132 (`0x0820262`): `49 8B 04 24 49 8B CC FF 50 08` (dominated by `0x0820219 je` with r12 unchanged).
     if (enable_c5_expand && sigs.rva_sys_access_update) {
         const uintptr_t fn_addr = host_base + sigs.rva_sys_access_update;
         static constexpr uint8_t kSysAccPat[] = {
-            0x3Cu, 0x03u,                         // cmp al, 3
-            0x0Fu, 0x82u, 0, 0, 0, 0,             // jb rel32
-            0x49u, 0x8Bu, 0x04u, 0x24u,           // mov rax, [r12]
-            0x49u, 0x8Bu, 0xCCu,                  // mov rcx, r12
-            0xFFu, 0x50u, 0x08u,                  // call [rax + 8]
-            0x84u, 0xC0u                          // test al, al
+            0x3Cu, 0x03u,
+            0x0Fu, 0x82u, 0, 0, 0, 0,
+            0x49u, 0x8Bu, 0x04u, 0x24u,
+            0x49u, 0x8Bu, 0xCCu,
+            0xFFu, 0x50u, 0x08u,
+            0x84u, 0xC0u
         };
         static constexpr uint8_t kSysAccM[] = {
             1,1, 1,1,0,0,0,0, 1,1,1,1, 1,1,1, 1,1,1, 1,1
@@ -8974,21 +8770,19 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
         }
     }
 
-    // CCasusBelliManager::Update Loop-2 Hoist (0x076F423..0x076F625)
     if (sigs.rva_cb_loop_entry_site && sigs.rva_cb_loop_exit_tgt && sigs.rva_cb_dedup_new_tgt &&
         sigs.rva_cb_potential_fn && sigs.rva_cb_isvalid_fn && sigs.rva_country_get_rel_flags_fn &&
         sigs.rva_gamestate_ptr && sigs.rva_country_pool_ptr && sigs.rva_null_country_ptr) {
-        const uintptr_t site_addr = host_base + sigs.rva_cb_loop_entry_site - 0x1Du; // 0x076F423
-        const uintptr_t exit_addr = host_base + sigs.rva_cb_loop_exit_tgt;           // 0x076F625
-        const uintptr_t new_addr  = host_base + sigs.rva_cb_dedup_new_tgt;           // 0x076F56C
+        const uintptr_t site_addr = host_base + sigs.rva_cb_loop_entry_site - 0x1Du;
+        const uintptr_t exit_addr = host_base + sigs.rva_cb_loop_exit_tgt;
+        const uintptr_t new_addr  = host_base + sigs.rva_cb_dedup_new_tgt;
 
-        // Verify untouched 17B header at 0x076F423 + verify jle target == exit_addr
         static constexpr uint8_t kLoop2Hdr[] = {
             0x45u, 0x33u, 0xEDu,
-            0x44u, 0x89u, 0x6Du, 0x04u,            // mov [rbp+4], r13d
-            0x48u, 0x8Bu, 0x55u, 0x40u,            // mov rdx, [rbp+0x40]
-            0x44u, 0x39u, 0x6Au, 0x64u,            // cmp [rdx+0x64], r13d
-            0x0Fu, 0x8Eu                           // jle rel32
+            0x44u, 0x89u, 0x6Du, 0x04u,
+            0x48u, 0x8Bu, 0x55u, 0x40u,
+            0x44u, 0x39u, 0x6Au, 0x64u,
+            0x0Fu, 0x8Eu
         };
         uint8_t hdr_buf[21]{};
         uintptr_t jle_tgt = 0u;
@@ -8996,7 +8790,6 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
             std::memcmp(hdr_buf, kLoop2Hdr, sizeof(kLoop2Hdr)) == 0 &&
             DecodeRel32Target(site_addr + 15u, 6u, 2u, &jle_tgt) &&
             jle_tgt == exit_addr) {
-            // Decode AlreadyHasCb (0x076DEF0) and AddNewCb (0x0772F70) from untouched 0x076F56C span
             static constexpr uint8_t kHasPat[]  = { 0x48u, 0x8Bu, 0x8Du, 0xB0u, 0x03u, 0x00u, 0x00u, 0xE8u };
             static constexpr uint8_t kHasMask[] = { 1,1,1,1,1,1,1, 1 };
             static constexpr uint8_t kAddPat[]  = { 0x4Cu, 0x8Du, 0x4Du, 0x60u, 0x4Cu, 0x8Du, 0x45u, 0x48u, 0x8Bu, 0x51u, 0x14u, 0xE8u };
@@ -9019,12 +8812,11 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
                 bool is_near = false;
                 uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site_addr, 48u, &is_near));
                 if (stub && is_near) {
-                    // At 0x076F423, rsp % 16 == 0 (8 pushes + sub rsp, 0x388 + 16B-aligned alloca).
                     uint8_t* p = stub;
                     static constexpr uint8_t kCallHead[] = {
-                        0x48u, 0x83u, 0xECu, 0x20u, // sub rsp, 0x20
-                        0x48u, 0x89u, 0xE9u,        // mov rcx, rbp
-                        0x48u, 0xB8u                // mov rax, imm64
+                        0x48u, 0x83u, 0xECu, 0x20u,
+                        0x48u, 0x89u, 0xE9u,
+                        0x48u, 0xB8u
                     };
                     std::memcpy(p, kCallHead, sizeof(kCallHead));
                     p += sizeof(kCallHead);
@@ -9032,8 +8824,8 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
                     std::memcpy(p, &helper_va, 8u);
                     p += 8u;
                     static constexpr uint8_t kCallTail[] = {
-                        0xFFu, 0xD0u,               // call rax
-                        0x48u, 0x83u, 0xC4u, 0x20u  // add rsp, 0x20
+                        0xFFu, 0xD0u,
+                        0x48u, 0x83u, 0xC4u, 0x20u
                     };
                     std::memcpy(p, kCallTail, sizeof(kCallTail));
                     p += sizeof(kCallTail);
@@ -9046,12 +8838,10 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
         }
     }
 
-    // Loop-1 CB Entry IsValid (0x00BC3B80): reuses U11CbTrigPlan + 65536 B-cache + TLS A-cache
     if (sigs.rva_cb_entry_isvalid_fn && sigs.near_cb_entry_isvalid_fn >= 5u &&
         sigs.rva_cb_potential_fn && sigs.rva_cb_isvalid_fn &&
         sigs.rva_country_get_rel_flags_fn && sigs.rva_country_pool_ptr && sigs.rva_null_country_ptr) {
         const uintptr_t fn_addr = host_base + sigs.rva_cb_entry_isvalid_fn;
-        // Decode 0x08ABB30 (ShouldDestroy) from tail `48 8B 4E 08 E8 <rel32> EB 02`
         static constexpr uint8_t kDestPat[]  = { 0x48u, 0x8Bu, 0x4Eu, 0x08u, 0xE8u, 0, 0, 0, 0, 0xEBu, 0x02u };
         static constexpr uint8_t kDestMask[] = { 1,1,1,1, 1, 0,0,0,0, 1,1 };
         const uintptr_t h_dest = FindPatternInSpan(fn_addr + 0x200u, 0x50u, kDestPat, kDestMask, sizeof(kDestPat));
@@ -9072,14 +8862,11 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
         }
     }
 
-    // CCountry::HasClaimOn (0x0076E130): per-epoch target-B claimant bitset + fast inlined scan
     if (sigs.rva_country_has_claim_fn && sigs.near_country_has_claim_fn >= 5u &&
         sigs.rva_country_pool_ptr && sigs.rva_null_country_ptr) {
         const uintptr_t fn_addr = host_base + sigs.rva_country_has_claim_fn;
-        // +0x30: 48 8B 0D <g_GalacticObjPool> 48 85 C9 74 24
         static constexpr uint8_t kGpPat[]  = { 0x48u, 0x8Bu, 0x0Du, 0, 0, 0, 0, 0x48u, 0x85u, 0xC9u, 0x74u };
         static constexpr uint8_t kGpMask[] = { 1,1,1,0,0,0,0, 1,1,1, 1 };
-        // +0x60: 48 8B 0D <g_NullGalacticObj> 4C 8B C6
         static constexpr uint8_t kNgPat[]  = { 0x48u, 0x8Bu, 0x0Du, 0, 0, 0, 0, 0x4Cu, 0x8Bu, 0xC6u };
         static constexpr uint8_t kNgMask[] = { 1,1,1,0,0,0,0, 1,1,1 };
         const uintptr_t h_gp = FindPatternInSpan(fn_addr + 0x20u, 0x30u, kGpPat, kGpMask, sizeof(kGpPat));
@@ -9100,7 +8887,6 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
 
     if (sigs.rva_species_parent_or_self_fn && sigs.near_species_parent_or_self_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_species_parent_or_self_fn;
-        // +0x06: 48 8B 15 <sp_pool>, +0x3F: 48 8B 0D <null_sp>
         static constexpr uint8_t kSpPat[] = { 0x48u, 0x8Bu, 0x15u, 0, 0, 0, 0, 0x48u, 0x8Bu, 0xD9u };
         static constexpr uint8_t kSpM[]   = { 1,1,1,0,0,0,0, 1,1,1 };
         static constexpr uint8_t kNsPat[] = { 0x48u, 0x8Bu, 0x0Du, 0, 0, 0, 0, 0x48u, 0x8Bu, 0x41u, 0x08u };
@@ -9121,19 +8907,14 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
 
     if (sigs.rva_get_species_rights_fn && sigs.near_get_species_rights_fn >= 5u && g_u11_sp_pool_slot) {
         const uintptr_t fn_addr = host_base + sigs.rva_get_species_rights_fn;
-        // +0x54: 48 8B 05 <null_rights_mgr> 48 05 B0 01 00 00
         static constexpr uint8_t kNrPat[]  = { 0x48u, 0x8Bu, 0x05u, 0, 0, 0, 0, 0x48u, 0x05u, 0xB0u, 0x01u, 0x00u, 0x00u };
         static constexpr uint8_t kNrM[]    = { 1,1,1,0,0,0,0, 1,1,1,1,1,1 };
-        // +0xBE: 4C 8B 4B 10 49 8B C9 E8 <owner_sp1>
         static constexpr uint8_t kSp1Pat[] = { 0x4Cu, 0x8Bu, 0x4Bu, 0x10u, 0x49u, 0x8Bu, 0xC9u, 0xE8u };
         static constexpr uint8_t kSp1M[]   = { 1,1,1,1, 1,1,1, 1 };
-        // +0xD8: 49 8B C9 E8 <owner_sp2> 48 3B F8
         static constexpr uint8_t kSp2Pat[] = { 0x49u, 0x8Bu, 0xC9u, 0xE8u, 0, 0, 0, 0, 0x48u, 0x3Bu, 0xF8u };
         static constexpr uint8_t kSp2M[]   = { 1,1,1, 1, 0,0,0,0, 1,1,1 };
-        // +0xF1: 48 8B D7 48 8B CB E8 <rights_find> 48 85 C0
         static constexpr uint8_t kFndPat[] = { 0x48u, 0x8Bu, 0xD7u, 0x48u, 0x8Bu, 0xCBu, 0xE8u, 0, 0, 0, 0, 0x48u, 0x85u, 0xC0u };
         static constexpr uint8_t kFndM[]   = { 1,1,1, 1,1,1, 1, 0,0,0,0, 1,1,1 };
-        // +0x109: C6 06 00 48 8B CB E8 <rights_default>
         static constexpr uint8_t kDefPat[] = { 0xC6u, 0x06u, 0x00u, 0x48u, 0x8Bu, 0xCBu, 0xE8u };
         static constexpr uint8_t kDefM[]   = { 1,1,1, 1,1,1, 1 };
 
@@ -9163,12 +8944,9 @@ void InstallU11(uintptr_t host_base, bool enable_c5_expand) noexcept {
         }
     }
 
-    // Global In-Place 6B Concrete-Pool IsValid() Devirtualizer
     InstallGlobalPoolIsValidDevirt(host_base, enable_c5_expand);
 }
 
-// CStrategicResource::IsVisibleToCountry (0x009B3A60)
-// 256-slot TLS L1 + 2-bank lock-free atomic 2-bit L2 (1024 country slots x 64 res)
 using FnResIsVisible = uint8_t(__fastcall*)(const uint8_t* res, uint32_t country_id);
 FnResIsVisible g_orig_res_is_visible = nullptr;
 
@@ -9197,12 +8975,12 @@ struct C2TlsL1 {
 };
 
 struct C2L2Slot {
-    static constexpr uint32_t kWordCount = 8u; // 256 resources x 2 bits (supports vanilla + overhaul mods)
+    static constexpr uint32_t kWordCount = 8u;
     static constexpr uint32_t kMaxResId  = kWordCount * 32u;
-    std::atomic<uint64_t> ep_state{0ull}; // 0=empty, odd=claiming/clearing, even=(ep63<<1) ready
-    std::atomic<uint32_t> slot_cid{0u};   // exact country_id generation tag
+    std::atomic<uint64_t> ep_state{0ull};
+    std::atomic<uint32_t> slot_cid{0u};
     uint32_t              pad = 0u;
-    std::atomic<uint64_t> words[kWordCount]{}; // 256 resources x 2 bits: 00=miss, 10=false, 11=true
+    std::atomic<uint64_t> words[kWordCount]{};
 };
 
 constexpr uint32_t kC2MaxCountrySlots = 1024u;
@@ -9311,7 +9089,6 @@ void InstallC2(uintptr_t host_base) noexcept {
     if (!sigs.rva_res_is_visible_fn || sigs.near_res_is_visible_fn < 5u) return;
 
     const uintptr_t fn_addr = host_base + sigs.rva_res_is_visible_fn;
-    // Verify `movsxd rax, dword ptr [r14 + 8]` (`49 63 46 08`) for res_id at +0x08
     static constexpr uint8_t kResIdPat[]  = { 0x49u, 0x63u, 0x46u, 0x08u };
     static constexpr uint8_t kResIdMask[] = { 1u, 1u, 1u, 1u };
     if (!FindPatternInSpan(fn_addr + 0x80u, 0x80u, kResIdPat, kResIdMask, sizeof(kResIdPat))) {
@@ -9326,8 +9103,6 @@ void InstallC2(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_res_is_visible));
 }
 
-// CEconResourceTable Reset / AddInPlace / CEconUnitNet CalcNet
-// (0x00BD8390, 0x00BDAE90, 0x00BD98C0) — Baseline SSE2 + memset
 static_assert(sizeof(EconFlatI64Arr) == 0x10u, "EconFlatI64Arr size mismatch");
 static_assert(offsetof(EconFlatI64Arr, count) == 0x0Cu, "EconFlatI64Arr count offset mismatch");
 static_assert(sizeof(EconSubEntry) == 0x20u, "EconSubEntry stride mismatch");
@@ -9457,7 +9232,6 @@ __forceinline void EconTblAddCore(uint8_t* dst, const uint8_t* src) noexcept {
 }
 
 __forceinline void EconUnitNetCore(uint8_t* unit) noexcept {
-    // Layout: income (+0x00), upkeep (+0x38), balance (+0x70)
     const auto* i_tot = *reinterpret_cast<const EconFlatI64Arr* const*>(unit + 0x00u);
     const auto* u_tot = *reinterpret_cast<const EconFlatI64Arr* const*>(unit + 0x38u);
     const auto* b_tot = *reinterpret_cast<const EconFlatI64Arr* const*>(unit + 0x70u);
@@ -9541,8 +9315,6 @@ void __fastcall DetourEconUnitClear(uint8_t* self) noexcept {
         g_orig_econ_unit_clear(self);
         return;
     }
-    // Verified 0x00BD89F0: resets 9 CEconResourceTable members at {0x08,0x40,0x78, 0x110,0x148,0x180, 0x218,0x250,0x288},
-    // 3x helper 0x00BD9820 (+0x08, +0x110, +0x218 each zeroing +0xE8/+0xC8/+0xA8), plus +0x320 and +0x340!
     static constexpr size_t kTblOffs[9] = {
         0x78u, 0x40u, 0x08u, 0x180u, 0x148u, 0x110u, 0x288u, 0x250u, 0x218u
     };
@@ -9622,7 +9394,6 @@ void InstallC7(uintptr_t host_base) noexcept {
         }
     }
 
-    // CEconUnit::Clear (0x00BD89F0) batched 9-table reset (eliminates 9x trampoline hops!)
     if (sigs.rva_econ_unit_clear_fn && sigs.near_econ_unit_clear_fn >= 5u) {
         HookFn("C7.EconUnitClearBatched",
                host_base,
@@ -9633,8 +9404,6 @@ void InstallC7(uintptr_t host_base) noexcept {
     }
 }
 
-// CSensorData::UpdateSurveyedSystems (0x00BE2440)
-// Per-epoch 2-bank flat SysSurveyMeta + PlanetSysMap cache during ParFor
 using FnUpdSurveyedSys    = void(__fastcall*)(uint8_t* sensor_data, void* unused_rdx, const uint8_t* sys_id_arr);
 using FnResolveSurveyObj  = const uint8_t*(__fastcall*)(int32_t obj_type, uint32_t obj_id);
 
@@ -9658,7 +9427,7 @@ struct C8SysMeta {
 
 struct C8PlanetMeta {
     uint32_t full_id       = 0xFFFFFFFFu;
-    uint32_t sys_idx_valid = 0u; // bit 31 = fast valid sys_idx in low 24b; bit 30 = exotic vtable fallback
+    uint32_t sys_idx_valid = 0u;
 };
 
 struct C8EpochSnap {
@@ -9682,7 +9451,6 @@ bool VerifyPlanetGetSysVtbl(uintptr_t vtbl_ptr) noexcept {
 
     uint8_t code[16]{};
     if (!eng::patch::SafeReadBytes(fn_va, code, sizeof(code))) return false;
-    // Exact match for `0x002C8D60`: `48 8B 15 <g_GalObjPool> 48 85 D2 74 2A 44 8B 41 30`
     if (code[0] != 0x48u || code[1] != 0x8Bu || code[2] != 0x15u ||
         code[7] != 0x48u || code[8] != 0x85u || code[9] != 0xD2u ||
         code[10] != 0x74u || code[11] != 0x2Au ||
@@ -9717,7 +9485,12 @@ void BuildC8EpochSnap(C8EpochSnap& snap, uint64_t ep64) noexcept {
 
     const uint32_t sys_cap = gal_pool ? *reinterpret_cast<const uint32_t*>(gal_pool + 0x20u) : 0u;
     snap.sys_cap = sys_cap;
-    snap.sys_meta.resize(sys_cap);
+    try {
+        snap.sys_meta.resize(sys_cap);
+    } catch (...) {
+        ReleaseSRWLockExclusive(&snap.rw_lock);
+        return;
+    }
     if (sys_cap > 0u) {
         const uint8_t* sys_tbl = *reinterpret_cast<const uint8_t* const*>(gal_pool + 0x18u);
         for (uint32_t i = 0u; i < sys_cap; ++i) {
@@ -9744,7 +9517,12 @@ void BuildC8EpochSnap(C8EpochSnap& snap, uint64_t ep64) noexcept {
 
     const uint32_t pl_cap = planet_pool ? *reinterpret_cast<const uint32_t*>(planet_pool + 0x20u) : 0u;
     snap.planet_cap = pl_cap;
-    snap.planet_map.resize(pl_cap);
+    try {
+        snap.planet_map.resize(pl_cap);
+    } catch (...) {
+        ReleaseSRWLockExclusive(&snap.rw_lock);
+        return;
+    }
     if (pl_cap > 0u) {
         const uint8_t* pl_tbl = *reinterpret_cast<const uint8_t* const*>(planet_pool + 0x18u);
         for (uint32_t i = 0u; i < pl_cap; ++i) {
@@ -9762,7 +9540,7 @@ void BuildC8EpochSnap(C8EpochSnap& snap, uint64_t ep64) noexcept {
                         pm.sys_idx_valid = 0u;
                     }
                 } else {
-                    pm.sys_idx_valid = 0x40000000u; // Exotic vtable -> inline fallback
+                    pm.sys_idx_valid = 0x40000000u;
                 }
             }
             snap.planet_map[i] = pm;
@@ -9861,7 +9639,6 @@ void __fastcall DetourUpdateSurveyedSystems(uint8_t* sensor_data,
     const uint32_t      scap       = snap.sys_cap;
     const uint8_t*      null_owner = snap.null_sys_owner;
 
-    // Loop 1: Mark owned systems as surveyed using flat SysSurveyMeta
     for (int32_t i = 0; i < sys_cnt; ++i) {
         const uint32_t sys_h = sys_ids[i];
         const uint32_t idx   = sys_h & 0xFFFFFFu;
@@ -9871,7 +9648,6 @@ void __fastcall DetourUpdateSurveyedSystems(uint8_t* sensor_data,
         }
     }
 
-    // Loop 2: Count surveyed objects per system using O(1) PlanetSysMap (inline fallback for type != 0)
     const int32_t num_sys = *reinterpret_cast<const int32_t*>(sensor_data + 0x24u);
     uint8_t stack_counts[8192];
     std::vector<uint8_t> heap_counts;
@@ -9953,7 +9729,6 @@ void InstallC8(uintptr_t host_base) noexcept {
         return;
     }
 
-    // Decode g_PlanetPool and g_NullPlanet from type == 0 branch inside 0x00F787C0
     static constexpr uint8_t kJePat[] = { 0x85u, 0xC9u, 0x0Fu, 0x84u };
     static constexpr uint8_t kJeM[]   = { 1,1, 1,1 };
     const uintptr_t h_je = FindPatternInSpan(res_fn_va, 0x10u, kJePat, kJeM, sizeof(kJePat));
@@ -9981,8 +9756,6 @@ void InstallC8(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_upd_surveyed_sys));
 }
 
-// TickTimedModifiers (0x008846F0)
-// Hoist data/count + prefetch + skip 0x0074E3D0 when zero modifiers expire
 using FnTickTimedMods    = uint8_t(__fastcall*)(uint8_t* arr);
 using FnEraseTimedRange  = int32_t(__fastcall*)(uint8_t* arr, int32_t first_idx, int32_t last_idx);
 
@@ -10029,7 +9802,6 @@ uint8_t __fastcall DetourTickTimedModifiers(uint8_t* arr) noexcept {
         return 0u;
     }
 
-    // Exact vanilla compaction loop from first_exp + 1 .. count - 1
     int32_t write_idx = first_exp;
     for (int32_t r = first_exp + 1; r < count; ++r) {
         if (r + 4 < count) {
@@ -10072,7 +9844,6 @@ void InstallC9a(uintptr_t host_base) noexcept {
     uintptr_t erase_va = 0u;
     if (!h_er || !DecodeCallE8Target(h_er + 5u, &erase_va)) return;
 
-    // Verify zero-side-effect early return when last <= first inside 0x0074E3D0
     static constexpr uint8_t kZeroPat[] = { 0x45u, 0x2Bu, 0xF3u, 0x45u, 0x85u, 0xF6u, 0x7Fu, 0x0Eu, 0x33u, 0xC0u };
     static constexpr uint8_t kZeroM[]   = { 1,1,1, 1,1,1, 1,1, 1,1 };
     if (!FindPatternInSpan(erase_va + 0x08u, 0x20u, kZeroPat, kZeroM, sizeof(kZeroPat))) return;
@@ -10086,8 +9857,6 @@ void InstallC9a(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_tick_timed_mods));
 }
 
-// CTechnology::GetModifier (0x0085B3F0)
-// Unconditional O(1) swap_count == 0 fast path + 64-slot TLS cache for swaps
 using FnTechGetMod = const uint8_t*(__fastcall*)(const uint8_t* tech, const uint8_t* country);
 FnTechGetMod g_orig_tech_get_mod = nullptr;
 
@@ -10160,8 +9929,6 @@ void InstallC9b(uintptr_t host_base) noexcept {
            reinterpret_cast<void**>(&g_orig_tech_get_mod));
 }
 
-// CBorderTexture::AddSystem (0x00AA4710)
-// Row-major baseline-SSE2 4-pixel fast-skip Voronoi rasterizer
 using FnBorderAddSys    = void(__fastcall*)(uint8_t* tex, const uint8_t* gal_obj, uint8_t force_repaint);
 using FnBorderIntelUpd  = void(__fastcall*)(uint8_t* country);
 using FnC9cU32Insert    = void(__fastcall*)(uint8_t* arr, int32_t insert_idx, const uint32_t* val_ptr);
@@ -10181,6 +9948,9 @@ struct VoronoiRleSpan {
 };
 
 struct VoronoiSysRle {
+    uint32_t                    sys_id  = 0u;
+    C9cBBox                     bb{};
+    uint64_t                    grid_fp = 0u;
     std::vector<VoronoiRleSpan> spans;
 };
 
@@ -10189,6 +9959,7 @@ struct VoronoiRleTable {
     int32_t                                        width     = 0;
     uint32_t                                       sys_cnt   = 0u;
     uint32_t                                       reset_gen = 0u;
+    uint64_t                                       tbl_fp    = 0u;
     std::unique_ptr<std::atomic<const VoronoiSysRle*>[]> sys_rles;
 };
 
@@ -10219,59 +9990,103 @@ const VoronoiSysRle* GetOrBuildVoronoiSysRle(const uint32_t* grid,
                                              const C9cBBox& bb) noexcept {
     if (!grid || width <= 0 || sys_idx >= sys_cnt || sys_cnt > 65536u) return nullptr;
     const uint32_t rgen = g_u11_cb_reset_gen.load(std::memory_order_acquire);
+    uint64_t tbl_fp = MixHash64(static_cast<uint64_t>(grid[0]) | (static_cast<uint64_t>(grid[width - 1]) << 32u));
+    if (g_c9c_voronoi_bboxes_ptr && *g_c9c_voronoi_bboxes_ptr && sys_cnt > 0u) {
+        const C9cBBox& b0 = (*g_c9c_voronoi_bboxes_ptr)[0];
+        const C9cBBox& b1 = (*g_c9c_voronoi_bboxes_ptr)[sys_cnt - 1u];
+        tbl_fp ^= MixHash64((static_cast<uint64_t>(static_cast<uint32_t>(b0.min_x)) << 32u) | static_cast<uint32_t>(b0.max_y));
+        tbl_fp ^= MixHash64((static_cast<uint64_t>(static_cast<uint32_t>(b1.max_x)) << 32u) | static_cast<uint32_t>(b1.min_y)) * 0xBF58476D1CE4E5B9ULL;
+    }
+
     const VoronoiRleTable* tbl = g_voronoi_rle_tbl.load(std::memory_order_acquire);
-    if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen) {
+    if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
         if (g_voronoi_rle_lock.exchange(1u, std::memory_order_acquire) != 0u) return nullptr;
         tbl = g_voronoi_rle_tbl.load(std::memory_order_relaxed);
-        if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen) {
-            auto nt = std::make_unique<VoronoiRleTable>();
-            nt->grid_ptr  = grid;
-            nt->width     = width;
-            nt->sys_cnt   = sys_cnt;
-            nt->reset_gen = rgen;
-            nt->sys_rles  = std::make_unique<std::atomic<const VoronoiSysRle*>[]>(sys_cnt);
-            for (uint32_t i = 0u; i < sys_cnt; ++i) {
-                nt->sys_rles[i].store(nullptr, std::memory_order_relaxed);
+        if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
+            try {
+                auto nt = std::make_unique<VoronoiRleTable>();
+                nt->grid_ptr  = grid;
+                nt->width     = width;
+                nt->sys_cnt   = sys_cnt;
+                nt->reset_gen = rgen;
+                nt->tbl_fp    = tbl_fp;
+                nt->sys_rles  = std::make_unique<std::atomic<const VoronoiSysRle*>[]>(sys_cnt);
+                for (uint32_t i = 0u; i < sys_cnt; ++i) {
+                    nt->sys_rles[i].store(nullptr, std::memory_order_relaxed);
+                }
+                const VoronoiRleTable* pub = nt.get();
+                g_voronoi_rle_retired_tbls.push_back(std::move(nt));
+                g_voronoi_rle_tbl.store(pub, std::memory_order_release);
+                tbl = pub;
+            } catch (...) {
+                g_voronoi_rle_lock.store(0u, std::memory_order_release);
+                return nullptr;
             }
-            const VoronoiRleTable* pub = nt.get();
-            g_voronoi_rle_retired_tbls.push_back(std::move(nt));
-            g_voronoi_rle_tbl.store(pub, std::memory_order_release);
-            tbl = pub;
         }
         g_voronoi_rle_lock.store(0u, std::memory_order_release);
     }
 
-    const VoronoiSysRle* rle = tbl->sys_rles[sys_idx].load(std::memory_order_acquire);
-    if (rle) return rle;
+    uint64_t cur_gfp = 0ULL;
+    if (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y && bb.min_x >= 0 && bb.min_y >= 0) {
+        const int32_t mx = bb.min_x + ((bb.max_x - bb.min_x) >> 1);
+        const int32_t my = bb.min_y + ((bb.max_y - bb.min_y) >> 1);
+        const uint64_t r0 = static_cast<uint64_t>(static_cast<int64_t>(bb.min_y) * width);
+        const uint64_t r1 = static_cast<uint64_t>(static_cast<int64_t>(my) * width);
+        const uint64_t r2 = static_cast<uint64_t>(static_cast<int64_t>(bb.max_y) * width);
+        cur_gfp = MixHash64(static_cast<uint64_t>(grid[r0 + bb.min_x]) | (static_cast<uint64_t>(grid[r0 + bb.max_x]) << 32u));
+        cur_gfp ^= MixHash64(static_cast<uint64_t>(grid[r2 + bb.min_x]) | (static_cast<uint64_t>(grid[r2 + bb.max_x]) << 32u)) * 0x9E3779B97F4A7C15ULL;
+        cur_gfp ^= MixHash64(static_cast<uint64_t>(grid[r1 + mx]) ^ (static_cast<uint64_t>(grid[r1 + bb.min_x]) << 32u));
+    }
 
-    auto built = std::make_unique<VoronoiSysRle>();
-    if (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y) {
-        built->spans.reserve(static_cast<size_t>(bb.max_y - bb.min_y + 1));
-        for (int32_t y = bb.min_y; y <= bb.max_y; ++y) {
-            const uint32_t row_off = static_cast<uint32_t>(static_cast<int64_t>(y) * static_cast<int64_t>(width));
-            const uint32_t* g_row  = grid + row_off;
-            int32_t x = bb.min_x;
-            while (x <= bb.max_x) {
-                if (g_row[x] != sys_id) { ++x; continue; }
-                const int32_t start = x;
-                ++x;
-                while (x <= bb.max_x && g_row[x] == sys_id && (x - start) < 65535) ++x;
-                built->spans.push_back(VoronoiRleSpan{
-                    row_off + static_cast<uint32_t>(start),
-                    static_cast<uint16_t>(x - start),
-                    0u
-                });
+    auto rle_matches = [&](const VoronoiSysRle* r) noexcept -> bool {
+        return r && r->sys_id == sys_id && r->grid_fp == cur_gfp &&
+               r->bb.min_x == bb.min_x && r->bb.min_y == bb.min_y &&
+               r->bb.max_x == bb.max_x && r->bb.max_y == bb.max_y;
+    };
+
+    const VoronoiSysRle* rle = tbl->sys_rles[sys_idx].load(std::memory_order_acquire);
+    if (rle_matches(rle)) return rle;
+
+    std::unique_ptr<VoronoiSysRle> built;
+    try {
+        built = std::make_unique<VoronoiSysRle>();
+        built->sys_id  = sys_id;
+        built->bb      = bb;
+        built->grid_fp = cur_gfp;
+        if (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y) {
+            built->spans.reserve(static_cast<size_t>(bb.max_y - bb.min_y + 1));
+            for (int32_t y = bb.min_y; y <= bb.max_y; ++y) {
+                const uint32_t row_off = static_cast<uint32_t>(static_cast<int64_t>(y) * static_cast<int64_t>(width));
+                const uint32_t* g_row  = grid + row_off;
+                int32_t x = bb.min_x;
+                while (x <= bb.max_x) {
+                    if (g_row[x] != sys_id) { ++x; continue; }
+                    const int32_t start = x;
+                    ++x;
+                    while (x <= bb.max_x && g_row[x] == sys_id && (x - start) < 65535) ++x;
+                    built->spans.push_back(VoronoiRleSpan{
+                        row_off + static_cast<uint32_t>(start),
+                        static_cast<uint16_t>(x - start),
+                        0u
+                    });
+                }
             }
         }
+    } catch (...) {
+        return nullptr;
     }
 
     while (g_voronoi_rle_lock.exchange(1u, std::memory_order_acquire) != 0u) _mm_pause();
     const VoronoiSysRle* existing = tbl->sys_rles[sys_idx].load(std::memory_order_relaxed);
-    if (!existing) {
-        const VoronoiSysRle* pub = built.get();
-        g_voronoi_rle_retired_sys.push_back(std::move(built));
-        tbl->sys_rles[sys_idx].store(pub, std::memory_order_release);
-        existing = pub;
+    if (!rle_matches(existing)) {
+        try {
+            const VoronoiSysRle* pub = built.get();
+            g_voronoi_rle_retired_sys.push_back(std::move(built));
+            tbl->sys_rles[sys_idx].store(pub, std::memory_order_release);
+            existing = pub;
+        } catch (...) {
+            existing = nullptr;
+        }
     }
     g_voronoi_rle_lock.store(0u, std::memory_order_release);
     return existing;
@@ -10351,14 +10166,12 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
     uint8_t*        pix   = *reinterpret_cast<uint8_t**>(tex + 0x10u);
     const int32_t   width = *reinterpret_cast<const int32_t*>(tex + 0x20u);
 
-    // Loop 1: Static per-system Voronoi RLE spans (zero grid[] reads on repeat rasterization!)
     if (const VoronoiSysRle* rle = GetOrBuildVoronoiSysRle(grid, width, grid_sys_cnt, sys_idx, sys_id, bb)) {
         RasterizeVoronoiRleSse2(pix, *rle);
     } else {
         BorderRasterRowMajorForTest(grid, pix, width, bb.min_x, bb.min_y, bb.max_x, bb.max_y, sys_id);
     }
 
-    // Dirty rect & system counter update (exact match with 0x00AA4855..0x00AA48B7)
     ++(*reinterpret_cast<int32_t*>(tex + 0x30u));
     int32_t& rx = *reinterpret_cast<int32_t*>(tex + 0x34u);
     int32_t& ry = *reinterpret_cast<int32_t*>(tex + 0x38u);
@@ -10382,7 +10195,6 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
         rh = (bb.min_y - ry) + dy;
     }
 
-    // Loop 2: Galactic core / surrounded hole fill (exact match with 0x00AA48B8..0x00AA49EB)
     if (*reinterpret_cast<const uint8_t*>(tex + 0x60u) == 0u) {
         const int32_t core_cnt = *g_c9c_core_sys_cnt_ptr;
         if (core_cnt > 0) {
@@ -10423,7 +10235,6 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
     BumpStatCold4096(g_stat_c9, t_c9c_acc);
 }
 
-// Border intel system-add loop (0x00810DF0): 128B stack bitset + SSE2 16B/iter -> 99.9% skip!
 void __fastcall DetourBorderIntelUpd(uint8_t* country) noexcept {
     if (!country || !g_c9c_galobj_db_slot || !g_c9c_null_galobj_slot) {
         g_orig_border_intel_upd(country);
@@ -10453,13 +10264,17 @@ void __fastcall DetourBorderIntelUpd(uint8_t* country) noexcept {
         return null_g;
     };
 
-    // Build present bitset in ONE sequential pass over tex->arr[0..cnt-1] (128B stack for <= 1024 systems)
     uint64_t stack_bits[16]{};
     std::vector<uint64_t> heap_bits;
     uint64_t* bits = stack_bits;
     const uint32_t n_words = (un + 63u) >> 6u;
     if (n_words > 16u) {
-        heap_bits.assign(n_words, 0ULL);
+        try {
+            heap_bits.assign(n_words, 0ULL);
+        } catch (...) {
+            g_orig_border_intel_upd(country);
+            return;
+        }
         bits = heap_bits.data();
     }
 
@@ -10470,19 +10285,14 @@ void __fastcall DetourBorderIntelUpd(uint8_t* country) noexcept {
             const uint32_t sid = tex_arr[k];
             const uint32_t idx = sid & 0xFFFFFFu;
             if (idx < un) {
-                if (sid == idx) {
+                const uint8_t* g = resolve_gal(idx);
+                if (*reinterpret_cast<const uint32_t*>(g + 0x08u) == sid) {
                     bits[idx >> 6u] |= (1ULL << (idx & 63u));
-                } else {
-                    const uint8_t* g = resolve_gal(idx);
-                    if (*reinterpret_cast<const uint32_t*>(g + 0x08u) == sid) {
-                        bits[idx >> 6u] |= (1ULL << (idx & 63u));
-                    }
                 }
             }
         }
     }
 
-    // Scan intel[0..n-1] with baseline SSE2 16 bytes/iter: call AddSystem ONLY when intel[i] >= 1 && bit == 0!
     const __m128i v_zero = _mm_setzero_si128();
     uint32_t i = 0u;
     for (; i + 16u <= un; i += 16u) {
@@ -10606,8 +10416,6 @@ void InstallC9c(uintptr_t host_base) noexcept {
     }
 }
 
-// CFleet::GetFlagshipDesign (0x00D79490)
-// Direct ShipPool lookup + devirtualized CShip::IsValid() (+0x20)
 using FnFleetFlagshipDes = void*(__fastcall*)(const uint8_t* fleet);
 
 FnFleetFlagshipDes g_orig_fleet_flagship_des = nullptr;
@@ -10787,7 +10595,6 @@ uint16_t RunSectorBfsFast(const uint8_t* start_sys,
     size_t head = 0u;
     while (head < t_secbfs_scratch.queue.size()) {
         const SectorBfsQueueItem cur = t_secbfs_scratch.queue[head++];
-        // Vanilla expands nodes while cur.dist <= max_hops (so goal at max_hops+1 returns max_hops+1).
         if (cur.dist > max_hops) continue;
 
         const int32_t  edge_cnt = *reinterpret_cast<const int32_t*>(cur.sys + 0x65Cu);
@@ -10860,7 +10667,6 @@ uint16_t __fastcall DetourSectorBfsFree(const uint8_t* start_sys,
                                    g_orig_sector_bfs_free);
 }
 
-// Galaxy Dijkstra (0x0083E140 / 0x0083EC10): TLS scratch preserving 32B node layout for 0x0849D70.
 struct GDijkNode32 {
     const uint8_t* sys_ptr    = nullptr;
     GDijkNode32*   parent_ptr = nullptr;
@@ -10873,7 +10679,7 @@ static_assert(sizeof(GDijkNode32) == 32u, "GDijkNode32 must match vanilla 32B no
 struct GDijkMeta {
     uint32_t gen   = 0u;
     uint16_t depth = 0u;
-    uint8_t  state = 0u; // 0=unvisited, 1=open, 2=closed
+    uint8_t  state = 0u;
     uint8_t  pad   = 0u;
 };
 
@@ -11077,7 +10883,6 @@ void* RunGalaxyDijkstraFast(void* out_16b,
             const uint8_t nb_st = (nb_meta.gen == gen) ? nb_meta.state : 0u;
             if (nb_st == 2u) continue;
 
-            // Fast inline filter: 0x084A3E0 returns 0 immediately when (e < num_hl && cur_sys != nb_sys)
             if (e >= num_hl || cur_sys == nb_sys) {
                 const int32_t fres = g_gdijk_fn_edge_filter(cur_node, nb_sys, e, filter_ctx);
                 if (fres == 1) continue;
@@ -11151,7 +10956,6 @@ void* __fastcall DetourGalaxyDijkstraU(void* out_16b,
                                         arg6_recon, arg7_recon, g_orig_galaxy_dijkstra_u);
 }
 
-// Colony species collection (0x007C8C80) & Planet BestHab (0x00B25A90) TLS ParFor memos.
 using FnCollectColSpecies   = int32_t(__fastcall*)(const uint8_t* country, int32_t buf_cap, const uint8_t** out_buf);
 using FnCollectOwnedColSp   = int32_t(__fastcall*)(const uint8_t* country, int32_t buf_cap, const uint8_t** out_buf, uint8_t flag);
 using FnCanColonizeRule     = uint8_t(__fastcall*)(const uint8_t* game_rules, const uint8_t* country, const uint8_t* sp, uint8_t flag);
@@ -11261,7 +11065,6 @@ int64_t* __fastcall DetourPlanetBestHab(int64_t* out_hab,
         return g_orig_planet_best_hab(out_hab, country, planet, planet_class, out_best_species, include_non_owned);
     }
 
-    // Hoist planet_class->IsValid() outside the species loop
     const uint8_t* eff_pc = VCallIsValidAt(planet_class)
         ? planet_class
         : *reinterpret_cast<const uint8_t* const*>(planet + 0x128u);
@@ -11315,9 +11118,21 @@ int64_t* __fastcall DetourPlanetBestHab(int64_t* out_hab,
             if (ColSpMemoSlot* tbl = t_col_sp_owned_memo.Ensure()) {
                 ColSpMemoSlot& ce = tbl[static_cast<uint32_t>(MixHash64(cid)) & ColSpTlsMemo::kMask];
                 if (ce.epoch == ep && ce.country_id == cid && ce.buf_cap == sp_cap) {
-                    sp_cnt        = static_cast<int32_t>(ce.items.size());
-                    sp_ptr        = sp_cnt > 0 ? ce.items.data() : nullptr;
-                    got_from_memo = true;
+                    const size_t n_copy = ce.items.size();
+                    if (n_copy == 0u) {
+                        sp_cnt        = 0;
+                        sp_ptr        = nullptr;
+                        got_from_memo = true;
+                    } else {
+                        try {
+                            sp_buf.assign(ce.items.begin(), ce.items.end());
+                            sp_cnt        = static_cast<int32_t>(n_copy);
+                            sp_ptr        = sp_buf.data();
+                            got_from_memo = true;
+                        } catch (...) {
+                            got_from_memo = false;
+                        }
+                    }
                 }
             }
         }
@@ -11401,13 +11216,11 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
         sigs.rva_sector_bfs_exact_fn && sigs.near_sector_bfs_exact_fn >= 5u &&
         sigs.rva_sector_bfs_free_fn && sigs.near_sector_bfs_free_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_sector_bfs_exact_fn;
-        // +0x34: 4C 8B 25 <g_GalacticObjPool> 45 8B 4C 24 24
         static constexpr uint8_t kDbPat[]  = { 0x4Cu, 0x8Bu, 0x25u, 0,0,0,0, 0x45u, 0x8Bu, 0x4Cu, 0x24u, 0x24u };
         static constexpr uint8_t kDbMask[] = { 1,1,1, 0,0,0,0, 1,1,1,1,1 };
         const uintptr_t h_db = FindPatternInSpan(fn_addr + 0x20u, 0x30u, kDbPat, kDbMask, sizeof(kDbPat));
         uintptr_t null_gal_va = g_u11_null_galobj_slot;
         if (!null_gal_va) {
-            // Fallback: decode g_NullGalacticObj from SectorBfsExact body (`48 8B 05/0D/15/1D/35 <disp>` after cmp [r+8], edx)
             static constexpr uint8_t kNgPat[]  = { 0x39u, 0x42u, 0x08u, 0x74u, 0x07u, 0x48u, 0x8Bu, 0x15u };
             static constexpr uint8_t kNgMask[] = { 1,1,1, 1,1, 1,1,1 };
             const uintptr_t h_ng = FindPatternInSpan(fn_addr + 0x500u, 0x220u, kNgPat, kNgMask, sizeof(kNgPat));
@@ -11435,19 +11248,14 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
         sigs.rva_galaxy_dijkstra_u_fn && sigs.near_galaxy_dijkstra_u_fn >= 5u &&
         sigs.rva_hyperlane_edge_cost_fn && sigs.rva_bypass_pool_ptr && sigs.rva_null_bypass_ptr) {
         const uintptr_t fn_addr = host_base + sigs.rva_galaxy_dijkstra_w_fn;
-        // +0x2E: 48 8B 05 <g_GalacticObjPool> 44 8B 78 24
         static constexpr uint8_t kDbPat[]  = { 0x48u, 0x8Bu, 0x05u, 0,0,0,0, 0x44u, 0x8Bu, 0x78u, 0x24u };
         static constexpr uint8_t kDbMask[] = { 1,1,1, 0,0,0,0, 1,1,1,1 };
-        // +0x459: 83 B9 7C 06 00 00 00 74 ?? E8 <0x0C02F30>
         static constexpr uint8_t kBpPat[]  = { 0x83u, 0xB9u, 0x7Cu, 0x06u, 0x00u, 0x00u, 0x00u, 0x74u, 0, 0xE8u };
         static constexpr uint8_t kBpMask[] = { 1,1,1,1,1,1,1, 1,0, 1 };
-        // +0x483: B8 <tls_off_u32> 8B 44 18 14
         static constexpr uint8_t kTlsPat[]  = { 0xB8u, 0,0,0,0, 0x8Bu, 0x44u, 0x18u, 0x14u };
         static constexpr uint8_t kTlsMask[] = { 1, 0,0,0,0, 1,1,1,1 };
-        // +0x5B5: 45 8B C4 48 8B D6 49 8B CD E8 <0x084A3E0>
         static constexpr uint8_t kFltPat[]  = { 0x45u, 0x8Bu, 0xC4u, 0x48u, 0x8Bu, 0xD6u, 0x49u, 0x8Bu, 0xCDu, 0xE8u };
         static constexpr uint8_t kFltMask[] = { 1,1,1, 1,1,1, 1,1,1, 1 };
-        // +0xA22: 49 8B D5 48 8B 9D C0 00 00 00 48 8B CB E8 <0x0849D70>
         static constexpr uint8_t kRecPat[]  = { 0x49u, 0x8Bu, 0xD5u, 0x48u, 0x8Bu, 0x9Du, 0xC0u, 0x00u, 0x00u, 0x00u, 0x48u, 0x8Bu, 0xCBu, 0xE8u };
         static constexpr uint8_t kRecMask[] = { 1,1,1, 1,1,1,1,1,1,1, 1,1,1, 1 };
 
@@ -11461,7 +11269,6 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
         uint32_t  tls_off = 0u;
         uintptr_t null_gal_va = g_secbfs_null_galobj_slot ? g_secbfs_null_galobj_slot : g_u11_null_galobj_slot;
         if (!null_gal_va && h_flt) {
-            // Right before kFltPat: `48 8B 35 <g_NullGalacticObj>`
             uint8_t pre[16]{};
             if (eng::patch::SafeReadBytes(h_flt - 14u, pre, 14u) && pre[0] == 0x48u && pre[1] == 0x8Bu && pre[2] == 0x35u) {
                 DecodeRel32Target(h_flt - 14u, 7u, 3u, &null_gal_va);
@@ -11513,19 +11320,14 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
         sigs.rva_planet_best_hab_fn && sigs.near_planet_best_hab_fn >= 5u &&
         sigs.rva_calc_hab_full_fn && sigs.rva_gamestate_ptr && sigs.rva_gamerules_ptr) {
         const uintptr_t fn_addr = host_base + sigs.rva_planet_best_hab_fn;
-        // +0x2F: 48 8B 1D <g_MinHab>
         static constexpr uint8_t kMinPat[] = { 0x48u, 0xC7u, 0x01u, 0x60u, 0x79u, 0xFEu, 0xFFu, 0x48u, 0x8Bu, 0x1Du };
         static constexpr uint8_t kMinM[]   = { 1,1,1,1,1,1,1, 1,1,1 };
-        // +0xF1: 45 33 C9 E8 <0x07C91D0>
         static constexpr uint8_t kOwnPat[] = { 0x45u, 0x33u, 0xC9u, 0xE8u };
         static constexpr uint8_t kOwnM[]   = { 1,1,1, 1 };
-        // +0x108: 48 8B 05 <g_NullSpecies> 49 89 04 24
         static constexpr uint8_t kNsPat[]  = { 0x48u, 0x8Bu, 0x05u, 0,0,0,0, 0x49u, 0x89u, 0x04u, 0x24u };
         static constexpr uint8_t kNsM[]    = { 1,1,1, 0,0,0,0, 1,1,1,1 };
-        // +0x14C: 48 8B 0D <g_GameRules> E8 <0x062C470>
         static constexpr uint8_t kCrPat[]  = { 0x48u, 0x8Bu, 0x0Du, 0,0,0,0, 0xE8u };
         static constexpr uint8_t kCrM[]    = { 1,1,1, 0,0,0,0, 1 };
-        // Dynamically resolve planet->CanColonize(sp_id, 0) vtable slot displacement
         static constexpr uint8_t kCcFullPat[]  = {
             0x48u, 0x8Bu, 0x06u, 0x45u, 0x33u, 0xC0u, 0x8Bu, 0x57u, 0x10u, 0x48u, 0x8Bu, 0xCEu, 0xFFu, 0x90u
         };
@@ -11572,7 +11374,6 @@ void InstallEndgamePathAndColony(uintptr_t host_base, bool enable_path, bool ena
     }
 }
 
-// Border SDF (0x15167E0 / 0x15168E0) & influence field (0x15F6490) acceleration.
 using FnBorderSdfRow   = void(__fastcall*)(uint32_t row, int32_t dy_dir, uint32_t width, uint8_t* grid_vec);
 using FnBorderSdfGen   = void(__fastcall*)(uint8_t* self, uint8_t* region_desc, const uint8_t* union_find,
                                            uint16_t target_comp, const uint8_t* owner_map);
@@ -11597,7 +11398,6 @@ const uint8_t*   g_bf_dbg_flag1_ptr       = nullptr;
 const uint8_t*   g_bf_dbg_flag2_ptr       = nullptr;
 uintptr_t        g_bf_eval_pixel_va       = 0u;
 
-// BorderSdfGenerate TLS scratch + 256-entry region shape-hash cache (~12 MB cap, algo_core::SdfRegionCache)
 struct BorderSdfTlsScratch {
     std::vector<uint8_t>  is_target_lbl;
     std::vector<uint64_t> mask_words;
@@ -11662,7 +11462,6 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
     uint32_t r_bits = 0u;
     std::memcpy(&r_bits, &R, 4u);
 
-    // Precompute O(1) is_target_lbl[uf_count] LUT once (eliminates per-pixel UF parent chasing!)
     const uint32_t map_stride   = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(self + 0x2Eu));
     const int32_t  target_owner = *reinterpret_cast<const int32_t*>(region_desc + 0x38u);
     const uint16_t* const uf_labels = *reinterpret_cast<const uint16_t* const*>(union_find + 0x28u);
@@ -11671,7 +11470,12 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
 
     auto& scratch = t_sdf_scratch;
     if (scratch.is_target_lbl.size() < uf_count) {
-        scratch.is_target_lbl.resize(uf_count);
+        try {
+            scratch.is_target_lbl.resize(uf_count);
+        } catch (...) {
+            g_orig_border_sdf_gen(self, region_desc, union_find, target_comp, owner_map);
+            return;
+        }
     }
     uint8_t* const target_lut = uf_count > 0u ? scratch.is_target_lbl.data() : nullptr;
     for (uint32_t i = 0u; i < uf_count; ++i) {
@@ -11684,19 +11488,22 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
         target_lut[i] = (lbl == target_comp) ? 1u : 0u;
     }
 
-    // Pack inside-pixel bitmask and probe 256-entry region shape-hash cache
     const uint32_t final_len = blur_en ? (out_w * out_h) : pixels;
-    const bool     can_cache = (pixels > 0u && final_len > 0u && final_len <= 262144u);
+    bool           can_cache = (pixels > 0u && final_len > 0u && final_len <= 262144u);
     const size_t   nwords    = (static_cast<size_t>(pixels) + 63u) >> 6u;
     const bool     owner_ok  = (target_owner >= 0 && target_owner <= 255);
     const uint8_t  owner_u8  = static_cast<uint8_t>(target_owner & 0xFF);
 
     algo_core::SdfRegionCacheKey cache_key{};
 
-    if (can_cache) {
-        if (scratch.mask_words.size() < nwords) {
+    if (can_cache && scratch.mask_words.size() < nwords) {
+        try {
             scratch.mask_words.resize(nwords);
+        } catch (...) {
+            can_cache = false;
         }
+    }
+    if (can_cache) {
         uint64_t* const mwords = scratch.mask_words.data();
         uint64_t cur_word = 0u;
         uint32_t bit_pos  = 0u;
@@ -11737,8 +11544,13 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
         algo_core::HashBitmaskShape128(w, h, ds, r_bits, blur_en, blur_iters, mwords, nwords, shape_h1, shape_h2);
         cache_key = algo_core::SdfRegionCacheKey{ shape_h1, shape_h2, w, h, ds, r_bits, blur_iters, blur_en };
 
+        bool cache_hit = false;
         AcquireSRWLockShared(&g_sdf_region_cache.lock);
-        const bool cache_hit = g_sdf_region_cache.cache.LookupUnlocked(cache_key, final_len, scratch.out_copy);
+        try {
+            cache_hit = g_sdf_region_cache.cache.LookupUnlocked(cache_key, final_len, scratch.out_copy);
+        } catch (...) {
+            cache_hit = false;
+        }
         ReleaseSRWLockShared(&g_sdf_region_cache.lock);
 
         if (cache_hit) {
@@ -11778,7 +11590,7 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
                 algo_core::SdfCell2D& c = cells[cell_idx];
                 c.dx      = 0x7F;
                 c.dy      = 0x7F;
-                c.dist_sq = inside ? -32258 : 32258; // 0xFFFF81FE : 0x7E02
+                c.dist_sq = inside ? -32258 : 32258;
                 c.inside  = inside;
             }
         }
@@ -11796,7 +11608,6 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
         algo_core::BoxDownsampleU8InPlace(out_px, w, h, ds);
     }
 
-    // Optional 3x3 in-place blur passes (exact kernel {1,1,1; 1,2,1; 1,1,1} / 10)
     if (blur_en != 0u) {
         g_sdf_fn_arr_resize(out_arr, static_cast<int32_t>(out_w * out_h));
         out_px = *reinterpret_cast<uint8_t**>(out_arr + 0x08u);
@@ -11805,10 +11616,12 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
         }
     }
 
-    // Populate shape-hash cache on miss (bounded to 12 MB total)
     if (can_cache && out_px) {
         AcquireSRWLockExclusive(&g_sdf_region_cache.lock);
-        g_sdf_region_cache.cache.StoreUnlocked(cache_key, out_w, out_h, out_px, final_len);
+        try {
+            g_sdf_region_cache.cache.StoreUnlocked(cache_key, out_w, out_h, out_px, final_len);
+        } catch (...) {
+        }
         ReleaseSRWLockExclusive(&g_sdf_region_cache.lock);
     }
 
@@ -11818,12 +11631,11 @@ void __fastcall DetourBorderSdfGenerate(uint8_t* self,
     BumpStatCold4096(g_stat_c9, t_sdf_acc);
 }
 
-// BorderFieldEvalPixel (hoisted cutoffs, 0 divss per pixel!) + CBorderField::Generate 32x32 dirty-cell cache
 struct BorderFieldTlsScores {
     float    scores[256]{};
     uint32_t stamp[256]{};
     uint32_t gen = 0u;
-    uint32_t cached_bits[5]{}; // w_seg_nz, w_pt_nz, w_seg_0, w_pt_0, falloff
+    uint32_t cached_bits[5]{};
     float    cut_pt_0   = 0.0f;
     float    cut_pt_nz  = 0.0f;
     float    cut_seg_0  = 0.0f;
@@ -12045,7 +11857,6 @@ uint8_t __fastcall DetourBorderFieldEvalPixel(const uint8_t* field, uint16_t x_u
         tls);
 }
 
-// Per-field 32x32 dirty-cell hash cache for CBorderField::Generate (0x15FD960)
 struct BorderFieldCacheSlot {
     uintptr_t            field_ptr = 0u;
     uint32_t             dim       = 0u;
@@ -12342,18 +12153,22 @@ void __fastcall DetourBorderFieldGenerate(uint8_t* field) noexcept {
             }
         }
         BorderFieldCacheSlot& s = g_bf_cell_cache.slots[target_idx];
-        s.field_ptr = field_key;
-        s.dim       = dim;
-        s.hdr_hash  = hdr_hash;
-        s.lru_stamp = ++g_bf_cell_cache.lru_clock;
-        std::memcpy(s.cell_hash, new_cell_hash, sizeof(s.cell_hash));
-        s.prev_owner_map.resize(total_px);
-        std::memcpy(s.prev_owner_map.data(), owner_map, total_px);
+        try {
+            s.prev_owner_map.resize(total_px);
+            s.field_ptr = field_key;
+            s.dim       = dim;
+            s.hdr_hash  = hdr_hash;
+            s.lru_stamp = ++g_bf_cell_cache.lru_clock;
+            std::memcpy(s.cell_hash, new_cell_hash, sizeof(s.cell_hash));
+            std::memcpy(s.prev_owner_map.data(), owner_map, total_px);
+        } catch (...) {
+            s.field_ptr = 0u;
+            s.dim       = 0u;
+        }
     }
     ReleaseSRWLockExclusive(&g_bf_cell_cache.lock);
 }
 
-// CConnectedComponents::Build (0x15F7CB0) — 100% bit-exact inline 3-neighbor scanline UF + SSE2 zero-run skip
 struct BorderCcBBox {
     uint16_t min_x;
     uint16_t min_y;
@@ -12366,7 +12181,7 @@ __forceinline uint16_t BorderCcFindRoot(uint16_t* uf_parent, uint16_t lbl) noexc
     uint16_t par = uf_parent[lbl];
     while (lbl != par) {
         const uint16_t gp = uf_parent[par];
-        uf_parent[lbl] = gp; // path halving: preserves every root & uf_parent[root]==root!
+        uf_parent[lbl] = gp;
         lbl = gp;
         par = uf_parent[lbl];
     }
@@ -12455,13 +12270,12 @@ void __fastcall DetourBorderCcBuild(uint8_t* self) noexcept {
 
     for (uint32_t y = 0u; y < dim; ++y) {
         const uint32_t cur_row_base  = y * dim;
-        const uint32_t prev_row_base = cur_row_base - dim; // valid when y > 0
+        const uint32_t prev_row_base = cur_row_base - dim;
         const uint8_t* const row_own = owner_map + cur_row_base;
         const uint16_t y16           = static_cast<uint16_t>(y);
 
         uint32_t x = 0u;
         while (x < dim) {
-            // Baseline SSE2 zero-run skip: skip 16 unclaimed (owner == 0) pixels per step!
             while (x + 16u <= dim) {
                 const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_own + x));
                 const uint32_t nz_mask = static_cast<uint32_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(v, vzero))) & 0xFFFFu;
@@ -12483,7 +12297,6 @@ void __fastcall DetourBorderCcBuild(uint8_t* self) noexcept {
 
             uint16_t min_depth = 0xFFFFu;
             uint16_t best_lbl  = 0u;
-            // Exact vanilla neighbor order: TOP, TOP-LEFT, LEFT!
             if (y > 0u) {
                 process_neighbor(prev_row_base + x, owner, min_depth, best_lbl);
                 if (x > 0u) {
@@ -12494,7 +12307,7 @@ void __fastcall DetourBorderCcBuild(uint8_t* self) noexcept {
                 process_neighbor(cur_row_base + x - 1u, owner, min_depth, best_lbl);
             }
 
-            const uint16_t depth   = static_cast<uint16_t>(min_depth + 1u); // wraps 0xFFFF -> 0 at (0,0), exact!
+            const uint16_t depth   = static_cast<uint16_t>(min_depth + 1u);
             const uint32_t cur_idx = cur_row_base + x;
             const uint16_t x16     = static_cast<uint16_t>(x);
 
@@ -12539,22 +12352,16 @@ void InstallBorderSdfAccel(uintptr_t host_base) noexcept {
 
     if (sigs.rva_border_sdf_gen_fn && sigs.near_border_sdf_gen_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_border_sdf_gen_fn;
-        // +0x8C: F7 35 <g_Downsample>
         static constexpr uint8_t kDsPat[]  = { 0x33u, 0xD2u, 0x8Bu, 0xC7u, 0xF7u, 0x35u };
         static constexpr uint8_t kDsMask[] = { 1,1, 1,1, 1,1 };
-        // +0xFD: F3 44 0F 10 1D <g_Radius>
         static constexpr uint8_t kRadPat[]  = { 0xF3u, 0x44u, 0x0Fu, 0x10u, 0x1Du };
         static constexpr uint8_t kRadMask[] = { 1,1,1,1,1 };
-        // +0x880: 48 8B 4E 08 E8 <0x1515BB0 DumpSdfImageDebug>
         static constexpr uint8_t kDmpPat[]  = { 0x48u, 0x8Bu, 0x4Eu, 0x08u, 0xE8u };
         static constexpr uint8_t kDmpMask[] = { 1,1,1,1, 1 };
-        // +0xA2A: 80 3D <g_BlurEnable> 00 0F 84
         static constexpr uint8_t kBePat[]   = { 0x80u, 0x3Du, 0,0,0,0, 0x00u, 0x0Fu, 0x84u };
         static constexpr uint8_t kBeMask[]  = { 1,1, 0,0,0,0, 1, 1,1 };
-        // +0xA64: 48 8B CE E8 <0x082D870 CArray<u8>::Resize>
         static constexpr uint8_t kRszPat[]  = { 0x48u, 0x8Bu, 0xCEu, 0xE8u };
         static constexpr uint8_t kRszMask[] = { 1,1,1, 1 };
-        // +0xA6F: 39 3D <g_BlurIters> 0F 86
         static constexpr uint8_t kBiPat[]   = { 0x39u, 0x3Du, 0,0,0,0, 0x0Fu, 0x86u };
         static constexpr uint8_t kBiMask[]  = { 1,1, 0,0,0,0, 1,1 };
 
@@ -12573,7 +12380,6 @@ void InstallBorderSdfAccel(uintptr_t host_base) noexcept {
             DecodeRel32Target(h_be, 7u, 2u, &be_va) &&
             DecodeCallE8Target(h_rsz + 3u, &rsz_fn) &&
             DecodeRel32Target(h_bi, 6u, 2u, &bi_va)) {
-            // Decode dump flag from DumpSdfImageDebug (0x1515BB0 + 0x37: `44 38 25 <g_DumpFlag>`)
             static constexpr uint8_t kDfPat[]  = { 0x44u, 0x38u, 0x25u, 0,0,0,0, 0x0Fu, 0x84u };
             static constexpr uint8_t kDfMask[] = { 1,1,1, 0,0,0,0, 1,1 };
             const uintptr_t h_df = FindPatternInSpan(dmp_fn + 0x28u, 0x30u, kDfPat, kDfMask, sizeof(kDfPat));
@@ -12596,7 +12402,6 @@ void InstallBorderSdfAccel(uintptr_t host_base) noexcept {
 
     if (sigs.rva_border_field_pixel_fn && sigs.near_border_field_pixel_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_border_field_pixel_fn;
-        // +0x4D: F3 0F 10 35 <g_InitBestScore>
         static constexpr uint8_t kIbPat[]  = { 0xF3u, 0x0Fu, 0x10u, 0x35u };
         static constexpr uint8_t kIbMask[] = { 1,1,1,1 };
         const uintptr_t h_ib = FindPatternInSpan(fn_addr + 0x38u, 0x30u, kIbPat, kIbMask, sizeof(kIbPat));
@@ -12646,7 +12451,6 @@ void InstallBorderSdfAccel(uintptr_t host_base) noexcept {
     }
 }
 
-// ShipSize Upkeep (0x017CFD00), DiploActTrig (0x005B7930), AI LPT Schedule (0x00C93650)
 using FnShipSizeUpkeep  = void(__fastcall*)(uint8_t* ship, uint8_t* a2, uint8_t* a3, uint8_t* out_r14);
 using FnSuGetDesign     = const uint8_t*(__fastcall*)(const uint8_t* ship_518);
 using FnSuGetMask       = void(__fastcall*)(uint8_t* ship, void* mask_struct);
@@ -12684,15 +12488,15 @@ struct SuScratchTbl {
 static_assert(sizeof(SuScratchTbl) == 0x38u, "SuScratchTbl must be 56 bytes");
 
 struct SuMaskStruct {
-    void*     hdr_ptr;    // +0x00 -> &data_ptr
-    int64_t*  data_ptr;   // +0x08
-    int32_t   cap;        // +0x10
-    int32_t   count;      // +0x14
-    void*     alloc_ptr;  // +0x18 -> &alloc_vtbl
-    uintptr_t alloc_vtbl; // +0x20
-    int64_t*  alloc_buf;  // +0x28
-    int32_t   alloc_cap;  // +0x30
-    int32_t   pad34;      // +0x34
+    void*     hdr_ptr;
+    int64_t*  data_ptr;
+    int32_t   cap;
+    int32_t   count;
+    void*     alloc_ptr;
+    uintptr_t alloc_vtbl;
+    int64_t*  alloc_buf;
+    int32_t   alloc_cap;
+    int32_t   pad34;
 };
 static_assert(sizeof(SuMaskStruct) == 0x38u, "SuMaskStruct must be 56 bytes");
 
@@ -12707,7 +12511,6 @@ struct ShipUpkeepScratchTls {
 thread_local ShipUpkeepScratchTls t_su_scratch;
 
 __forceinline void MaskClearI64Sse2(int64_t* dst, const int64_t* mask, int32_t count) noexcept {
-    // Baseline SSE2 only: clear dst[k] to 0 wherever mask[k] != 0
     const __m128i v_zero = _mm_setzero_si128();
     int32_t k = 0;
     for (; k + 2 <= count; k += 2) {
@@ -12734,7 +12537,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
         g_orig_ship_size_upkeep(ship, a2, a3, out_r14);
         return;
     }
-    // Exact fast-exits (0x017CFD39..0x017CFD6A)
     if ((a3[9] & 1u) != 0u) return;
     const uint8_t* s518 = ship + 0x518u;
     const uintptr_t vt  = *reinterpret_cast<const uintptr_t*>(s518);
@@ -12744,7 +12546,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
     if (c12c <= 1u) return;
     if (((*reinterpret_cast<const uint32_t*>(des + 0x30u) >> 12u) & 1u) != 0u) return;
 
-    // Only accelerate the hot a3[8] == 5 path when script profiler is OFF and not re-entering
     if (a3[8] != 5u || !stellaris_sim::IsScriptProfilerOffExport() ||
         !g_su_res_db_slot || !g_su_mask_vtbl || !g_su_subs_vtbl ||
         !g_su_fn_get_mask || !g_su_fn_fill_upkeep || t_su_scratch.in_use) {
@@ -12782,7 +12583,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
         sc.sub_slots.resize(static_cast<size_t>(sub_cnt));
     }
 
-    // Build stack SuMaskStruct matching [rbp+0x48..0x7F] and invoke 0x00DB64A0
     SuMaskStruct mask_s{};
     mask_s.hdr_ptr    = &mask_s.data_ptr;
     mask_s.data_ptr   = sc.mask_buf.data();
@@ -12794,7 +12594,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
     mask_s.alloc_cap  = res_cnt;
     g_su_fn_get_mask(ship, &mask_s);
 
-    // Build scratch SuScratchTbl backed 100% by C++ TLS vectors (zero malloc/free!)
     SuScratchTbl tbl{};
     tbl.tot_ptr       = &tbl.tot_hdr;
     tbl.tot_hdr.data  = sc.flat_vals.data();
@@ -12817,7 +12616,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
 
     g_su_fn_fill_upkeep(ship + 0x510u, &tbl, 100000LL);
 
-    // SSE2 mask-clear total & sub-tables (matches 0x017CFF57..0x017CFFE9)
     const int64_t* mask_p = mask_s.data_ptr;
     const int32_t mask_lim = (mask_s.count < res_cnt) ? mask_s.count : res_cnt;
     bool any_mask = false;
@@ -12833,7 +12631,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
         }
     }
 
-    // Zero-skip atomic merge into out_r14 (exact thread-safe match with 0x017D02E0!)
     const int32_t out_tot_cnt = *reinterpret_cast<const int32_t*>(out_r14 + 0x14u);
     int64_t*      out_tot_dat = *reinterpret_cast<int64_t* const*>(out_r14 + 0x08u);
     if (out_tot_cnt > 0 && out_tot_dat) {
@@ -12857,7 +12654,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
         }
     }
 
-    // Free any buffer grown off our TLS mask_buf by g_su_fn_get_mask so it can never leak
     if (mask_s.data_ptr != nullptr && mask_s.data_ptr != sc.mask_buf.data() && mask_s.alloc_ptr != nullptr) {
         using FnSuFree = void(__fastcall*)(void* alloc, void* ptr);
         const uintptr_t avt = *reinterpret_cast<const uintptr_t*>(mask_s.alloc_ptr);
@@ -12869,7 +12665,6 @@ void __fastcall DetourShipSizeUpkeep(uint8_t* ship, uint8_t* a2, uint8_t* a3, ui
     sc.in_use = false;
 }
 
-// CDiploAction trigger eval (0x005B7930): dual POD LightEventScope + ParFor (action, A, B) memo
 using FnDiploActTrig = uint8_t(__fastcall*)(const uint8_t* action,
                                             const uint8_t* country_a,
                                             const uint8_t* country_b,
@@ -12993,8 +12788,6 @@ uint8_t __fastcall DetourDiploActTrig(const uint8_t* action,
     return res;
 }
 
-// CAIManager::ParallelUpdate (0x00C93650) Deterministic LPT Scheduling (Cadence Timers + Empire Size)
-// Mid-function stub at `mov [rbp+0x40], rdi; cmp byte ptr [rip+disp32], 0` -> zero double-hook!
 const uint8_t* const* g_ai_lpt_country_pool_slot = nullptr;
 
 struct AiLptEntry {
@@ -13017,14 +12810,17 @@ void* const* __fastcall PrepareAiLptSchedule(void* const* orig_arr, int32_t coun
     if (!pool_arr) return orig_arr;
 
     const size_t n = static_cast<size_t>(count);
-    g_ai_lpt_entries.resize(n);
-    g_ai_lpt_sorted.resize(n);
+    try {
+        g_ai_lpt_entries.resize(n);
+        g_ai_lpt_sorted.resize(n);
+    } catch (...) {
+        return orig_arr;
+    }
 
     for (size_t i = 0u; i < n; ++i) {
         const uint8_t* ai = reinterpret_cast<const uint8_t*>(orig_arr[i]);
         uint32_t weight = 0u;
         if (ai) {
-            // Verified 0x01CB8484 & 0x01CC10F0: +0x328 cid, +0x334 weekly, +0x338 monthly, +0x33C yearly, +0x354 modules
             const uint32_t cid        = *reinterpret_cast<const uint32_t*>(ai + 0x328u);
             const bool     do_weekly  = (*reinterpret_cast<const int32_t*>(ai + 0x334u) <= 1);
             const bool     do_monthly = (*reinterpret_cast<const int32_t*>(ai + 0x338u) <= 1);
@@ -13036,7 +12832,6 @@ void* const* __fastcall PrepareAiLptSchedule(void* const* orig_arr, int32_t coun
             if (idx < pool_cnt) {
                 const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(pool_arr + static_cast<size_t>(idx) * 16u + 8u);
                 if (c && *reinterpret_cast<const uint32_t*>(c + 0x20u) == cid) {
-                    // Verified 0x00CF9449: true owned-planet count at c + 0x3464 + g_country_hi_delta (0x34A4 on v4.6.2)
                     const int32_t planets = *reinterpret_cast<const int32_t*>(c + 0x3464u + g_country_hi_delta);
                     const int32_t fleets  = *reinterpret_cast<const int32_t*>(c + 0x1F84u);
                     if (planets > 0) base_size += static_cast<uint32_t>(planets) * 16u;
@@ -13064,7 +12859,6 @@ void* const* __fastcall PrepareAiLptSchedule(void* const* orig_arr, int32_t coun
 void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
     const auto& sigs = stellaris_sigs::g_sigs;
 
-    // CShipSize Upkeep (0x017CFD00): TLS scratch table + SSE2 mask-clear + zero-skip atomic merge
     if (sigs.rva_ship_size_upkeep_fn && sigs.near_ship_size_upkeep_fn >= 5u) {
         const uintptr_t fn_addr = host_base + sigs.rva_ship_size_upkeep_fn;
         static constexpr uint8_t kResDbP[]  = { 0x48u, 0x8Bu, 0x05u, 0,0,0,0, 0x48u, 0x63u, 0x50u, 0x64u };
@@ -13105,7 +12899,6 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
         }
     }
 
-    // CDiploAction trigger eval (0x005B7930): dual POD LightEventScope + ParFor memo
     if (sigs.rva_diplo_act_trig_fn && sigs.near_diplo_act_trig_fn >= 5u &&
         sigs.rva_event_scope_vtbl_a && sigs.rva_event_scope_vtbl_b && sigs.rva_event_scope_dtor_fn) {
         g_diplo_scope_vtbl_a  = host_base + sigs.rva_event_scope_vtbl_a;
@@ -13119,11 +12912,9 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
                reinterpret_cast<void**>(&g_orig_diplo_act_trig));
     }
 
-    // CAIManager::ParallelUpdate (0x00C93650) LPT Largest-Empire-First Scheduling (mid-function, zero double-hook!)
     if (sigs.rva_ai_par_update_fn && sigs.rva_country_pool_ptr) {
         g_ai_lpt_country_pool_slot = reinterpret_cast<const uint8_t* const*>(host_base + sigs.rva_country_pool_ptr);
         const uintptr_t fn_addr = host_base + sigs.rva_ai_par_update_fn;
-        // Pattern at +0xAD: `48 89 7D 40 80 3D ?? ?? ?? ?? 00 0F 84`
         static constexpr uint8_t kLptP[] = {
             0x48u, 0x89u, 0x7Du, 0x40u,
             0x80u, 0x3Du, 0,0,0,0, 0x00u,
@@ -13139,59 +12930,52 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
             uint8_t* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 192u, &is_near));
             if (stub && is_near) {
                 uint8_t* p = stub;
-                // Save rbx + all Win64 volatile GPRs (rax, rcx, rdx, r8..r11)
-                *p++ = 0x53u;                                           // push rbx
-                *p++ = 0x50u;                                           // push rax
-                *p++ = 0x51u;                                           // push rcx
-                *p++ = 0x52u;                                           // push rdx
-                *p++ = 0x41u; *p++ = 0x50u;                             // push r8
-                *p++ = 0x41u; *p++ = 0x51u;                             // push r9
-                *p++ = 0x41u; *p++ = 0x52u;                             // push r10
-                *p++ = 0x41u; *p++ = 0x53u;                             // push r11
-                // Align stack to 16B and reserve 0x20 shadow space + 0x60 for xmm0..xmm5
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                *p++ = 0x48u; *p++ = 0x81u; *p++ = 0xECu;               // sub rsp, 0x80
+                *p++ = 0x53u;
+                *p++ = 0x50u;
+                *p++ = 0x51u;
+                *p++ = 0x52u;
+                *p++ = 0x41u; *p++ = 0x50u;
+                *p++ = 0x41u; *p++ = 0x51u;
+                *p++ = 0x41u; *p++ = 0x52u;
+                *p++ = 0x41u; *p++ = 0x53u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+                *p++ = 0x48u; *p++ = 0x81u; *p++ = 0xECu;
                 *p++ = 0x80u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
-                // Save volatile xmm0..xmm5
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u; // movups [rsp+0x20], xmm0
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u; // movups [rsp+0x30], xmm1
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u; // movups [rsp+0x40], xmm2
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u; // movups [rsp+0x50], xmm3
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u; // movups [rsp+0x60], xmm4
-                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u; // movups [rsp+0x70], xmm5
-                // Call PrepareAiLptSchedule(rdi, r14d) -> rax
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;               // mov rcx, rdi
-                *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xF2u;               // mov edx, r14d
-                *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, PrepareAiLptSchedule
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+                *p++ = 0x0Fu; *p++ = 0x11u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+                *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xF2u;
+                *p++ = 0x48u; *p++ = 0xB8u;
                 const uint64_t helper_va = reinterpret_cast<uint64_t>(&PrepareAiLptSchedule);
                 std::memcpy(p, &helper_va, 8u); p += 8u;
-                *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                // Write returned sorted pointer into [rbp+0x40]
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x45u; *p++ = 0x40u; // mov [rbp+0x40], rax
-                // Restore volatile xmm0..xmm5, rsp, and all saved GPRs
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u; // movups xmm0, [rsp+0x20]
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u; // movups xmm1, [rsp+0x30]
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u; // movups xmm2, [rsp+0x40]
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u; // movups xmm3, [rsp+0x50]
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u; // movups xmm4, [rsp+0x60]
-                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u; // movups xmm5, [rsp+0x70]
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
-                *p++ = 0x41u; *p++ = 0x5Bu;                             // pop r11
-                *p++ = 0x41u; *p++ = 0x5Au;                             // pop r10
-                *p++ = 0x41u; *p++ = 0x59u;                             // pop r9
-                *p++ = 0x41u; *p++ = 0x58u;                             // pop r8
-                *p++ = 0x5Au;                                           // pop rdx
-                *p++ = 0x59u;                                           // pop rcx
-                *p++ = 0x58u;                                           // pop rax
-                *p++ = 0x5Bu;                                           // pop rbx
-                // Replay cmp byte ptr [flag_va], 0 while preserving original rax and EFLAGS
-                *p++ = 0x50u;                                           // push rax
-                *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, flag_va
+                *p++ = 0xFFu; *p++ = 0xD0u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x45u; *p++ = 0x40u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+                *p++ = 0x0Fu; *p++ = 0x10u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
+                *p++ = 0x41u; *p++ = 0x5Bu;
+                *p++ = 0x41u; *p++ = 0x5Au;
+                *p++ = 0x41u; *p++ = 0x59u;
+                *p++ = 0x41u; *p++ = 0x58u;
+                *p++ = 0x5Au;
+                *p++ = 0x59u;
+                *p++ = 0x58u;
+                *p++ = 0x5Bu;
+                *p++ = 0x50u;
+                *p++ = 0x48u; *p++ = 0xB8u;
                 const uint64_t fv64 = static_cast<uint64_t>(flag_va);
                 std::memcpy(p, &fv64, 8u); p += 8u;
-                *p++ = 0x80u; *p++ = 0x38u; *p++ = 0x00u;               // cmp byte ptr [rax], 0
-                *p++ = 0x58u;                                           // pop rax (flags unaffected)
+                *p++ = 0x80u; *p++ = 0x38u; *p++ = 0x00u;
+                *p++ = 0x58u;
                 if (EmitRel32Jmp(p, site + 11u) &&
                     eng::patch::InstallRawNear5Jump("Ultra.AiParUpdateLptSchedule", site, orig, sizeof(orig), stub)) {
                     g_patches_installed.fetch_add(1u, std::memory_order_relaxed);
@@ -13201,7 +12985,7 @@ void InstallEndgameDeepUltra(uintptr_t host_base) noexcept {
     }
 }
 
-} // anonymous namespace
+}
 
 uint32_t GetModNodeContentGen(uint32_t node_id) noexcept {
     return g_modnode_content_gen[node_id & 65535u].load(std::memory_order_acquire);
@@ -13252,7 +13036,6 @@ bool InitUltraAccel(uintptr_t host_base, const UltraAccelConfig& cfg) {
     }
     if (cfg.enable_endgame_deep_ultra)    InstallEndgameDeepUltra(host_base);
 
-    // Caller (plugin_main) calls eng::patch::SealNearPool() once after all modules finish installing.
     return (g_hooks_installed.load(std::memory_order_relaxed) +
             g_patches_installed.load(std::memory_order_relaxed)) > 0u;
 }
@@ -13363,7 +13146,6 @@ void ApplyHabModsSse2ForTest(const int32_t* keys,
                              uint8_t& flag_b,
                              int64_t& val_a,
                              int64_t& val_b) noexcept {
-    // Fused single-pass baseline-SSE2 scan of `keys` for {0x1E4, 0x1E6}
     int32_t idx_1e4 = -1;
     int32_t idx_1e6 = -1;
     if (keys && key_cnt > 0) {
@@ -13396,7 +13178,6 @@ void ApplyHabModsSse2ForTest(const int32_t* keys,
         }
     }
 
-    // Single-pass scan of `vals16` (16B entries: [0]=int64 value, [1] low32=uint32 mod_id) for {0x1E3, 0x1E5}
     bool    has_1e3 = false;
     int64_t v_1e3   = 0;
     bool    has_1e5 = false;
@@ -13416,15 +13197,11 @@ void ApplyHabModsSse2ForTest(const int32_t* keys,
         }
     }
 
-    // Apply in exact vanilla 0x00B22E90 order:
-    // (a) 0x1E3 additive adjustment to val_a + flag_a |= 1
     if (has_1e3) {
         val_a  += v_1e3;
         flag_a |= 1u;
     }
 
-    // (b) 0x1E4 multiplier (optionally clamped to [0, 100000] if bit 5 set),
-    // mult_a = max(m4 + 100000, min_1e4), val_a = min(Mul1e5Exact(val_a, mult_a), val_b)
     {
         int64_t m4 = 0;
         if (idx_1e4 >= 0 && vals16_as_i64pair && idx_1e4 < val_cnt) {
@@ -13441,14 +13218,11 @@ void ApplyHabModsSse2ForTest(const int32_t* keys,
         val_a = (new_a < val_b) ? new_a : val_b;
     }
 
-    // (c) 0x1E5 additive adjustment to val_b + flag_b |= 1
     if (has_1e5) {
         val_b  += v_1e5;
         flag_b |= 1u;
     }
 
-    // (d) 0x1E6 multiplier (optionally clamped to [0, 100000] if bit 5 set),
-    // mult_b = max(m6 + 100000, min_1e6), val_b = max(Mul1e5Exact(val_b, mult_b), val_a)
     {
         int64_t m6 = 0;
         if (idx_1e6 >= 0 && vals16_as_i64pair && idx_1e6 < val_cnt) {
@@ -13625,7 +13399,6 @@ int64_t CalcHappinessSse2ForTest(const int32_t* keys,
                                  bool has_cat,
                                  int32_t cat_mod_id,
                                  uint32_t clamp_bit5_mask) noexcept {
-    // Single-pass SSE2 scan over active subset of {2, arch_mod_id, 0x19, cat_mod_id, 0x24C}.
     const int32_t ids[5]  = { 2, arch_mod_id, 0x19, cat_mod_id, 0x24C };
     const bool active[5]  = { true, has_arch, is_enslaved, has_cat, true };
     int32_t found_idx[5]  = { -1, -1, -1, -1, -1 };
@@ -14160,7 +13933,6 @@ bool ReachabilityCompPruneForTest(int32_t num_stars,
         return comp[static_cast<size_t>(start_id)] == goal_comp;
     }
 
-    // Trapped start_id (!passable[start_id]): check direct hyperlane + hub escape
     if (adj_targets) {
         const int32_t eb = adj_offsets[start_id];
         const int32_t ee = adj_offsets[start_id + 1];
@@ -14490,4 +14262,4 @@ void BorderRasterRowMajorForTest(const uint32_t* grid,
     }
 }
 
-} // namespace stellaris_ultra
+}

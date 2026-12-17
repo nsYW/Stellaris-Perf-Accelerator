@@ -56,8 +56,6 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
     return ep ? ep : 1ull;
 }
 
-// Read-only phase epoch: omits ParForMtEpoch and preserves warm caches across inner sub-ParFors
-// inside read-only AI/Focus windows (invalidated on daily tick, session reset, Focus mutation, and outer barriers).
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
     const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
@@ -65,8 +63,6 @@ __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     return ep ? ep : 1ull;
 }
 
-// Inside ParForMtActive key on (g_local_epoch, ParForMtEpoch) so nested ParFor barriers
-// don't wipe tech caches; otherwise key on (g_local_epoch, DeepEpoch).
 __forceinline uint64_t GetTechStableEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
     if (stellaris_engine::IsParForMtActive()) {
@@ -308,7 +304,6 @@ __forceinline bool InitChildLightScopeFromParent(LightEventScope& out, const uin
 }
 
 // Reusable 2-Way TLS L1 + Sharded 4-Way L2 Seqlock Cache Templates + Flat POD TLS
-// (Strict acquire fences on BOTH sides of payload read, release on write)
 template <typename Key, typename Val, size_t kNumSets>
 struct TlsTwoWayCache {
     static_assert((kNumSets & (kNumSets - 1u)) == 0u, "kNumSets must be power of two");
@@ -382,7 +377,6 @@ struct L2SeqlockCache {
     }
 };
 
-// Shared cache key types and flat POD TLS caches (eliminates all thread_local std::unique_ptr!)
 struct TechCountKey {
     const void* tech_mgr;
     const void* country_b;
@@ -467,7 +461,7 @@ struct AnyOwnedShipKey {
 struct HostileFleetKey {
     uint32_t sys_id;
     uint32_t country_id;
-    uint32_t packed_flags; // (rel_type & 3) | ((arg4!=0)<<2) | ((arg5!=0)<<3) | ((arg6!=0)<<4)
+    uint32_t packed_flags;
     int32_t  arg7;
     bool operator==(const HostileFleetKey& o) const noexcept {
         return sys_id == o.sys_id && country_id == o.country_id &&
@@ -486,7 +480,6 @@ __forceinline bool Mod40BloomMayContain(const eng::algo::Bitset256& b, const voi
     return b.BloomMayContain(h) && b.TestBit(static_cast<uint32_t>((h >> 16u) & 255u));
 }
 
-// 4096-slot cache-line-aligned Bloom table for 40B modifier arrays (threshold cnt >= 16)
 struct Mod40BloomCache {
     static constexpr size_t kSlots = 4096u;
     static constexpr size_t kMask  = kSlots - 1u;
@@ -501,7 +494,6 @@ struct Mod40BloomCache {
     Slot slots[kSlots];
 };
 
-// 512-entry direct-mapped POD TLS L1 cache for CHasValidCivicTrigger
 struct CivicTlsL1 {
     static constexpr size_t kSlots = 512u;
     static constexpr size_t kMask  = kSlots - 1u;
@@ -515,7 +507,6 @@ struct CivicTlsL1 {
     Slot slots[kSlots];
 };
 
-// 4096-entry direct-mapped POD TLS L1 cache for CGalacticObject::HasHostileFleetFor
 struct HostileTlsL1 {
     static constexpr size_t kSlots = 4096u;
     static constexpr size_t kMask  = kSlots - 1u;
@@ -530,7 +521,6 @@ struct HostileTlsL1 {
     Slot slots[kSlots];
 };
 
-// Single flat POD per-thread state (initialized once per thread via raw pointer; ZERO __tls_guard!)
 struct alignas(64) ExtTlsState {
     Mod40BloomCache                                 mod40_bloom;
     HostileTlsL1                                    hostile_l1;
@@ -569,7 +559,6 @@ __forceinline ExtTlsState* GetExtTls() noexcept {
     return st;
 }
 
-// CCountPopGroupTrigger::GetCount (0x019C4210) & CollectPopGroupsInScope (0x0199A960)
 using FnCollectPopGroups = int32_t(__fastcall*)(const uint8_t* scope, uint32_t* out_buf);
 using FnCountPopGroup    = int32_t(__fastcall*)(const uint8_t* self, const uint8_t* scope);
 using FnScopeGetObj      = const uint8_t*(__fastcall*)(const uint8_t* scope);
@@ -583,7 +572,6 @@ void DecodeCollectPopGroupHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x490u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return;
 
-    // Locate `cmp rax, 0x4000` (48 3D 00 40 00 00) -> `je rel32` (0F 84) -> `call rel32` (E8)
     for (size_t i = 0u; i + 24u < sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x3Du &&
             buf[i + 2u] == 0x00u && buf[i + 3u] == 0x40u &&
@@ -606,7 +594,6 @@ void DecodeCollectPopGroupHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // Locate `cmp rax, 0x100000` (48 3D 00 00 10 00) -> `je rel32` (0F 84) -> `call rel32` (E8)
     for (size_t i = 0u; i + 24u < sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x3Du &&
             buf[i + 2u] == 0x00u && buf[i + 3u] == 0x00u &&
@@ -754,9 +741,12 @@ int32_t __fastcall DetourCollectPopGroupsInScope(const uint8_t* scope, uint32_t*
         const int32_t   pcnt   = *reinterpret_cast<const int32_t*>(country + 0x2B4Cu + g_country_hi_delta);
         return CollectFromPlanetList(pids, pcnt, out_buf);
     }
-    if (stype == 0x02ull) { // Planet (resolved via pool0/null0 +0x20 -> +0xC0 planet_sys id)
-        const uint32_t id   = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
-        const uint8_t* slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+    if (stype == 0x02ull) {
+        const uint8_t* slot = *reinterpret_cast<const uint8_t* const*>(scope + 0x1Cu);
+        if (!slot) {
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
+            slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+        }
         if (!slot) return 0;
         const uint32_t ps_id = *reinterpret_cast<const uint32_t*>(slot + 0x20u + 0xC0u);
         const uint8_t* ps    = ResolvePoolObj(g_planet_sys_pool_slot, g_null_planet_sys_slot, ps_id, 0x10u);
@@ -768,7 +758,7 @@ int32_t __fastcall DetourCollectPopGroupsInScope(const uint8_t* scope, uint32_t*
         }
         return cnt > 0 ? cnt : 0;
     }
-    if (stype == 0x10000000000ull) { // Colony / PlanetSys
+    if (stype == 0x10000000000ull) {
         const uint8_t* ps = ResolvePlanetSysFromScope(scope);
         if (!ps) return 0;
         const int32_t cnt = *reinterpret_cast<const int32_t*>(ps + 0x2Cu);
@@ -811,7 +801,6 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
     const int32_t  limit_cnt = *reinterpret_cast<const int32_t*>(limit_trig + 0x8Cu);
     const uint64_t stype     = *reinterpret_cast<const uint64_t*>(scope + 0x08u);
 
-    // Case A: Empty CAndTrigger limit -> ZERO TLS scratch, ZERO CEventScope!
     if (limit_cnt <= 0) {
         if (stype == 0x04ull) {
             const uint8_t*  country = ResolveCountryFromScope(scope);
@@ -820,8 +809,11 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
             return SumPopGroupSizesFromPlanetList(pids, pcnt);
         }
         if (stype == 0x02ull) {
-            const uint32_t id   = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
-            const uint8_t* slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+            const uint8_t* slot = *reinterpret_cast<const uint8_t* const*>(scope + 0x1Cu);
+            if (!slot) {
+                const uint32_t id = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
+                slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+            }
             if (!slot) return 0;
             const uint32_t ps_id = *reinterpret_cast<const uint32_t*>(slot + 0x20u + 0xC0u);
             const uint8_t* ps    = ResolvePoolObj(g_planet_sys_pool_slot, g_null_planet_sys_slot, ps_id, 0x10u);
@@ -846,7 +838,6 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
             const int32_t   pcnt = *reinterpret_cast<const int32_t*>(obj + 0x164u);
             return SumPopGroupSizesFromPlanetList(pids, pcnt);
         }
-        // Rare scope types with empty limit: gather via orig then sum sizes
         thread_local std::vector<uint32_t> tls_rare_ids;
         const int32_t n = g_orig_collect_pop_groups(scope, nullptr);
         if (n <= 0) return 0;
@@ -855,8 +846,6 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
         return SumPopGroupSizes(tls_rare_ids.data(), filled);
     }
 
-    // Case B: Non-empty CAndTrigger on clean Country/Planet/PlanetSys scope ->
-    // Single-pass evaluation with LightEventScope + FastEvalAndDirect (ZERO vector, ZERO double scan!)
     if (!ScopeHasNoExtraState(scope) ||
         (stype != 0x04ull && stype != 0x02ull && stype != 0x10000000000ull)) {
         return g_orig_count_pop_group(self, scope);
@@ -873,8 +862,11 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
         country_pcnt = *reinterpret_cast<const int32_t*>(country + 0x2B4Cu + g_country_hi_delta);
         if (!country_pids || country_pcnt <= 0) return 0;
     } else if (stype == 0x02ull) {
-        const uint32_t id   = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
-        const uint8_t* slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+        const uint8_t* slot = *reinterpret_cast<const uint8_t* const*>(scope + 0x1Cu);
+        if (!slot) {
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
+            slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+        }
         if (!slot) return 0;
         const uint32_t ps_id = *reinterpret_cast<const uint32_t*>(slot + 0x20u + 0xC0u);
         const uint8_t* ps    = ResolvePoolObj(g_planet_sys_pool_slot, g_null_planet_sys_slot, ps_id, 0x10u);
@@ -883,7 +875,7 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
         if (single_pg_cnt <= 0) return 0;
         single_pg_ids = *reinterpret_cast<const uint32_t* const*>(ps + 0x20u);
         if (!single_pg_ids) return 0;
-    } else { // 0x10000000000ull (PlanetSys)
+    } else {
         const uint8_t* ps = ResolvePlanetSysFromScope(scope);
         if (!ps) return 0;
         single_pg_cnt = *reinterpret_cast<const int32_t*>(ps + 0x2Cu);
@@ -898,6 +890,10 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
     *reinterpret_cast<const void**>(local_sc_p + 0x30u) = *reinterpret_cast<const void* const*>(scope + 0x30u);
     *reinterpret_cast<const void**>(local_sc_p + 0x38u) = *reinterpret_cast<const void* const*>(scope + 0x38u);
     *reinterpret_cast<const void**>(local_sc_p + 0x40u) = scope;
+    *reinterpret_cast<uint32_t*>(local_sc_p + 0x68u)    = *reinterpret_cast<const uint32_t*>(scope + 0x68u);
+    *reinterpret_cast<uint32_t*>(local_sc_p + 0x6Cu)    = *reinterpret_cast<const uint32_t*>(scope + 0x6Cu);
+    local_sc_p[0x168u] = scope[0x168u];
+    local_sc_p[0x169u] = scope[0x169u];
 
     const uint8_t* pg_pool = g_popgroup_pool_slot
         ? *reinterpret_cast<const uint8_t* const*>(g_popgroup_pool_slot)
@@ -986,7 +982,6 @@ int32_t __fastcall DetourCountPopGroupGetCount(const uint8_t* self, const uint8_
     return total;
 }
 
-// GetNumResearchableTechs (0x008FE360), AnyGalaxyPlanet (0x01A78520),
 // HasModifier (0x01B06B30), Pure-Asm LTCG-Safe ResolveScopeObject (0x00DE4470)
 using FnNumResearchableTechs = int32_t(__fastcall*)(const void* tech_mgr, const void* country_b,
                                                     uint8_t weight_by_tier, uint8_t area_filter);
@@ -1006,14 +1001,12 @@ bool                   g_tech_check_pot_trigger_ok   = false;
 L2SeqlockCache<TechCountKey, int32_t, 256u> g_l2_tech_count;
 L2SeqlockCache<TechPotKey,   uint8_t, 256u> g_l2_tech_pot;
 
-// 2-generation double-buffered lock-free per-country 2-bit atomic bitmap for CTechnology::CheckPotential
-// (4096 countries x 8192 techs = 2 KB per active country; 0% capacity misses vs 1024-slot L2!)
 constexpr uint32_t kTechPotCountries = 4096u;
 constexpr uint32_t kTechPotTechs     = 8192u;
-constexpr uint32_t kTechPotWords     = kTechPotTechs / 32u; // 256 x 64b = 2 KB
+constexpr uint32_t kTechPotWords     = kTechPotTechs / 32u;
 
 struct alignas(64) CountryTechPotEntry {
-    std::atomic<uint64_t>       epoch_state{0ULL}; // (ep63 << 1) | 1 = clearing, (ep63 << 1) = ready
+    std::atomic<uint64_t>       epoch_state{0ULL};
     std::atomic<const uint8_t*> country_ptr{nullptr};
     uint64_t                    pad[6]{};
     std::atomic<uint64_t>       words[kTechPotWords]{};
@@ -1087,7 +1080,6 @@ struct TechPotMainRoGuard {
 bool VerifyTechCheckPotentialLayout(uintptr_t fn_va) noexcept {
     uint8_t buf[0x1E0u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
-    // Verify 0x00858752 offsets: +0x71, +0x18, +0xA60 bit 2, +0x344, +0x2B8->v[+8].
     bool has_71 = false, has_18 = false, has_a60 = false, has_344 = false;
     bool has_2b8_call = false;
     for (size_t i = 0u; i + 17u <= sizeof(buf); ++i) {
@@ -1152,7 +1144,6 @@ uint8_t __fastcall DetourTechCheckPotential(const uint8_t* tech, const uint8_t* 
         const uint32_t cidx = *reinterpret_cast<const uint32_t*>(country + 0x20u) & 0x00FFFFFFu;
         const int32_t  tid  = *reinterpret_cast<const int32_t*>(tech + 0x08u);
 
-        // Primary lock-free per-country 2-bit atomic bitmap (0% capacity misses!)
         if (cidx < kTechPotCountries && static_cast<uint32_t>(tid) < kTechPotTechs) {
             uint64_t ep63 = ep & 0x7FFFFFFFFFFFFFFFULL;
             if (ep63 == 0ULL) ep63 = 1ULL;
@@ -1207,7 +1198,6 @@ uint8_t __fastcall DetourTechCheckPotential(const uint8_t* tech, const uint8_t* 
             }
         }
 
-        // Overflow ID fallback: TLS L1 + L2 seqlock
         const uint64_t raw_ep = ep & 0x3FFFFFFFFFFFFFFFULL;
         const uint64_t ep_ovf = raw_ep ? raw_ep : 1ULL;
         const TechPotKey key{tech, country};
@@ -1232,7 +1222,6 @@ uint8_t __fastcall DetourTechCheckPotential(const uint8_t* tech, const uint8_t* 
         return res;
     }
 
-    // Main-thread caching is valid only inside scoped RO windows (tech_pot_main_ro or Opinion RO).
     uint64_t main_ep = 0ULL;
     if (t_tech_pot_main_ro_depth > 0u) {
         main_ep = 0x4000000000000000ULL | (t_tech_pot_main_ro_gen & 0x3FFFFFFFFFFFFFFFULL);
@@ -1261,18 +1250,15 @@ uint8_t __fastcall DetourTechCheckPotential(const uint8_t* tech, const uint8_t* 
 
 constexpr uint32_t kTechBitsetMaxCountries = 4096u;
 constexpr uint32_t kTechBitsetMaxTechs     = 8192u;
-constexpr uint32_t kTechBitsetWords        = kTechBitsetMaxTechs / 64u; // 128 x 64 = 8192 bits (1 KB)
+constexpr uint32_t kTechBitsetWords        = kTechBitsetMaxTechs / 64u;
 constexpr uint32_t kTechBitsetFastTiers    = 16u;
 constexpr uint32_t kTechBitsetMaxExtra     = 64u;
 
-// Immutable per-tech_id pointer & tier tables populated lazily during tech_status_a bitset build
 std::atomic<const uint8_t*> g_tech_ptr_by_id[kTechBitsetMaxTechs]{};
 std::atomic<int32_t>        g_tech_tier_by_id[kTechBitsetMaxTechs]{};
 std::atomic<uint64_t>       g_global_tier_bits[kTechBitsetFastTiers][kTechBitsetWords]{};
 std::atomic<uint8_t>        g_has_tier_gt16{0u};
 
-// 2-gen lock-free tri-state bitset: odd epoch_state = zeroing; writer publishes pass[w](release)
-// BEFORE known[w](release), reader loads known[w](acquire) BEFORE pass[w](acquire).
 struct alignas(64) CountryBTechEntry {
     std::atomic<uint64_t>       epoch_state{0ULL};
     std::atomic<const uint8_t*> country_ptr{nullptr};
@@ -1316,7 +1302,6 @@ struct CountryBTechTable {
 CountryBTechTable g_country_b_tech_tbl;
 bool              g_country_b_tech_ready = false;
 
-// Per-thread TLS cache for tech_status_a researched tech bitsets (128 sets x 2 ways = 256 slots)
 struct TechStatusABitsetSlot {
     uint64_t       epoch            = 0ULL;
     const uint8_t* tech_status_a    = nullptr;
@@ -1369,7 +1354,6 @@ bool DecodeNumResearchableTechsHelper(uintptr_t fn_va) noexcept {
     uint8_t buf[0x100u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
 
-    // Verify CountResearchableTechs offsets: tech+0x4A0, tech+0x6E0, status+0x1AE4.
     bool has_4a0 = false;
     bool has_6e0 = false;
     bool has_1ae4 = false;
@@ -1649,14 +1633,12 @@ bool TryEvalNumResearchableTechsBitset(const uint8_t* tech_status_a,
                     if (b_entry.epoch_state.load(std::memory_order_acquire) != ep_ready) {
                         return false;
                     }
-                    // STRICT ORDERING: pass MUST be published BEFORE known!
                     if (to_pass != 0ULL) {
                         b_entry.pass[w].fetch_or(to_pass, std::memory_order_release);
                     }
                     b_entry.known[w].fetch_or(to_known, std::memory_order_release);
                 }
 
-                // Load pass AFTER observing known (acquire)
                 const uint64_t p_word = b_entry.pass[w].load(std::memory_order_acquire);
                 const uint64_t hit = a_all & p_word;
                 if (hit != 0ULL) {
@@ -1761,7 +1743,6 @@ int32_t __fastcall DetourGetNumResearchableTechs(const void* tech_mgr,
     return res;
 }
 
-// CHasModifierTrigger (0x01B06B30): 4096-slot Bloom prefilter (cnt >= 16) + 4-way unrolled scan
 __forceinline bool ScanMod40Unrolled(const uint8_t* entries40, int32_t count, const void* target) noexcept {
     const uint8_t* p = entries40 + 8u;
     int32_t i = 0;
@@ -1783,7 +1764,6 @@ __forceinline bool ScanMod40Unrolled(const uint8_t* entries40, int32_t count, co
     return false;
 }
 
-// 1024-slot cache-line-isolated lock-free seqlock table for pure galaxy-planet-local CAnyGalaxyPlanetTrigger
 struct alignas(64) AnyGalPlanetSlot {
     std::atomic<uint32_t> seq{0u};
     uint8_t               val = 0u;
@@ -1811,7 +1791,6 @@ void DecodeAnyGalaxyPlanetHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x1C0u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return;
 
-    // 1. Decode g_Galaxy slot: `48 8B 05 <disp32> 8B B8 C4 03 00 00`
     for (size_t i = 0u; i + 13u <= sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x05u &&
             buf[i + 7u] == 0x8Bu && buf[i + 8u] == 0xB8u &&
@@ -1824,7 +1803,6 @@ void DecodeAnyGalaxyPlanetHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 2. Fallback decode of CEventScope::operator= (`48 8D 4C 24 20 E8 <rel32>` before `49 8B 47 30`)
     if (!g_fn_event_scope_assign) {
         for (size_t i = 0x100u; i + 15u <= sizeof(buf); ++i) {
             if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x4Cu &&
@@ -1840,7 +1818,6 @@ void DecodeAnyGalaxyPlanetHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 3. Fallback decode of CEventScope::IsValid (`48 8D 4C 24 20 E8 <rel32> 84 C0 74`)
     if (!g_fn_event_scope_isvalid) {
         for (size_t i = 0x160u; i + 13u <= sizeof(buf); ++i) {
             if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x4Cu &&
@@ -2028,7 +2005,6 @@ uint8_t __fastcall DetourAnyGalaxyPlanetEval(const uint8_t* self, void* scope) n
         return res;
     }
 
-    // Mixed trigger: filter via epoch-keyed modifier->planet_ids index if any direct AND child is CHasModifierTrigger
     if (g_galaxy_slot && g_pool0_slot && g_null0_slot &&
         g_addr_scope_vtbl_a && g_addr_scope_vtbl_b &&
         g_fn_event_scope_isvalid && g_fn_event_scope_dtor) {
@@ -2057,7 +2033,7 @@ uint8_t __fastcall DetourAnyGalaxyPlanetEval(const uint8_t* self, void* scope) n
                         break;
                     }
                     if (cand_ovf != 0u) {
-                        continue; // Try another CHasModifierTrigger child if present
+                        continue;
                     }
                     if (cand_cnt == 0u) {
                         if (ExtTlsState* tls = GetExtTls()) BumpStatCold4096(g_stat_r7b, tls->acc_r7b);
@@ -2093,7 +2069,6 @@ uint8_t __fastcall DetourAnyGalaxyPlanetEval(const uint8_t* self, void* scope) n
     return g_orig_any_galaxy_planet(self, scope);
 }
 
-// CAnyOwnedShipTrigger::Evaluate (0x01A8DC80): single-pass streaming + CShip devirt.
 using FnAnyOwnedShip = uint8_t(__fastcall*)(const uint8_t* self, void* scope);
 FnAnyOwnedShip g_orig_any_owned_ship = nullptr;
 L2SeqlockCache<AnyOwnedShipKey, uint8_t, 128u> g_l2_any_owned_ship;
@@ -2108,9 +2083,8 @@ __forceinline bool IsSimpleCountryScope(const uint8_t* scope) noexcept {
            (prev == scope || prev == nullptr);
 }
 
-// Lazily verified CShip vtable tuple (vt00+0x20, vt20+0x70, vt40+0x90/+0x120/+0x318, mod_vt+0x78).
 struct CShipDevirtState {
-    std::atomic<uint32_t> ready{0u}; // 0=init, 1=probing, 2=verified
+    std::atomic<uint32_t> ready{0u};
     std::atomic<uint32_t> tries{0u};
     uintptr_t             vt00   = 0u;
     uintptr_t             vt20   = 0u;
@@ -2182,8 +2156,6 @@ __forceinline bool VerifyCompareTrigEvalFn(uintptr_t v3) noexcept {
     if (v3 == g_addr_cmp_trig_eval.load(std::memory_order_acquire)) return true;
     uint8_t b[0x50u]{};
     if (!perf_hook::SafeReadBytes(v3, b, sizeof(b))) return false;
-    // Verify 0x01AF5600 structural bytes:
-    // call [rax+0xF0] (FF 90 F0 00 00 00), lea rcx,[rbx+0x80] (48 8D 8B 80 00 00 00), mov ecx,[rbx+0x78] (8B 4B 78)
     bool has_call_f0 = false;
     bool has_lea_80  = false;
     bool has_op_78   = false;
@@ -2246,7 +2218,6 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
     const bool      is_and   = IsAndTriggerFnAddr(self_vf8);
     const int32_t   ch_cnt   = is_and ? *reinterpret_cast<const int32_t*>(self + 0x8Cu) : -1;
 
-    // Detect single constant CCheckModifierValueTrigger child for zero-CEventScope inline eval
     bool    fast_const_mod_val      = false;
     bool    fast_mod_unused_matches = false;
     int32_t fast_cmp_op             = 0;
@@ -2271,8 +2242,6 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
                     fast_mod_id        = *reinterpret_cast<const int32_t*>(ch + 0x450u);
                     fast_rhs_val       = *reinterpret_cast<const int64_t*>(ch + 0x80u + 0x3C8u);
 
-                    // g_ModDefDB bit-29 (bModUsed) fast-exit: every CModifier key insertion sets bit 29.
-                    // When bit 29 is 0, lhs is guaranteed 0LL for every ship in the game!
                     if (g_mod_def_cnt_slot && fast_mod_id >= 0) {
                         const int32_t mod_cnt = *reinterpret_cast<const int32_t*>(g_mod_def_cnt_slot);
                         if (fast_mod_id < mod_cnt) {
@@ -2346,7 +2315,6 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
     using FnGetMod      = const uint8_t*(__fastcall*)(const void*);
 
     auto eval_fleet_ships = [&](const uint8_t* fleet) noexcept -> int {
-        // Returns: 0 = no match, 1 = matched, -1 = fallback to orig
         if (!fleet) return 0;
         const int32_t scnt = *reinterpret_cast<const int32_t*>(fleet + 0x32Cu);
         if (scnt <= 0) return 0;
@@ -2395,7 +2363,6 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
 
             uint32_t actual_sid = 0xFFFFFFFFu;
             if (is_std_ship) {
-                // Devirtualized vcall #1 (0x00DC2550 + 0x00DCA5C0) & vcall #2 (ship->vfn[+0x20] == ret true):
                 if (*reinterpret_cast<const int64_t*>(ship + 0xB00u) <= 0LL ||
                     (((*reinterpret_cast<const uint32_t*>(ship + 0x510u)) >> 3u) & 1u) != 0u) {
                     continue;
@@ -2403,10 +2370,8 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
                 actual_sid = *reinterpret_cast<const uint32_t*>(ship + 0x18u);
                 if (actual_sid == 0xFFFFFFFFu) continue;
             } else {
-                // Verified in 0x0199B510: call vfn[+0x70](ship + 0x20) (v[14])
                 if (!CallVtableBoolFast(ship + 0x20u, 0x70u)) continue;
 
-                // Verified in 0x00428184 (CEventScope::IsValid for type == 8):
                 actual_sid = *reinterpret_cast<const uint32_t*>(ship + 0x18u);
                 if (actual_sid == 0xFFFFFFFFu) continue;
                 if (!CallVtableBoolFast(ship, 0x20u)) continue;
@@ -2420,7 +2385,6 @@ uint8_t __fastcall DetourAnyOwnedShipEval(const uint8_t* self, void* scope) noex
                 const uint8_t* mod = nullptr;
                 bool mod_valid     = false;
                 if (is_std_ship) {
-                    // Devirtualized vcalls #3 (0x001CA280), #4 (0x001CA220), and #5 (mod->vfn[+0x78]):
                     mod = ship + 0xB88u;
                     mod_valid = (*reinterpret_cast<const uintptr_t*>(mod) == std_mod_vt) ||
                                 CallVtableBoolFast(mod, 0x78u);
@@ -2588,25 +2552,28 @@ uint8_t __fastcall DetourHasModifierTrigEval(const uint8_t* self, const uint8_t*
     const uint8_t* arr   = nullptr;
     int32_t        count = 0;
 
-    if (stype == 0x02ull) { // Planet (inline pool0/null0 +0x20, array +0x268/+0x274)
-        const uint32_t id   = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
-        const uint8_t* slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+    if (stype == 0x02ull) {
+        const uint8_t* slot = *reinterpret_cast<const uint8_t* const*>(scope + 0x1Cu);
+        if (!slot) {
+            const uint32_t id = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
+            slot = ResolvePoolObj(g_pool0_slot, g_null0_slot, id, 0x18u);
+        }
         if (!slot) return 0u;
         const uint8_t* obj = slot + 0x20u;
         count = *reinterpret_cast<const int32_t*>(obj + 0x274u);
         if (count <= 0) return 0u;
         arr = *reinterpret_cast<const uint8_t* const*>(obj + 0x268u);
-    } else if (stype == 0x04ull) { // Country (+0x1EB0/+0x1EBC)
+    } else if (stype == 0x04ull) {
         const uint8_t* obj = ResolveCountryFromScope(scope);
         count = *reinterpret_cast<const int32_t*>(obj + 0x1EBCu);
         if (count <= 0) return 0u;
         arr = *reinterpret_cast<const uint8_t* const*>(obj + 0x1EB0u);
-    } else if (stype == 0x20ull) { // PopGroup (+0x428/+0x434)
+    } else if (stype == 0x20ull) {
         const uint8_t* obj = ResolvePopGroupFromScope(scope);
         count = *reinterpret_cast<const int32_t*>(obj + 0x434u);
         if (count <= 0) return 0u;
         arr = *reinterpret_cast<const uint8_t* const*>(obj + 0x428u);
-    } else if (stype == 0x80ull) { // GalacticObject / System (+0x738/+0x744)
+    } else if (stype == 0x80ull) {
         const uint8_t* obj = ResolveGalObjFromScope(scope);
         count = *reinterpret_cast<const int32_t*>(obj + 0x744u);
         if (count <= 0) return 0u;
@@ -2645,7 +2612,6 @@ uint8_t __fastcall DetourHasModifierTrigEval(const uint8_t* self, const uint8_t*
 }
 
 // Pure-Asm LTCG-Safe W^X Shrink-Wrapped Near Stub for 0x00DE4470 (ResolveScopeObject)
-// Touches ONLY {rax, rdx}; ZERO stack ops on hot paths; cold type==-1 calls abort_va.
 static inline void EmitLoadGlobalToRax(uint8_t*& p, uintptr_t slot_va) noexcept {
     const int64_t rel = static_cast<int64_t>(slot_va) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(p) + 7);
     if (rel >= INT32_MIN && rel <= INT32_MAX) {
@@ -2657,7 +2623,7 @@ static inline void EmitLoadGlobalToRax(uint8_t*& p, uintptr_t slot_va) noexcept 
         *p++ = 0x48u; *p++ = 0xB8u;
         std::memcpy(p, &slot_va, 8u);
         p += 8u;
-        *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u; // mov rax, [rax]
+        *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u;
     }
 }
 
@@ -2685,7 +2651,6 @@ bool InstallResolveScObjAsmStub(uintptr_t fn_va,
         return false;
     }
 
-    // Verify expected 7-byte prologue: `48 83 EC 28` (sub rsp, 0x28); `48 8B C1` (mov rax, rcx)
     static constexpr uint8_t kExp[7] = {0x48u, 0x83u, 0xECu, 0x28u, 0x48u, 0x8Bu, 0xC1u};
     uint8_t orig[7]{};
     if (!perf_hook::SafeReadBytes(fn_va, orig, sizeof(orig))) return false;
@@ -2704,16 +2669,16 @@ bool InstallResolveScObjAsmStub(uintptr_t fn_va,
     EmitLoadGlobalToRax(p, pool0_slot);
     *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xC0u;
     uint8_t* j_p0_null1 = EmitJccRel32Placeholder(p, 0x84u);
-    *p++ = 0x8Bu; *p++ = 0xD1u;                                     // mov edx, ecx
-    *p++ = 0x81u; *p++ = 0xE2u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0x00u; // and edx, 0xFFFFFF
-    *p++ = 0x3Bu; *p++ = 0x50u; *p++ = 0x20u;                       // cmp edx, [rax+0x20]
-    uint8_t* j_p0_null2 = EmitJccRel32Placeholder(p, 0x83u);        // jae
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x40u; *p++ = 0x18u;         // mov rax, [rax+0x18]
-    *p++ = 0x48u; *p++ = 0x03u; *p++ = 0xD2u;                       // add rdx, rdx
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x44u; *p++ = 0xD0u; *p++ = 0x08u; // mov rax, [rax+rdx*8+8]
+    *p++ = 0x8Bu; *p++ = 0xD1u;
+    *p++ = 0x81u; *p++ = 0xE2u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0x00u;
+    *p++ = 0x3Bu; *p++ = 0x50u; *p++ = 0x20u;
+    uint8_t* j_p0_null2 = EmitJccRel32Placeholder(p, 0x83u);
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x40u; *p++ = 0x18u;
+    *p++ = 0x48u; *p++ = 0x03u; *p++ = 0xD2u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x44u; *p++ = 0xD0u; *p++ = 0x08u;
     *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xC0u;
     uint8_t* j_p0_null3 = EmitJccRel32Placeholder(p, 0x84u);
-    *p++ = 0x39u; *p++ = 0x48u; *p++ = 0x18u;                       // cmp [rax+0x18], ecx
+    *p++ = 0x39u; *p++ = 0x48u; *p++ = 0x18u;
     uint8_t* j_p0_ok = EmitJccRel32Placeholder(p, 0x84u);
 
     const uint8_t* lbl_p0_null = p;
@@ -2726,12 +2691,12 @@ bool InstallResolveScObjAsmStub(uintptr_t fn_va,
 
     const uint8_t* lbl_p0_ok = p;
     PatchRel32Here(j_p0_ok, lbl_p0_ok);
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC0u; *p++ = 0x20u;         // add rax, 0x20
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC0u; *p++ = 0x20u;
     *p++ = 0xC3u;
 
     const uint8_t* lbl_not_type0 = p;
     PatchRel32Here(j_not_type0, lbl_not_type0);
-    *p++ = 0x3Cu; *p++ = 0xFFu;                                     // cmp al, 0xFF
+    *p++ = 0x3Cu; *p++ = 0xFFu;
     uint8_t* j_abort = EmitJccRel32Placeholder(p, 0x84u);
 
     EmitLoadGlobalToRax(p, ship_pool_slot);
@@ -2759,7 +2724,7 @@ bool InstallResolveScObjAsmStub(uintptr_t fn_va,
 
     const uint8_t* lbl_sh_ok = p;
     PatchRel32Here(j_sh_ok, lbl_sh_ok);
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC0u; *p++ = 0x40u;         // add rax, 0x40
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC0u; *p++ = 0x40u;
     *p++ = 0xC3u;
 
     const uint8_t* lbl_ret_zero = p;
@@ -2770,17 +2735,16 @@ bool InstallResolveScObjAsmStub(uintptr_t fn_va,
 
     const uint8_t* lbl_abort = p;
     PatchRel32Here(j_abort, lbl_abort);
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u;         // sub rsp, 0x28
-    *p++ = 0x48u; *p++ = 0xB8u;                                     // mov rax, abort_va
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &abort_va, 8u);
     p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                                     // call rax
-    *p++ = 0xCCu;                                                   // int3
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0xCCu;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_R7b_ResolveScObj", fn_va, orig, sizeof(orig), stub);
 }
 
-// CGameRules Typed Wrapper ParFor Caches (0x0062BD90, 0x0062D9D0, 0x0062E5F0)
 using FnRulesHasBorders  = uint8_t(__fastcall*)(void* rules, const void* country);
 using FnRulesUncappedHab = uint8_t(__fastcall*)(void* rules, uint32_t species_id, uint32_t planet_id,
                                                 uint32_t country_id, void* tooltip);
@@ -2893,8 +2857,6 @@ uint8_t __fastcall DetourRulesFollowIdeo(void* rules, const void* pop_group) noe
     return res;
 }
 
-// CGameRule::Evaluate (0x00627F70) 5-arg ABI: cached only when tooltip==null, mode==0,
-// profiler off, read-only ParFor active, and scope is simple.
 using FnGameRuleEval = uint8_t(__fastcall*)(const uint8_t* rule,
                                             void* scope,
                                             void* tooltip,
@@ -2909,7 +2871,6 @@ L2SeqlockCache<GameRuleKey, uint8_t, 256u> g_l2_gamerule;
 bool VerifyGameRuleEvalLayout(uintptr_t fn_va) noexcept {
     uint8_t buf[0x220u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
-    // Verify 0x006280EC: mov rax, [r14+8]; mov rdx, r12; lea rcx, [r14+8]; call [rax+0x10]
     static constexpr uint8_t kPat[14] = {
         0x49u, 0x8Bu, 0x46u, 0x08u,
         0x49u, 0x8Bu, 0xD4u,
@@ -3036,7 +2997,6 @@ uint8_t __fastcall DetourGameRuleEval(const uint8_t* rule,
     return res;
 }
 
-// CPrerequisites::HasPrereqs (0x00B1CAF0) & CHasValidCivicTrigger (0x01B5C140)
 using FnHasPrereqs    = uint8_t(__fastcall*)(const uint8_t* prereqs, const void* tech_mgr, void* tooltip, int32_t depth);
 using FnPrereqElem    = uint8_t(__fastcall*)(const uint8_t* elem, const void* tech_mgr, void* tooltip, int32_t depth);
 using FnHasValidCivic = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* scope);
@@ -3081,7 +3041,6 @@ uint8_t __fastcall DetourHasPrereqs(const uint8_t* prereqs,
         }
     }
 
-    // Tight inline prereq loop skipping the 544B stack frame and CString ctor/dtor
     const uint8_t* const* arr = *reinterpret_cast<const uint8_t* const* const*>(prereqs + 0x10u);
     uint8_t res = 1u;
     const int32_t next_depth = depth + 1;
@@ -3102,7 +3061,6 @@ uint8_t __fastcall DetourHasPrereqs(const uint8_t* prereqs,
     return res;
 }
 
-// Live read-only civic membership pre-check (0x01B5C140 & 0x00787EC0); safe on Main & Worker threads.
 __forceinline bool CountryHasCivicInline(const uint8_t* self, const uint8_t* country) noexcept {
     const uint8_t* const civic = *reinterpret_cast<const uint8_t* const*>(self + 0x78u);
     if (!civic || !CallVtableBoolFast(civic, 0x08u)) return false;
@@ -3176,15 +3134,12 @@ uint8_t __fastcall DetourHasValidCivicEval(const uint8_t* self, const uint8_t* s
     return res;
 }
 
-// Baseline-SSE2 2-Wide 64-Bit Pointer Scans (0x01AFCC00 & 0x01AFD960)
 using FnHasTraitTrig  = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* scope);
 using FnGetTraitList  = const uint8_t*(__fastcall*)(const uint8_t* self, const uint8_t* scope);
 
 FnHasTraitTrig g_orig_has_trait_a = nullptr;
 FnHasTraitTrig g_orig_has_trait_b = nullptr;
 
-// Baseline SSE2 2-wide unaligned 64-bit pointer scan:
-// compares two 64-bit pointers per XMM load via _mm_cmpeq_epi32 + movemask_ps pairs {0x03, 0x0C}.
 __forceinline int32_t FindPtr64Sse2Impl(const uint64_t* arr, int32_t count, uint64_t target) noexcept {
     if (!arr || count <= 0) return -1;
     const uint32_t lo = static_cast<uint32_t>(target);
@@ -3228,7 +3183,7 @@ uint8_t __fastcall DetourHasTraitAEval(const uint8_t* self, const uint8_t* scope
 
     const uint64_t stype = *reinterpret_cast<const uint64_t*>(scope + 0x08u);
 
-    if (stype == 0x04ull) { // Country (+0x1A30 / +0x1A3C)
+    if (stype == 0x04ull) {
         const uint8_t*  country = ResolveCountryFromScope(scope);
         const int32_t   cnt     = *reinterpret_cast<const int32_t*>(country + 0x1A3Cu);
         if (cnt <= 0) return 0u;
@@ -3236,7 +3191,7 @@ uint8_t __fastcall DetourHasTraitAEval(const uint8_t* self, const uint8_t* scope
         const uint64_t  target  = *reinterpret_cast<const uint64_t*>(self + 0x78u);
         return FindPtr64Sse2Impl(arr, cnt, target) >= 0 ? 1u : 0u;
     }
-    if (stype == 0x8000000ull) { // Scope object at [scope+0x24]->[+0x18] (+0x4E0 / +0x4EC)
+    if (stype == 0x8000000ull) {
         const uint8_t* holder = *reinterpret_cast<const uint8_t* const*>(scope + 0x24u);
         const uint8_t* obj    = holder ? *reinterpret_cast<const uint8_t* const*>(holder + 0x18u) : nullptr;
         if (!obj) return 0u;
@@ -3289,7 +3244,6 @@ bool DecodeReconstructSubpathsHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x670u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
 
-    // 1. Decode `mov ecx, 0x20; call operator_new` (B9 20 00 00 00 E8 <rel32>)
     for (size_t i = 0u; i + 10u < sizeof(buf); ++i) {
         if (buf[i] == 0xB9u && buf[i + 1u] == 0x20u && buf[i + 2u] == 0x00u &&
             buf[i + 3u] == 0x00u && buf[i + 4u] == 0x00u && buf[i + 5u] == 0xE8u) {
@@ -3301,7 +3255,6 @@ bool DecodeReconstructSubpathsHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 2. Decode `lea rdx, [rbp+0x70]; mov rcx, r13; call rh_insert` (48 8D 55 70 49 8B CD E8 <rel32>)
     for (size_t i = 0u; i + 12u < sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x55u && buf[i + 3u] == 0x70u &&
             buf[i + 4u] == 0x49u && buf[i + 5u] == 0x8Bu && buf[i + 6u] == 0xCDu && buf[i + 7u] == 0xE8u) {
@@ -3346,13 +3299,16 @@ __forceinline void ReleaseRwSpinWrite(uint32_t* lock) noexcept {
 }
 
 __forceinline bool RhMapContainsKey(const uint8_t* map, uint64_t key, uint32_t hash) noexcept {
-    const uint32_t mask    = *reinterpret_cast<const uint32_t*>(map + 0x14u);
+    if (!map) return false;
+    const int32_t  cnt     = *reinterpret_cast<const int32_t*>(map + 0x10u);
     const uint8_t* buckets = *reinterpret_cast<const uint8_t* const*>(map + 0x08u);
+    if (!buckets || cnt <= 0) return false;
+    const uint32_t mask    = *reinterpret_cast<const uint32_t*>(map + 0x14u);
     const uint8_t* b       = buckets + (static_cast<size_t>(hash & mask) << 5u);
     uint8_t dist = 1u;
-    while (b[4] >= dist) {
+    while (b[4] != 0u && b[4] != 0xFFu && b[4] >= dist) {
         if (*reinterpret_cast<const uint64_t*>(b + 8u) == key) {
-            return b[4] != 0xFFu;
+            return true;
         }
         ++dist;
         b += 0x20u;
@@ -3388,7 +3344,6 @@ void* __fastcall DetourReconstructSubpaths(void* out_ret,
     while (cur) {
         tls_nodes.push_back(cur);
 
-        // Append 0x20-byte node to out_path doubly-linked list (bit-exact with 0x00849F91..0x0084A000)
         const uint8_t* obj       = *reinterpret_cast<const uint8_t* const*>(cur + 0x00u);
         const uint32_t obj_id    = obj ? *reinterpret_cast<const uint32_t*>(obj + 0x08u) : 0xFFFFFFFFu;
         const uint32_t edge_info = *reinterpret_cast<const uint32_t*>(cur + 0x18u);
@@ -3420,7 +3375,6 @@ void* __fastcall DetourReconstructSubpaths(void* out_ret,
         const size_t est_pairs = static_cast<size_t>(count) * static_cast<size_t>(count - 1) / 2u;
         if (tls_cands.capacity() < est_pairs) tls_cands.reserve(est_pairs);
 
-        // Compute all (key, hash, cost, hops) outside the global RW spinlock
         for (int32_t i = count - 1; i >= 1; --i) {
             const uint8_t* ni   = tls_nodes[static_cast<size_t>(i)];
             const int64_t  di   = *reinterpret_cast<const int64_t*>(ni + 0x10u);
@@ -3442,7 +3396,6 @@ void* __fastcall DetourReconstructSubpaths(void* out_ret,
             }
         }
 
-        // Hoist global RW spinlock to 1 READ lock + 0 or 1 WRITE lock
         AcquireRwSpinRead(rw_lock);
         for (const SubpathCand& c : tls_cands) {
             if (!RhMapContainsKey(cache_map, c.key, c.hash)) {
@@ -3490,7 +3443,6 @@ bool DecodeHasHostileFleetHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x270u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
 
-    // 1. CCloakingDetectionMap::Lookup: `lea rcx, [r8+0x1768]` (49 8D 88 68 17 00 00) -> `call rel32`
     if (!g_fn_hostile_cloak_det) {
         for (size_t i = 0u; i + 20u < sizeof(buf); ++i) {
             if (buf[i] == 0x49u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x88u &&
@@ -3510,7 +3462,6 @@ bool DecodeHasHostileFleetHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 2. CFleet::IsCloakedFor: `mov rdx, rbp; mov rcx, rbx; call rel32` (48 8B D5 48 8B CB E8)
     for (size_t i = 0u; i + 11u <= sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xD5u &&
             buf[i + 3u] == 0x48u && buf[i + 4u] == 0x8Bu && buf[i + 5u] == 0xCBu &&
@@ -3523,7 +3474,6 @@ bool DecodeHasHostileFleetHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 3. CCountry::GetIntelLevel: `mov r8d,[rbx+0x448]; mov edx,[r13+8]; mov rcx,rbp; call rel32`
     for (size_t i = 0u; i + 19u <= sizeof(buf); ++i) {
         if (buf[i] == 0x44u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x83u &&
             buf[i + 3u] == 0x48u && buf[i + 4u] == 0x04u && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u &&
@@ -3538,7 +3488,6 @@ bool DecodeHasHostileFleetHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 4 & 5. IsHostileAlt & IsFriendlyAlt: `mov rdx, rbp; mov rcx, rdi; call rel32` (48 8B D5 48 8B CF E8)
     for (size_t i = 0u; i + 18u <= sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xD5u &&
             buf[i + 3u] == 0x48u && buf[i + 4u] == 0x8Bu && buf[i + 5u] == 0xCFu &&
@@ -3546,7 +3495,6 @@ bool DecodeHasHostileFleetHelpers(uintptr_t fn_va) noexcept {
             int32_t rel = 0;
             std::memcpy(&rel, buf + i + 7u, 4u);
             const uintptr_t tgt = fn_va + i + 11u + static_cast<intptr_t>(rel);
-            // Friendly call is immediately followed by `neg al; sbb eax, eax; add eax, 2` (F6 D8 1B C0 83 C0 02)
             if (buf[i + 11u] == 0xF6u && buf[i + 12u] == 0xD8u && buf[i + 13u] == 0x1Bu &&
                 buf[i + 14u] == 0xC0u && buf[i + 15u] == 0x83u && buf[i + 16u] == 0xC0u &&
                 buf[i + 17u] == 0x02u) {
@@ -3612,7 +3560,6 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
         }
         if (!f) continue;
 
-        // 1. Cheap fleet-local active/ship-count filters (exact 0x009714C2..0x009714FA)
         const int32_t nships = *reinterpret_cast<const int32_t*>(f + 0x32Cu);
         const int32_t mia    = *reinterpret_cast<const int32_t*>(f + 0x1340u);
         if (nships != 0) {
@@ -3622,7 +3569,6 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
         const uint32_t fflags = *reinterpret_cast<const uint32_t*>(f + 0x1268u);
         if ((fflags & 0x28u) != 0u || mia >= nships) continue;
 
-        // 2. Cheap stance/combat filter (arg4/arg5) BEFORE relation, cloak, and intel
         if (arg4 != 0u) {
             const uint8_t st = f[0x1280u];
             bool ok_stance = (st == 0u);
@@ -3642,7 +3588,6 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
             if (!ok_stance) continue;
         }
 
-        // 3. Cheap owner != country & relation check BEFORE expensive GetIntelLevel & cloak checks
         const uint32_t owner_id = *reinterpret_cast<const uint32_t*>(f + 0x448u);
         uint32_t rel_code = 0u;
         if (has_prev_owner && owner_id == prev_owner_id) {
@@ -3668,7 +3613,6 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
         }
         if (rel_code != rel_type) continue;
 
-        // 4. Lazy CCloakingDetectionMap::Lookup (0x00BFB320): called ONLY on a cloaked matching fleet!
         if (arg6 == 0u && ((fflags >> 13u) & 1u) != 0u) {
             if (g_fn_hostile_is_cloaked(f, country) != 0u) {
                 if (!cloak_det_loaded) {
@@ -3682,7 +3626,6 @@ const void* EvalHasHostileFleetFast(const uint8_t* sys,
             }
         }
 
-        // 5. Expensive CCountry::GetIntelLevel (0x00829A00) LAST
         if (arg7 > 0) {
             if (g_fn_hostile_get_intel(country, sys_id, owner_id) < arg7) {
                 continue;
@@ -3711,7 +3654,6 @@ const void* __fastcall DetourHasHostileFleetFor(const void* sys,
     const auto* sys_b     = static_cast<const uint8_t*>(sys);
     const auto* country_b = static_cast<const uint8_t*>(country);
 
-    // Unconditional Main + Worker 2-insn early-out: 0 fleets in system always returns g_NullFleet!
     if (g_null_fleet_slot) {
         const int32_t fcnt = *reinterpret_cast<const int32_t*>(sys_b + 0x1274u);
         if (fcnt == 0 || rel_type > 3u) {
@@ -3786,7 +3728,6 @@ const void* __fastcall DetourHasHostileFleetFor(const void* sys,
     return res;
 }
 
-// Main-thread micro-hotspots: NeedsHullRegen, AddModifierScaled2, CalcSpeed, FleetFlagScan/Inactive, MarkDirtyRec.
 using FnNeedsHullRegen  = uint8_t(__fastcall*)(const uint8_t* ship);
 using FnAddModScaled2   = void(__fastcall*)(uint8_t* dst_mod, const uint8_t* src_mod, int64_t scale);
 using FnCalcSpeed       = int64_t*(__fastcall*)(const uint8_t* ship_size, int64_t* out_val, const uint8_t* mod);
@@ -3804,8 +3745,6 @@ FnFleetInactive  g_orig_fleet_inactive   = nullptr;
 uint8_t __fastcall DetourNeedsHullRegen(const uint8_t* ship) noexcept {
     if (!ship) return g_orig_needs_hull_regen(ship);
 
-    // Entry 3-field hoist: original can ONLY return 1 if (regen != 0 && max_h != 0 &&
-    // (regen > 0 ? cur_h < max_h : cur_h > 100000)). All earlier checks are read-only early-0 rejections.
     const int64_t regen = *reinterpret_cast<const int64_t*>(ship + 0x1028u);
     const int64_t max_h = *reinterpret_cast<const int64_t*>(ship + 0xFB8u);
     if (regen == 0LL || max_h == 0LL) {
@@ -3975,7 +3914,6 @@ uint8_t __fastcall DetourFleetFlagScan(const uint8_t* fleet) noexcept {
         const uint8_t* tbl = vfn(holder);
         const int32_t  didx = *reinterpret_cast<const int32_t*>(holder + 0x52Cu);
 
-        // Deduplicate consecutive identical (design_table, design_idx) pairs (homogeneous fleets!)
         if (tbl == prev_tbl && didx == prev_idx) {
             continue;
         }
@@ -4039,10 +3977,10 @@ bool InstallMarkDirtyXchgStub(uintptr_t site_va) noexcept {
 
     uint8_t* p = stub;
     static constexpr uint8_t kBody[] = {
-        0xB8u, 0x01u, 0x00u, 0x00u, 0x00u,             // mov eax, 1
-        0x38u, 0x81u, 0x08u, 0x01u, 0x00u, 0x00u,      // cmp byte ptr [rcx+0x108], al
-        0x74u, 0x06u,                                  // je skip_xchg
-        0x86u, 0x81u, 0x08u, 0x01u, 0x00u, 0x00u       // xchg byte ptr [rcx+0x108], al
+        0xB8u, 0x01u, 0x00u, 0x00u, 0x00u,
+        0x38u, 0x81u, 0x08u, 0x01u, 0x00u, 0x00u,
+        0x74u, 0x06u,
+        0x86u, 0x81u, 0x08u, 0x01u, 0x00u, 0x00u
     };
     std::memcpy(p, kBody, sizeof(kBody));
     p += sizeof(kBody);
@@ -4051,7 +3989,6 @@ bool InstallMarkDirtyXchgStub(uintptr_t site_va) noexcept {
     return perf_hook::InstallRawNear5Jump("STELLARIS_R15_MarkDirtyXchg", site_va, orig, sizeof(orig), stub);
 }
 
-// CArmyType::CanSpawnOnPlanet (0x00469310) & PopGroupModExtract (0x00743510)
 using FnArmyCanSpawn    = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* planet_sys, const uint8_t* species);
 using FnTrigEvalV3      = uint8_t(__fastcall*)(const uint8_t* trig, void* scope);
 using FnPopModExtract   = int64_t*(__fastcall*)(const uint8_t* pop_group, int64_t* out_val, const uint8_t* modifier);
@@ -4068,7 +4005,6 @@ bool DecodePopModExtractHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x280u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
 
-    // Locate first `mov r8d, dword ptr [rbp+0x198]` (44 8B 85 98 01 00 00)
     size_t p_id1 = 0u;
     for (size_t i = 0u; i + 7u < sizeof(buf); ++i) {
         if (buf[i] == 0x44u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x85u &&
@@ -4079,7 +4015,6 @@ bool DecodePopModExtractHelpers(uintptr_t fn_va) noexcept {
     }
     if (!p_id1) return false;
 
-    // Scan backwards from p_id1 for `mov rdx, [rip+rel32]` (48 8B 15) -> pool slot
     for (size_t i = p_id1; i >= 7u; --i) {
         const size_t k = i - 7u;
         if (buf[k] == 0x48u && buf[k + 1u] == 0x8Bu && buf[k + 2u] == 0x15u) {
@@ -4090,7 +4025,6 @@ bool DecodePopModExtractHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // Scan forward from p_id1 for `mov rcx, [rip+rel32]` (48 8B 0D) -> null slot
     for (size_t i = p_id1 + 7u; i + 7u < sizeof(buf); ++i) {
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x0Du) {
             int32_t rel = 0;
@@ -4100,7 +4034,6 @@ bool DecodePopModExtractHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // Locate second `mov r8d, dword ptr [rbp+0x198]` -> first `call rel32` (E8) -> rule check fn
     size_t p_id2 = 0u;
     for (size_t i = p_id1 + 7u; i + 7u < sizeof(buf); ++i) {
         if (buf[i] == 0x44u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x85u &&
@@ -4144,7 +4077,7 @@ uint8_t __fastcall DetourArmyCanSpawn(const uint8_t* self,
 
     LightEventScope main_scope;
     InitLightScopeBase(main_scope, 0x10000000000ull, *reinterpret_cast<const uint32_t*>(planet_sys + 0x10u));
-    *reinterpret_cast<void**>(main_scope.ptr() + 0x38u) = from_scope.ptr(); // from = &from_scope
+    *reinterpret_cast<void**>(main_scope.ptr() + 0x38u) = from_scope.ptr();
 
     const uint8_t*  trig = self + 0x548u;
     const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(trig);
@@ -4195,7 +4128,6 @@ int64_t* __fastcall DetourPopModExtract(const uint8_t* pop_group,
         return g_orig_pop_mod_extract(pop_group, out_val, modifier);
     }
 
-    // Single-pass extraction for modifier IDs {6, 7, 8, 9, 10, 11, 12, 13, 14}
     const int32_t  count = *reinterpret_cast<const int32_t*>(modifier + 0x1Cu);
     const int32_t* keys  = (count > 0) ? *reinterpret_cast<const int32_t* const*>(modifier + 0x10u) : nullptr;
     const int64_t* vals  = (count > 0) ? *reinterpret_cast<const int64_t* const*>(modifier + 0x38u) : nullptr;
@@ -4214,7 +4146,6 @@ int64_t* __fastcall DetourPopModExtract(const uint8_t* pop_group,
     const int64_t base_sum = (v6 + v7 + v12 + v13) * pop_size;
     int64_t       mult     = 100000LL + v8 + v14;
 
-    // Single pool lookup for [pop_group + 0x198] (replaces 2 separate lookups in vanilla)
     const uint32_t obj_id = *reinterpret_cast<const uint32_t*>(pop_group + 0x198u);
     const uint8_t* obj    = ResolvePoolObj(g_pop_mod_pool_slot, g_pop_mod_null_slot, obj_id, 0x10u);
 
@@ -4240,7 +4171,6 @@ int64_t* __fastcall DetourPopModExtract(const uint8_t* pop_group,
     return out_val;
 }
 
-// CRandom::GenerateBulk (0x01C358B0), ShipCombatWorker (0x002EE140),
 using FnRandGenBulk        = void(__fastcall*)(const char* file, int32_t line, uint32_t* out, uint32_t count);
 using FnParForRangeWorker  = void(__fastcall*)(const uint8_t* ctx, const int32_t* range);
 using FnGetThreadCtx       = void*(__fastcall*)();
@@ -4450,7 +4380,6 @@ bool DecodeShipCombatWorkerHelpers(uintptr_t worker_va, uintptr_t upd_combat_va)
             fn_tctx  = dec_rel32(worker_va + i + 5u, buf + i + 1u);
             fn_wslot = dec_rel32(worker_va + i + 13u, buf + i + 9u);
         }
-        // Decode all 3 SObj0xAA vtables from the untouched epilogue destructor
         if (!vt0 &&
             buf[i] == 0x4Cu && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x3Du &&
             buf[i + 7u] == 0x4Cu && buf[i + 8u] == 0x8Du && buf[i + 9u] == 0x25u) {
@@ -4508,7 +4437,6 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
         return;
     }
 
-    // Hoist TLS worker progress slot lookup ONCE outside the ship loop
     uint8_t* const worker_slot  = g_sw_fn_get_worker_slot(g_sw_fn_get_thread_ctx());
     int32_t* const slot_idx_ptr = worker_slot ? reinterpret_cast<int32_t*>(worker_slot + 0x10u) : nullptr;
 
@@ -4519,7 +4447,6 @@ void __fastcall DetourShipCombatWorker(const uint8_t* ctx, const int32_t* range)
 
     const uint32_t rh_mask  = *reinterpret_cast<const uint32_t*>(tgt_cache + 0x14u);
 
-    // Register-cache last fleet resolution & target bucket across clustered ships
     uint32_t       last_fid     = 0xFFFFFFFFu;
     bool           last_valid   = false;
     bool           last_combat  = false;
@@ -4646,7 +4573,6 @@ void __fastcall DetourFcFindTargetsWorker(const uint8_t* ctx, const int32_t* ran
         return;
     }
 
-    // Hoist TLS worker progress slot lookup ONCE outside the fleet loop
     uint8_t* const worker_slot  = g_fw_fn_get_worker_slot(g_fw_fn_get_thread_ctx());
     int32_t* const slot_idx_ptr = worker_slot ? reinterpret_cast<int32_t*>(worker_slot + 0x10u) : nullptr;
 
@@ -4687,8 +4613,6 @@ void __fastcall DetourFcFindTargetsWorker(const uint8_t* ctx, const int32_t* ran
     }
 }
 
-// FindSystemFleetAction (find_closest_system + find_random_system):
-// preserves bit-exact (dist, orig_idx) tie-breaking, fixed-point distance math, and PRNG sequence.
 using FnFindSysFleetAct = void(__fastcall*)(uint8_t* action, const uint8_t* fleet);
 using FnFsfaPrng        = int32_t(__fastcall*)(const char* file, int32_t line);
 using FnFsfaDist        = int64_t*(__fastcall*)(const int64_t* vec2, int64_t* out_dist);
@@ -4725,13 +4649,12 @@ uint32_t          g_fsfa_off_out_sys_id     = 0x19Cu;
 bool              g_fsfa_dist_inline_ok     = false;
 bool              g_fsfa_ready              = false;
 
-// Lazily cached inline coordinate offset for CGalacticObject+0x28->vt[+8]()
 std::atomic<uintptr_t> g_fsfa_coord_vtbl{0u};
 std::atomic<int32_t>   g_fsfa_coord_off{0};
 
 struct FsfaDistEntry {
     int64_t  dist;
-    uint32_t idx_valid; // (original_idx << 1) | (sys_valid ? 1u : 0u)
+    uint32_t idx_valid;
     uint32_t sys_id;
 };
 static_assert(sizeof(FsfaDistEntry) == 16u, "FsfaDistEntry must be 16 bytes");
@@ -4764,8 +4687,6 @@ __forceinline void FsfaBuildMinHeap4(FsfaDistEntry* heap, size_t n) noexcept {
 }
 
 __forceinline int64_t FsfaFixedSq1e5Exact(int64_t v) noexcept {
-    // Bit-exact match of CFixedPoint squared term (FixedMul(v, v) at 1e5 scale).
-    // Fast path when |v| <= 0xB504F333 (3037000499): v * v fits in signed int64 without overflow.
     if (static_cast<uint64_t>(v) + 0xB504F333ULL <= 0x16A09E666ULL) [[likely]] {
         return (v * v) / 100000LL;
     }
@@ -4799,7 +4720,6 @@ __forceinline const uint8_t* FsfaGetGalObjCoordSlow(const uint8_t* sys) noexcept
     if (cached_vt == 0u && vfn > 0x10000u) {
         uint8_t b[8]{};
         if (perf_hook::SafeReadBytes(vfn, b, sizeof(b))) {
-            // `lea rax, [rcx + disp32]; ret` (48 8D 81 <disp32> C3)
             if (b[0] == 0x48u && b[1] == 0x8Du && b[2] == 0x81u && b[7] == 0xC3u) {
                 int32_t disp = 0;
                 std::memcpy(&disp, b + 3u, 4u);
@@ -4807,7 +4727,6 @@ __forceinline const uint8_t* FsfaGetGalObjCoordSlow(const uint8_t* sys) noexcept
                 g_fsfa_coord_vtbl.store(vt, std::memory_order_release);
                 return sub + disp;
             }
-            // `lea rax, [rcx + disp8]; ret` (48 8D 41 <disp8> C3)
             if (b[0] == 0x48u && b[1] == 0x8Du && b[2] == 0x41u && b[4] == 0xC3u) {
                 const int32_t disp = static_cast<int32_t>(static_cast<int8_t>(b[3]));
                 g_fsfa_coord_off.store(disp, std::memory_order_relaxed);
@@ -4895,7 +4814,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
     uint32_t off_out_sys_id   = 0u;
     int32_t  prng_line        = 0;
 
-    // 1. Prologue: gal_pool, off_fleet_sys_id, null_gal, gamestate
     for (size_t i = 0u; i + 14u <= 0xD0u; ++i) {
         if (!gal_pool_slot && buf[i] == 0x4Cu && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x05u) {
             gal_pool_slot = dec_rel32(fn_va + i + 7u, buf + i + 3u);
@@ -4915,7 +4833,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 2. Action def / mode / trigger dispatch offsets
     for (size_t i = 0x80u; i + 12u <= 0x110u; ++i) {
         if (buf[i] == 0x49u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x45u &&
             buf[i + 4u] == 0x0Fu && buf[i + 5u] == 0xB6u && buf[i + 6u] == 0x48u &&
@@ -4927,7 +4844,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 3. Mode 1 stars array offsets, CEventScope ctor, and root/from/prev offsets
     for (size_t i = 0xC0u; i + 12u <= 0x1A0u; ++i) {
         if (!off_stars_cnt && buf[i] == 0x4Cu && buf[i + 1u] == 0x63u && buf[i + 2u] == 0xB6u) {
             std::memcpy(&off_stars_cnt, buf + i + 3u, 4u);
@@ -4964,7 +4880,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 4. Mode 1 PRNG call (`mov edx, line; lea rcx, [rip+file]; call prng; cdq; idiv r14d`)
     for (size_t i = 0x150u; i + 21u <= 0x260u; ++i) {
         if (buf[i] == 0xBAu &&
             buf[i + 5u] == 0x48u && buf[i + 6u] == 0x8Du && buf[i + 7u] == 0x0Du &&
@@ -4978,7 +4893,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
         }
     }
 
-    // 5. Script profiler flag, scope dtor, distance helper, stable_sort check, and epilogue
     for (size_t i = 0x1E0u; i + 27u <= sizeof(buf); ++i) {
         if (!script_prof_va &&
             buf[i] == 0x80u && buf[i + 1u] == 0x3Du &&
@@ -5026,7 +4940,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
         return false;
     }
 
-    // 6. Verify sort_small uses signed ascending int64 comparator (`cmp rcx, [rsi]; jge` & `cmp rcx, [rax]; jl`)
     uint8_t sort_buf[0xA0u]{};
     if (!perf_hook::SafeReadBytes(sort_small_va, sort_buf, sizeof(sort_buf))) return false;
     bool has_cmp_jge = false;
@@ -5041,7 +4954,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
     }
     if (!has_cmp_jge || !has_cmp_jl) return false;
 
-    // 7. Decode CEventScope ctor vtables & SetSeed(0) hash constants (zero hardcoded magic)
     uint8_t ctor_buf[0x90u]{};
     if (!perf_hook::SafeReadBytes(fn_scope_ctor, ctor_buf, sizeof(ctor_buf))) return false;
     uintptr_t vtbl_a      = 0u;
@@ -5084,7 +4996,6 @@ bool DecodeFindSystemFleetActionHelpers(uintptr_t fn_va) noexcept {
     sv = sv * c3;
     sv = (sv >> 8u) ^ sv;
 
-    // 8. Verify fn_dist fixed-point squared norm constants so inline math is 100% verified
     uint8_t dist_buf[0x40u]{};
     bool dist_ok = false;
     if (perf_hook::SafeReadBytes(fn_dist, dist_buf, sizeof(dist_buf))) {
@@ -5189,14 +5100,13 @@ void __fastcall DetourFindSystemFleetAction(uint8_t* action, const uint8_t* flee
     const uint32_t       gal_cap     = gal_pool ? *reinterpret_cast<const uint32_t*>(gal_pool + 0x20u) : 0u;
     const uint32_t       null_gal_id = *reinterpret_cast<const uint32_t*>(null_gal + 0x08u);
 
-    // Build exact bit-identical LightEventScope matching 0x429770 + action root/from/prev
     LightEventScope sc;
     uint8_t* const sc_p = sc.ptr();
     stellaris_common::InitLightScopeBase(sc_p, g_fsfa_scope_vtbl_a, g_fsfa_scope_vtbl_b, g_fsfa_scope_seed_a);
     *reinterpret_cast<uint64_t*>(sc_p + 0x08u)  = 0x80ULL;
-    *reinterpret_cast<uintptr_t*>(sc_p + 0x30u) = *reinterpret_cast<const uintptr_t*>(action + g_fsfa_off_act_root); // +0x30 root
-    *reinterpret_cast<uintptr_t*>(sc_p + 0x38u) = *reinterpret_cast<const uintptr_t*>(action + g_fsfa_off_act_from); // +0x38 from
-    *reinterpret_cast<uintptr_t*>(sc_p + 0x40u) = reinterpret_cast<uintptr_t>(action + g_fsfa_off_act_prev);         // +0x40 prev
+    *reinterpret_cast<uintptr_t*>(sc_p + 0x30u) = *reinterpret_cast<const uintptr_t*>(action + g_fsfa_off_act_root);
+    *reinterpret_cast<uintptr_t*>(sc_p + 0x38u) = *reinterpret_cast<const uintptr_t*>(action + g_fsfa_off_act_from);
+    *reinterpret_cast<uintptr_t*>(sc_p + 0x40u) = reinterpret_cast<uintptr_t>(action + g_fsfa_off_act_prev);
 
     const uintptr_t trig_vt     = *reinterpret_cast<const uintptr_t*>(trigger);
     const uintptr_t trig_v2     = *reinterpret_cast<const uintptr_t*>(trig_vt + 0x10u);
@@ -5221,8 +5131,6 @@ void __fastcall DetourFindSystemFleetAction(uint8_t* action, const uint8_t* flee
     uint32_t found_id = 0u;
 
     if (mode == 0u) {
-        // Mode 0 (find_closest_system): test sorted[0], then pop up to 64 via 4-ary min-heap
-        // on (dist, orig_idx), then finish with a distance-pruned scan preserving stable_sort order.
         const uint32_t origin_handle = *reinterpret_cast<const uint32_t*>(fleet + g_fsfa_off_fleet_sys_id);
         const uint8_t* origin_sys    = null_gal;
         FsfaResolveGalObjFast(gal_entries, gal_cap, null_gal, origin_handle, origin_sys);
@@ -5321,7 +5229,6 @@ void __fastcall DetourFindSystemFleetAction(uint8_t* action, const uint8_t* flee
             }
         }
     } else {
-        // Mode 1 (find_random_system): exact Fisher-Yates PRNG sequence via lazy 16-probe sparse swaps.
         struct FsfaSwapPatch {
             int32_t  pos;
             uint32_t val;
@@ -5406,7 +5313,7 @@ void __fastcall DetourFindSystemFleetAction(uint8_t* action, const uint8_t* flee
     }
 }
 
-} // namespace
+}
 
 void InstallLateGameExtAccel(uintptr_t host_base, const LateGameExtConfig& cfg) {
     if (!host_base) return;
@@ -5498,7 +5405,6 @@ void InstallLateGameExtAccel(uintptr_t host_base, const LateGameExtConfig& cfg) 
         }
     }
 
-    // GetNumResearchableTechs + AnyGalaxyPlanet + HasModifier + Pure-Asm ResolveScopeObject
     if (cfg.enable_tech_and_mod_trig) {
         if (s.rva_num_researchable_techs_fn) {
             DecodeNumResearchableTechsHelper(host_base + s.rva_num_researchable_techs_fn);
@@ -5707,7 +5613,6 @@ void InstallLateGameExtAccel(uintptr_t host_base, const LateGameExtConfig& cfg) 
         }
     }
 
-    // CRandom::GenerateBulk 4-way ILP CBRNG + ShipCombatWorker & FleetCombatFindTargetsWorker hoist/prefetch
     if (cfg.enable_main_micro_opts) {
         if (s.rva_rand_gen_bulk_fn && s.near_rand_gen_bulk_fn >= 5u &&
             DecodeRandGenBulkGlobals(host_base + s.rva_rand_gen_bulk_fn)) {
@@ -5967,4 +5872,4 @@ int32_t CountResearchableTechsBitsetForTest(const int32_t* a_tech_ids,
     return sum;
 }
 
-} // namespace stellaris_lgext
+}

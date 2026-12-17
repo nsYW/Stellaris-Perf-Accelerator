@@ -97,7 +97,6 @@ void __fastcall DetourRemoveAllDistricts(void* effect, void* scope) {
             g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
-        // Mirror vanilla CPlanet::IsValid() check: (*(planet+8)->vtable+8)(planet+8)
         void* iface = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(planet) + 8u);
         void** vtbl = *reinterpret_cast<void***>(iface);
         if (!vtbl || !vtbl[1]) return;
@@ -105,7 +104,6 @@ void __fastcall DetourRemoveAllDistricts(void* effect, void* scope) {
         if (reinterpret_cast<IsValidFn>(vtbl[1])(iface) == 0u) {
             return;
         }
-        // Guard vanilla 4.6.2 missing count==0 check on planet->m_Districts before accessing [0]
         const int32_t count = *reinterpret_cast<const int32_t*>(
             reinterpret_cast<uintptr_t>(planet) + g_rad_count_off);
         const uint32_t* data = *reinterpret_cast<const uint32_t* const*>(
@@ -114,7 +112,6 @@ void __fastcall DetourRemoveAllDistricts(void* effect, void* scope) {
             g_rad_crashes_prevented.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
-        // Guard against stale/destroyed district IDs that fall back to PAGE_READONLY g_NullDistrict
         if (g_rad_district_db_addr) {
             const uint8_t* db = *reinterpret_cast<const uint8_t* const*>(g_rad_district_db_addr);
             if (!db) {
@@ -213,7 +210,6 @@ void InitPlugin(HMODULE hMod) {
                 g_pe_summary, eng::os::GetTopologyInfo().summary);
     LogLine(msg);
 
-    // Resolve all Stellaris RVAs & offsets via 100% 0-RVA semantic anchors (+ optional disk cache)
     const bool use_sig_disk_cache = GetPrivateProfileIntA("general", "sig_disk_cache", 1, ini) != 0;
     const uint8_t body_contract_mode = static_cast<uint8_t>(
         GetPrivateProfileIntA("general", "body_contract_mode", 1, ini));
@@ -306,7 +302,6 @@ void InitPlugin(HMODULE hMod) {
     const bool dis_memory       = sub_disabled("memory", "mimalloc");
     const bool dis_crash_guard  = sub_disabled("crash_guard");
 
-    // Pin main simulation thread to P-Cores early + disable Win11 EcoQoS timer throttling
     const bool pin_hybrid = !dis_threadpool &&
                             (GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0);
     if (pin_hybrid && eng::os::IsAsymmetricTopology()) {
@@ -318,7 +313,6 @@ void InitPlugin(HMODULE hMod) {
         eng::os::DisableBackgroundTimerThrottleAndBoostPriority();
     }
 
-    // Zero-signature mimalloc v2.1.9 Auto-IAT + ntdll!Rtl*Heap shield (opt-in; 0 = Windows native LFH)
     bool slab_ok = false;
     if (!dis_memory && GetPrivateProfileIntA("memory", "mimalloc_slab", 0, ini) != 0) {
         if (engine_core::TryEnableLockMemoryPrivilege()) {
@@ -327,7 +321,6 @@ void InitPlugin(HMODULE hMod) {
         slab_ok = eng::slab::InitSlabAllocatorAutoIat(host_base, "stellaris.exe", "stellaris", log_path);
     }
 
-    // Startup VFS acceleration (auto-reclaimed to 0 MB on 1st DailyUpdate)
     bool vfs_ok = false;
     bool seq_ok = false;
     bool ff_ok  = false;
@@ -356,7 +349,6 @@ void InitPlugin(HMODULE hMod) {
         }
     }
 
-    // Install all inline hooks & code patches atomically inside a single W^X Near-5 batch
     eng::patch::InitNearPool(host_base);
     eng::patch::BeginHookBatch();
 
@@ -487,7 +479,6 @@ void InitPlugin(HMODULE hMod) {
     lg_cfg.strike_craft_full_simd  = GetPrivateProfileIntA("lategame_accel", "strike_craft_full_simd", 1, ini) != 0;
     lg_cfg.sys_fleet_summary_opt   = GetPrivateProfileIntA("lategame_accel", "sys_fleet_summary_opt", 1, ini) != 0;
 
-    // Avoid double-hooking 0x0072E280 when full strike-craft detour supersedes mid-function twin stub
     if (!dis_lategame && lg_cfg.strike_craft_full_simd && s.rva_mod_def_db_ptr && s.rva_strike_craft_launch &&
         s.rva_combat_regen_def && s.rva_econ_mod_twin && s.near_econ_mod_twin >= 5u) {
         sim_cfg.econ_mod_twin_simd = false;
@@ -545,7 +536,6 @@ void InitPlugin(HMODULE hMod) {
     dp_cfg.loop2_ship_prefetch      = GetPrivateProfileIntA("deep_accel", "loop2_ship_prefetch", 1, ini) != 0;
     dp_cfg.experimental_ship_planet = GetPrivateProfileIntA("deep_accel", "experimental_ship_planet", 0, ini) != 0;
 
-    // Clean hook-supersession guards: avoid overlapping mid-body patches when full entry detours are active
     if (!dis_main2322 && m23_cfg.aura_scratch_and_full && s.rva_collect_aura_sources_fn && s.near_collect_aura_sources_fn >= 5u) {
         dp_cfg.aura_sources_dedup_o1 = false;
     }
@@ -589,7 +579,6 @@ void InitPlugin(HMODULE hMod) {
     sd_cfg.gui_batch_delete_opt  = GetPrivateProfileIntA("sim_deep_accel", "gui_batch_delete_opt", 1, ini) != 0;
     sd_cfg.timer_dtor_o1_index   = GetPrivateProfileIntA("sim_deep_accel", "timer_dtor_o1_index", 0, ini) != 0;
     const bool sd_ok = !dis_sim_deep && stellaris_sim_deep::InitSimDeepAccel(host_base, sd_cfg);
-    // Avoid double-hooking CModifierNode::AddDependent when sim_deep already installed it
     if (sd_ok && sd_cfg.modnode_inval_opt && s.rva_modnode_add_dep_fn && s.near_modnode_add_dep_fn >= 5u &&
         s.rva_modsys_dirty_ins_fn && s.rva_modnode_inval_dep_fn && s.near_modnode_inval_dep_fn >= 5u &&
         s.rva_modmgr_ptr && s.rva_modnode_mark_rec_fn &&
@@ -652,7 +641,6 @@ void InitPlugin(HMODULE hMod) {
         stellaris_ultra::InitUltraAccel(host_base, ultra_cfg);
     }
 
-    // SIMD zlib-ng v2.2.4 drop-in bridge over Stellaris legacy scalar zlib 1.2.8
     uint32_t zng_hooks = 0u;
     if (!dis_zlib && GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
         ckit::zng::ZlibTargetAddresses za{};
@@ -801,7 +789,6 @@ void InitPlugin(HMODULE hMod) {
 void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
     if (!g_initialized) return;
     if (g_shutdown_done.exchange(true, std::memory_order_acq_rel)) return;
-    // Never block indefinitely on background thread joins while inside DllMain (OS Loader Lock).
     const bool no_thread_join = process_terminating || in_dllmain;
     stellaris_main2322::NotifyProcessShutdown();
     if (no_thread_join) {
@@ -838,7 +825,6 @@ void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
         eng::patch::UninstallAllHooks();
         eng::slab::ShutdownSlabAllocator();
     } else if (!process_terminating) {
-        // Under FreeLibrary DllMain: detach non-blocking IAT callbacks without thread joins or SuspendThread.
         ckit::vfs::DetachStartupFileAttrCacheIat();
         ckit::vfs::DetachStartupSeqReadHintIat();
         ckit::vfs::DetachStartupFindFirstAccelIat();
@@ -847,7 +833,7 @@ void ShutdownPlugin(bool process_terminating, bool in_dllmain) {
     eng::log::ShutdownAsyncLogger(no_thread_join);
 }
 
-} // namespace
+}
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {

@@ -4,23 +4,23 @@
 namespace stellaris_engine {
 
 struct EngineAccelConfig {
-    bool fleet_combat_cache_opt  = true; // Empty SObj0xAA insert skip + pre-reserve skip + miss static empty + POD move-ctor
-    bool check_mod_val_fuse      = true; // CCheckModifierValueTrigger::GetValue fast fuse
-    bool scope_switch_err_dedup  = true; // CScopeSwitchTrigger ErrorLog lock-free once-dedup
-    bool mod_children_devirt     = true; // CModifierChildren::Clear + CopyChildren devirtualization
-    bool sensor_bfs_dials        = true; // CCountry::ExpandSensorBFS Dial's O(V+E) buckets
-    bool tech_can_research_opt   = true; // CTechnology::CanResearch cheap-checks-first reorder
-    bool econ_twin_simd_patch    = true; // 8 EconCategory twins (24 scans) + sibling 0x04641CE
-    bool econ_red_zero_skip      = true; // ParallelEconResourceReduce 6 zero-skip atomic stubs
-    bool memfile_write_fast      = true; // CMemoryFile::Write fast EOF append + geometric grow
-    bool fixed_math_fast         = true; // FixedVec2::operator/= + CalcQuadModDiff1e5 fused SIMD
-    bool event_scope_isvalid_lut = true; // CEventScope::IsValid auto-decoded O(1) tzcnt LUT
-    bool event_scope_copy_fast   = true; // CEventScope::CopyCtor shallow POD fast path
-    bool staging_mov_reset_opt   = true; // ApplyMovementSerial + UpdateMovementParallel in-place reset
-    bool sensor_rules_tls_cache  = true; // HasFullSensorRange TLS cache + ParFor MT scope tracker
-    bool econ_scaled_pop_sum     = true; // AddEconScaledMod + SumPlanetPopModifiers 3-way SIMD
-    bool strip_cr_fast           = true; // StripCRToCString zero-temp-malloc fast path
-    bool enable_error_log_dedup  = true; // 2-layer ErrorLog mutex storm elimination
+    bool fleet_combat_cache_opt  = true;
+    bool check_mod_val_fuse      = true;
+    bool scope_switch_err_dedup  = true;
+    bool mod_children_devirt     = true;
+    bool sensor_bfs_dials        = true;
+    bool tech_can_research_opt   = true;
+    bool econ_twin_simd_patch    = true;
+    bool econ_red_zero_skip      = true;
+    bool memfile_write_fast      = true;
+    bool fixed_math_fast         = true;
+    bool event_scope_isvalid_lut = true;
+    bool event_scope_copy_fast   = true;
+    bool staging_mov_reset_opt   = true;
+    bool sensor_rules_tls_cache  = true;
+    bool econ_scaled_pop_sum     = true;
+    bool strip_cr_fast           = true;
+    bool enable_error_log_dedup  = true;
 };
 
 struct EngineAccelStats {
@@ -49,15 +49,13 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg);
 void NotifySessionReset() noexcept;
 EngineAccelStats GetEngineAccelStats() noexcept;
 
-// Shared ParallelFor MT scope epoch & active flag for worker-thread caches
 uint32_t GetParForMtEpoch() noexcept;
 bool     IsParForMtActive() noexcept;
 void     EnterParForMtScope() noexcept;
 void     LeaveParForMtScope() noexcept;
 
-// Direct address of DetourEventScopeIsValid when A1 LUT hook is installed (0 otherwise)
 uintptr_t GetEventScopeIsValidDetourAddr() noexcept;
 
 bool FixedVec2DivExactFast(int64_t x, int64_t y, int64_t d, int64_t* out_x, int64_t* out_y) noexcept;
 
-} // namespace stellaris_engine
+}

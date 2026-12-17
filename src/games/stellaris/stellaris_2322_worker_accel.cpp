@@ -10,6 +10,7 @@
 #include "hook_util.h"
 #include "jit_x64.h"
 #include "sig_engine.h"
+#include "x64_len_dec.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -29,7 +30,6 @@ uintptr_t       g_host_base        = 0u;
 uint32_t        g_country_hi_delta = 0u;
 Worker2322Stats g_stats{};
 
-// Host PE .text / .pdata index via sig_engine::RuntimePdataIndex
 sig_engine::RuntimePdataIndex g_pdata_index;
 
 using perf_hook::InstallNear5Detour;
@@ -72,7 +72,6 @@ static inline bool CallVtableBool(const void* obj, size_t vtbl_off) noexcept {
     return reinterpret_cast<Fn>(*reinterpret_cast<const uintptr_t*>(vt + vtbl_off))(obj) != 0u;
 }
 
-// Shared Conservative Bilinear Trigger AST Classifier (W1b, W2a, W2b)
 uintptr_t g_addr_scope_change_eval  = 0u;
 uintptr_t g_addr_exists_trig_eval   = 0u;
 uintptr_t g_addr_trig_eval_profiled = 0u;
@@ -114,7 +113,6 @@ uintptr_t g_null_sb_obj_slot        = 0u;
 uintptr_t g_gal_pool_slot           = 0u;
 uintptr_t g_null_gal_slot           = 0u;
 
-// Disallowed call targets for a pure scope-local leaf trigger
 constexpr size_t kBadCalleeMax = 16u;
 uint32_t g_bad_callee_rvas[kBadCalleeMax]{};
 size_t   g_bad_callee_cnt = 0u;
@@ -135,8 +133,6 @@ struct alignas(16) LeafPuritySlot {
 };
 alignas(64) LeafPuritySlot g_leaf_purity_cache[4096u]{};
 
-// Structural proof: leaf extracts country only via GetCountry(rdx), ignores
-// scope+0x30..0x48, and compares CGameRules::<Rule>(g_pGameRules, country) to [this+0x220].
 static bool IsPureSingleCountryGameRuleLeaf(const uint8_t* base, uint32_t b, uint32_t e) noexcept {
     if (!g_rva_scope_get_country_fn || !g_rva_gamerules_ptr) return false;
     if (e <= b || (e - b) > 256u) return false;
@@ -153,7 +149,6 @@ static bool IsPureSingleCountryGameRuleLeaf(const uint8_t* base, uint32_t b, uin
             const int64_t tgt64 = static_cast<int64_t>(p) + 5 + static_cast<int64_t>(rel);
             if (tgt64 >= 0 && g_pdata_index.IsInText(static_cast<uint32_t>(tgt64))) {
                 first_e8_rva = static_cast<uint32_t>(tgt64);
-                // Verify `mov rcx, rdx` (48 8B CA) immediately precedes GetCountry call
                 if (first_e8_rva == g_rva_scope_get_country_fn && p >= b + 3u &&
                     base[p - 3u] == 0x48u && base[p - 2u] == 0x8Bu && base[p - 1u] == 0xCAu) {
                     found_get_country = true;
@@ -165,7 +160,6 @@ static bool IsPureSingleCountryGameRuleLeaf(const uint8_t* base, uint32_t b, uin
     if (!found_get_country) return false;
 
     for (uint32_t p = b; p + 15u <= e; ++p) {
-        // Match: mov rcx, [rip+g_pGameRules]; mov rdx, rdi; call CGameRules::<Rule>
         if (base[p] == 0x48u && base[p + 1u] == 0x8Bu && base[p + 2u] == 0x0Du &&
             base[p + 7u] == 0x48u && base[p + 8u] == 0x8Bu && base[p + 9u] == 0xD7u &&
             base[p + 10u] == 0xE8u) {
@@ -174,7 +168,6 @@ static bool IsPureSingleCountryGameRuleLeaf(const uint8_t* base, uint32_t b, uin
             const int64_t gr_va = static_cast<int64_t>(p) + 7 + static_cast<int64_t>(disp);
             if (gr_va == static_cast<int64_t>(g_rva_gamerules_ptr)) {
                 found_gamerules = true;
-                // Check trailing `38 83 20 02 00 00` (cmp byte ptr [rbx+0x220], al)
                 if (p + 21u <= e &&
                     base[p + 15u] == 0x38u && base[p + 16u] == 0x83u &&
                     base[p + 17u] == 0x20u && base[p + 18u] == 0x02u &&
@@ -188,52 +181,104 @@ static bool IsPureSingleCountryGameRuleLeaf(const uint8_t* base, uint32_t b, uin
     return found_gamerules && found_cmp220;
 }
 
-bool ScanFnPureRec(uint32_t fn_rva, int depth) noexcept {
+bool ScanFnPureRec(uint32_t fn_rva, int depth, uint16_t scope_mask) noexcept {
     if (IsBadCalleeRva(fn_rva)) return false;
     if (!g_pdata_index.IsInText(fn_rva)) return false;
-    // CEventScope::GetCountry is a leaf function without .pdata that only reads scope+0x08/0x10/0x1C
     if (g_rva_scope_get_country_fn != 0u && fn_rva == g_rva_scope_get_country_fn) return true;
     uint32_t b = 0u, e = 0u;
     if (!g_pdata_index.LookupRange(fn_rva, b, e)) return false;
     if ((e - b) > 2048u) return false;
 
     const uint8_t* base = reinterpret_cast<const uint8_t*>(g_host_base);
-    // Depth 0: check for direct nested trigger vcall `call [reg+0x10]` or direct [rdx+0x30/38/40/48]
-    if (depth == 0) {
-        for (uint32_t p = b; p + 3u <= e; ++p) {
-            const uint8_t op0 = base[p];
-            // FF 50..57 10 (call qword ptr [rax..rdi + 0x10])
-            if (op0 == 0xFFu && (base[p + 1u] >= 0x50u && base[p + 1u] <= 0x57u) && base[p + 2u] == 0x10u) {
-                return false;
+    uint32_t calls[64]{};
+    uint16_t call_masks[64]{};
+    uint32_t ncalls = 0u;
+
+    uint32_t p = b;
+    while (p < e) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(base + p, static_cast<size_t>(e - p));
+        if (ins.len == 0u) return false;
+        const uint8_t* code = base + p;
+        const uint8_t op = code[ins.opcode_off];
+
+        uint8_t rex = 0u;
+        uint8_t k = 0u;
+        while (k < ins.opcode_off) {
+            const uint8_t b0 = code[k];
+            if (b0 == 0x66u || b0 == 0x67u || b0 == 0xF0u || b0 == 0xF2u || b0 == 0xF3u ||
+                b0 == 0x26u || b0 == 0x2Eu || b0 == 0x36u || b0 == 0x3Eu || b0 == 0x64u || b0 == 0x65u) {
+                ++k;
+            } else if ((b0 & 0xF0u) == 0x40u) {
+                rex = b0;
+                ++k;
+            } else {
+                break;
             }
-            // 48/4C 8B xx {30,38,40,48} reading [rdx+0x30..0x48] (mod=01, rm=010 -> (modrm & 0xC7) == 0x42)
-            if ((op0 == 0x48u || op0 == 0x4Cu) && base[p + 1u] == 0x8Bu && p + 4u <= e) {
-                const uint8_t modrm = base[p + 2u];
-                const uint8_t disp  = base[p + 3u];
-                if ((modrm & 0xC7u) == 0x42u && (disp == 0x30u || disp == 0x38u || disp == 0x40u || disp == 0x48u)) {
+        }
+        const bool is_map0 = (k == ins.opcode_off);
+        const bool is_map1 = (k + 1u == ins.opcode_off && code[k] == 0x0Fu);
+
+        if (ins.modrm_off != 0u) {
+            const uint8_t modrm = code[ins.modrm_off];
+            const uint8_t mod   = (modrm >> 6) & 3u;
+            const uint8_t reg   = static_cast<uint8_t>(((modrm >> 3) & 7u) | ((rex & 0x04u) ? 8u : 0u));
+            const uint8_t rm    = static_cast<uint8_t>((modrm & 7u) | ((rex & 0x01u) ? 8u : 0u));
+            if (is_map0 && op == 0xFFu) {
+                const uint8_t ext = (modrm >> 3) & 7u;
+                if (ext == 2u || ext == 3u || ext == 4u || ext == 5u) return false;
+            }
+            if (mod == 3u) {
+                if (is_map0 && (rex & 0x08u) != 0u) {
+                    if (op == 0x89u) {
+                        if ((scope_mask & (1u << reg)) != 0u) scope_mask |= static_cast<uint16_t>(1u << rm);
+                    } else if (op == 0x8Bu) {
+                        if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                    } else if (op == 0x87u) {
+                        if ((scope_mask & (1u << reg)) != 0u) scope_mask |= static_cast<uint16_t>(1u << rm);
+                        if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                    }
+                } else if (is_map1 && (op & 0xF0u) == 0x40u && (rex & 0x08u) != 0u) {
+                    if ((scope_mask & (1u << rm)) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                }
+            } else if (ins.base_reg < 16u && (scope_mask & (1u << ins.base_reg)) != 0u) {
+                if (is_map0 && op == 0x8Du && ins.disp32 == 0) {
+                    if ((rex & 0x08u) != 0u) scope_mask |= static_cast<uint16_t>(1u << reg);
+                } else if (ins.disp32 >= 0x30 && ins.disp32 <= 0x4F) {
                     return false;
                 }
             }
         }
-        if (IsPureSingleCountryGameRuleLeaf(base, b, e)) {
-            return true;
+
+        if (ins.is_direct_call_rel32) {
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt64 < 0 || !g_pdata_index.IsInText(static_cast<uint32_t>(tgt64))) return false;
+            const uint32_t tgt = static_cast<uint32_t>(tgt64);
+            if (IsBadCalleeRva(tgt)) return false;
+            if (ncalls >= 64u) return false;
+            calls[ncalls]      = tgt;
+            call_masks[ncalls] = static_cast<uint16_t>(scope_mask & ((1u << 1) | (1u << 2) | (1u << 8) | (1u << 9)));
+            ++ncalls;
+        } else if (ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt64 < static_cast<int64_t>(b) || tgt64 >= static_cast<int64_t>(e)) return false;
+        } else if (ins.is_rel8_branch) {
+            const int8_t rel8 = static_cast<int8_t>(code[ins.imm_off]);
+            const int64_t tgt64 = static_cast<int64_t>(p) + static_cast<int64_t>(ins.len) + static_cast<int64_t>(rel8);
+            if (tgt64 < static_cast<int64_t>(b) || tgt64 >= static_cast<int64_t>(e)) return false;
         }
+        p += ins.len;
     }
 
-    // Check direct E8 call targets up to depth 2 (3 hops total)
-    for (uint32_t p = b; p + 5u <= e; ++p) {
-        if (base[p] == 0xE8u) {
-            int32_t rel = 0;
-            std::memcpy(&rel, base + p + 1u, 4u);
-            const int64_t tgt64 = static_cast<int64_t>(p) + 5 + static_cast<int64_t>(rel);
-            if (tgt64 >= 0 && g_pdata_index.IsInText(static_cast<uint32_t>(tgt64))) {
-                const uint32_t tgt = static_cast<uint32_t>(tgt64);
-                if (IsBadCalleeRva(tgt)) return false;
-                if (g_rva_scope_get_country_fn != 0u && tgt == g_rva_scope_get_country_fn) continue;
-                if (depth < 2 && tgt != b) {
-                    if (!ScanFnPureRec(tgt, depth + 1)) return false;
-                }
-            }
+    if (depth == 0 && IsPureSingleCountryGameRuleLeaf(base, b, e)) {
+        return true;
+    }
+
+    for (uint32_t i = 0u; i < ncalls; ++i) {
+        const uint32_t tgt = calls[i];
+        if (g_rva_scope_get_country_fn != 0u && tgt == g_rva_scope_get_country_fn) continue;
+        if (tgt != b) {
+            if (depth >= 2) return false;
+            if (!ScanFnPureRec(tgt, depth + 1, call_masks[i])) return false;
         }
     }
     return true;
@@ -255,7 +300,7 @@ bool IsLeafV3ScopeLocalPure(uintptr_t v3_addr) noexcept {
     }
 
     const uint32_t rva = static_cast<uint32_t>(v3_addr - g_host_base);
-    const bool pure = ScanFnPureRec(rva, 0);
+    const bool pure = ScanFnPureRec(rva, 0, static_cast<uint16_t>(1u << 2));
 
     uint32_t cur = slot.seq.load(std::memory_order_relaxed);
     if ((cur & 1u) == 0u && slot.seq.compare_exchange_strong(cur, cur + 1u, std::memory_order_acq_rel)) {
@@ -266,15 +311,13 @@ bool IsLeafV3ScopeLocalPure(uintptr_t v3_addr) noexcept {
     return pure;
 }
 
-// Write-once lock-free memo for CScriptedTrigger (kind == 4) purity proof
 struct alignas(16) ScriptedPureSlot {
     std::atomic<const void*> trig{nullptr};
-    std::atomic<uint8_t>     res{0u}; // 0=empty/pending, 1=impure, 2=pure
+    std::atomic<uint8_t>     res{0u};
 };
 constexpr uint32_t kScriptedPureSlots = 4096u;
 alignas(64) ScriptedPureSlot g_scripted_pure_memo[kScriptedPureSlots]{};
 
-// Auto-decoded runtime scope-link token IDs from ResolveScopeLink (0xFFFFFFFFu = fail-closed)
 uint32_t g_rt_tok_this     = 0xFFFFFFFFu;
 uint32_t g_rt_tok_root     = 0xFFFFFFFFu;
 uint32_t g_rt_tok_prev     = 0xFFFFFFFFu;
@@ -285,7 +328,6 @@ uint32_t g_rt_tok_prev2    = 0xFFFFFFFFu;
 uint32_t g_rt_tok_prev3    = 0xFFFFFFFFu;
 uint32_t g_rt_tok_prev4    = 0xFFFFFFFFu;
 
-// Verified read-only unary scope hops that ONLY inspect `this` scope (auto-decoded):
 static inline bool IsUnaryPureScopeToken(uint32_t tok) noexcept {
     if (tok == 0xFFFFFFFFu) return false;
     return tok == g_rt_tok_this || tok == g_rt_tok_owner;
@@ -302,8 +344,6 @@ static inline bool IsUnaryPureScopeLink(const uint8_t* link) noexcept {
     return true;
 }
 
-// Recursively verifies that a trigger subtree ONLY inspects its current `this` scope
-// (including read-only unary hops: owner, federation, overlord, capital_scope)
 bool IsSubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
     if (!trig || depth > 8) return false;
     if (trig[0x08u] != 0u || *reinterpret_cast<const uint64_t*>(trig + 0x30u) != 0u) return false;
@@ -311,7 +351,6 @@ bool IsSubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
     uintptr_t v2 = 0u, v3 = 0u;
     const uint8_t kind = stellaris_sim::InspectTriggerVtable(vt, v2, v3);
 
-    // Accept read-only unary CScopeChangeTrigger hops (owner/federation/overlord/capital_scope)
     if (g_addr_scope_change_eval != 0u && v2 == g_addr_scope_change_eval) {
         if (depth >= 8) return false;
         const uint8_t* link = *reinterpret_cast<const uint8_t* const*>(trig + 0xC8u);
@@ -328,7 +367,6 @@ bool IsSubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
     if (v2 != g_addr_trig_eval_profiled) return false;
 
     if (kind == 1u || kind == 2u || kind == 3u) {
-        // CAndTrigger / COrTrigger / CNorTrigger: recurse over children
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (cnt < 0 || cnt > 48) return false;
@@ -338,8 +376,6 @@ bool IsSubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
         return true;
     }
     if (kind == 4u) {
-        // CScriptedTrigger (verified 0x01AF9BF0): mode == 1 evaluates inner = *(trig + 0xD0)
-        // on the exact same scope and compares result to trig[0xE0].
         if (depth >= 8) return false;
         if (trig[0xE8u] != 1u) return false;
         const uint8_t* inner = *reinterpret_cast<const uint8_t* const*>(trig + 0xD0u);
@@ -360,14 +396,12 @@ bool IsSubtreeScopeLocalPure(const uint8_t* trig, int depth) noexcept {
         }
         return pure;
     }
-    // Accept `exists = <unary-pure-link>` (e.g. exists = overlord / federation / capital_scope)
     if (g_addr_exists_trig_eval != 0u && v3 == g_addr_exists_trig_eval) {
         return IsUnaryPureScopeLink(trig + 0x78u);
     }
     return IsLeafV3ScopeLocalPure(v3);
 }
 
-// Recursively verifies that a trigger subtree depends ONLY on `from` (e.g. pure-B OR/NOR clauses)
 bool IsSubtreePureFrom(const uint8_t* trig, int depth) noexcept {
     if (!trig || depth > 6) return false;
     if (trig[0x08u] != 0u || *reinterpret_cast<const uint64_t*>(trig + 0x30u) != 0u) return false;
@@ -379,7 +413,7 @@ bool IsSubtreePureFrom(const uint8_t* trig, int depth) noexcept {
         const uint8_t* link = *reinterpret_cast<const uint8_t* const*>(trig + 0xC8u);
         if (!link) return false;
         const uint32_t tok_from = g_rt_tok_from;
-        if (tok_from == 0xFFFFFFFFu || *reinterpret_cast<const uint32_t*>(link + 0x68u) != tok_from) return false; // must start with `from`
+        if (tok_from == 0xFFFFFFFFu || *reinterpret_cast<const uint32_t*>(link + 0x68u) != tok_from) return false;
         const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(link + 0x188u);
         if (nxt && !IsUnaryPureScopeLink(nxt)) return false;
         const uint8_t* const* ich = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
@@ -417,8 +451,6 @@ bool IsSubtreePureFrom(const uint8_t* trig, int depth) noexcept {
     return false;
 }
 
-// Bilinear AST classification plan for a top-level CAndTrigger
-// Kind tags per child: 0 = pure_A (current scope), 1 = pure_B (from={...}), 2 = pure_owner (owner={...}), 3 = mixed
 constexpr int32_t  kMaxBilinearChildren = 48;
 constexpr uint32_t kPlanArenaCap        = 32768u;
 constexpr uint32_t kPlanL2Cap           = 65536u;
@@ -442,8 +474,8 @@ struct BilinearPlan {
     uint8_t     pure_owner_idx[kMaxBilinearChildren]{};
     uint8_t     mixed_idx[kMaxBilinearChildren]{};
     uint8_t     pure_b_pos_of_child[kMaxBilinearChildren]{};
-    uint64_t    pure_b_wrap_mask = 0ULL; // bit k == 1 => pure_b_idx[k] needs a wrapper scope with from = sc_b
-    uint64_t    pure_b_child_mask = 0ULL; // bit ci == 1 => child ci is in pure_b
+    uint64_t    pure_b_wrap_mask = 0ULL;
+    uint64_t    pure_b_child_mask = 0ULL;
     mutable std::atomic<uint32_t>                    residual_hits{0u};
     mutable std::atomic<ckit::jit::JitBoolTriggerFn> residual_jit{nullptr};
     mutable std::atomic<uint64_t>                    residual_scope_bit{0ULL};
@@ -508,7 +540,7 @@ ckit::jit::JitBoolTriggerFn TryCompileBilinearResidualJitEx(const uint8_t* root_
         return nullptr;
     }
     if (!TryAcquireSRWLockExclusive(&g_res_jit_lock)) {
-        return nullptr; // Never block hot worker threads on JIT compile lock
+        return nullptr;
     }
     ckit::jit::JitBoolTriggerFn existing = slot_jit.load(std::memory_order_acquire);
     if (existing != nullptr) {
@@ -555,7 +587,6 @@ ckit::jit::JitBoolTriggerFn TryCompileBilinearResidualJitEx(const uint8_t* root_
                 stellaris_sim::TryGetLeafTriggerJitInfo(c, leaf_eval, leaf_mask, leaf_opt) &&
                 leaf_eval != 0u &&
                 (leaf_mask == 0ULL || (known_scope_bit != 0ULL && (leaf_mask & known_scope_bit) != 0ULL))) {
-                // Direct v[3] call: scope mask proven satisfied for known_scope_bit!
                 d.eval_fn = leaf_eval;
                 d.opt_fn  = leaf_opt;
             } else if (v2 != g_addr_trig_eval_profiled) {
@@ -589,7 +620,6 @@ ckit::jit::JitBoolTriggerFn TryCompileBilinearResidualJitEx(const uint8_t* root_
     return fn;
 }
 
-// Session reset generation counter (bumped in NotifySessionReset to cleanly invalidate TLS/L2)
 alignas(64) std::atomic<uint32_t>            g_worker2322_reset_gen{1u};
 // Immutable BilinearPlan arena + write-once lock-free Global L2 (0-byte copy, 0 seqlock on read!)
 BilinearPlan                                 g_plan_arena[kPlanArenaCap]{};
@@ -606,7 +636,6 @@ struct PlanTlsCache {
 };
 thread_local PlanTlsCache t_plan_l1{};
 
-// Populates `p` for a validated top-level CAndTrigger; returns false if trigger is not eligible
 bool BuildBilinearPlanInto(const uint8_t* root_trig, uint32_t reset_gen, BilinearPlan& p) noexcept {
     if (!root_trig) return false;
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(root_trig);
@@ -644,7 +673,6 @@ bool BuildBilinearPlanInto(const uint8_t* root_trig, uint32_t reset_gen, Bilinea
             if (link && *reinterpret_cast<const void* const*>(link + 0x188u) == nullptr) {
                 const uint32_t tok = *reinterpret_cast<const uint32_t*>(link + 0x68u);
                 if (tok != 0xFFFFFFFFu && (tok == g_rt_tok_from || tok == g_rt_tok_owner)) {
-                    // Check inner children of CScopeChangeTrigger (which inherits CAndTrigger at +0x80/+0x8C)
                     const uint8_t* const* ich = *reinterpret_cast<const uint8_t* const* const*>(c + 0x80u);
                     const int32_t icnt = *reinterpret_cast<const int32_t*>(c + 0x8Cu);
                     bool all_inner_pure = (icnt >= 0 && icnt <= kMaxBilinearChildren);
@@ -729,7 +757,6 @@ const BilinearPlan* GetOrBuildBilinearPlan(const uint8_t* root_trig) noexcept {
     const int32_t cnt      = *reinterpret_cast<const int32_t*>(root_trig + 0x8Cu);
     if (cnt < 0 || cnt > kMaxBilinearChildren) return nullptr;
 
-    // Global L2 write-once linear probe (up to 8 slots, acquire load -> 0-byte copy!)
     const uint32_t l2_base = static_cast<uint32_t>(kh >> 48) & kPlanL2Mask;
     for (uint32_t probe = 0u; probe < 8u; ++probe) {
         const BilinearPlan* p = g_plan_l2[(l2_base + probe) & kPlanL2Mask].load(std::memory_order_acquire);
@@ -742,7 +769,6 @@ const BilinearPlan* GetOrBuildBilinearPlan(const uint8_t* root_trig) noexcept {
         }
     }
 
-    // Build on stack, allocate immutable arena slot, publish pointer with memory_order_release
     if (g_plan_arena_next.load(std::memory_order_relaxed) >= kPlanArenaCap) return nullptr;
     BilinearPlan tmp{};
     if (!BuildBilinearPlanInto(root_trig, cur_gen, tmp)) return nullptr;
@@ -768,7 +794,6 @@ const BilinearPlan* GetOrBuildBilinearPlan(const uint8_t* root_trig) noexcept {
         }
     }
 
-    // Probe window full: arena slot is still immutable for the session -> cache in TLS L1
     l1.trig = root_trig;
     l1.plan = pub;
     return pub;
@@ -820,7 +845,6 @@ static inline bool IsSimpleEventScope(const uint8_t* sc) noexcept {
     return stellaris_common::IsSimpleEventScopeFast(sc);
 }
 
-// Evaluate a slice of child indices of a CAndTrigger directly
 static inline bool EvalChildIndices(const uint8_t* root_trig,
                                     const uint8_t* idx_list,
                                     uint8_t idx_cnt,
@@ -897,7 +921,6 @@ static inline uint8_t EvalBilinearResidual(const uint8_t* root_trig,
     return 1u;
 }
 
-// Residual evaluator when BOTH pure_owner AND pure_b are already hoisted (evaluates pure_a + mixed)
 static inline uint8_t EvalBilinearResidualNoCountry(const uint8_t* root_trig,
                                                     const BilinearPlan* plan,
                                                     void* scope,
@@ -936,7 +959,6 @@ static inline uint8_t EvalBilinearResidualNoCountry(const uint8_t* root_trig,
     return 1u;
 }
 
-// Evaluate inner children of pure_B / pure_owner CScopeChangeTrigger clauses directly on target scope
 static inline bool EvalScopedInnerIndices(const uint8_t* root_trig,
                                           const uint8_t* idx_list,
                                           uint8_t idx_cnt,
@@ -953,7 +975,6 @@ static inline bool EvalScopedInnerIndices(const uint8_t* root_trig,
     return true;
 }
 
-// Evaluate pure_B clauses (supports BOTH direct `from={...}` and wrapped pure-B `OR`/`NOR`/chained `from`!)
 static inline bool EvalPureBIndices(const uint8_t* root_trig,
                                     const BilinearPlan* plan,
                                     uint8_t* sc_b_bytes) noexcept {
@@ -978,7 +999,7 @@ static inline bool EvalPureBIndices(const uint8_t* root_trig,
             if (!wrap_init) {
                 const uint32_t b_cid = *reinterpret_cast<const uint32_t*>(sc_b_bytes + 0x10u);
                 InitCountryScopePod(sc_wrap, b_cid);
-                *reinterpret_cast<void**>(sc_wrap.bytes() + 0x38u) = sc_b_bytes; // from = sc_b (!= sc_wrap)
+                *reinterpret_cast<void**>(sc_wrap.bytes() + 0x38u) = sc_b_bytes;
                 *reinterpret_cast<uint32_t*>(sc_wrap.bytes() + 0x24u) = *reinterpret_cast<const uint32_t*>(sc_b_bytes + 0x24u);
                 *reinterpret_cast<uint32_t*>(sc_wrap.bytes() + 0x68u) = *reinterpret_cast<const uint32_t*>(sc_b_bytes + 0x68u);
                 wrap_init = true;
@@ -990,7 +1011,6 @@ static inline bool EvalPureBIndices(const uint8_t* root_trig,
     return ok;
 }
 
-// COpinionModifier::EvaluateTrigger + 0x007D6A57 Bilinear Opinion Loop
 using FnOpModEvalTrig = uint8_t(__fastcall*)(const uint8_t* mod, void* scope);
 using FnOpModEvalVal  = int64_t*(__fastcall*)(const uint8_t* mod, int64_t* out_val, void* scope);
 
@@ -998,7 +1018,6 @@ FnOpModEvalTrig g_orig_opmod_eval_trig = nullptr;
 FnOpModEvalVal  g_fn_opmod_eval_val    = nullptr;
 uintptr_t       g_opmod_db_slot        = 0u;
 
-// Per-epoch lock-free unary bitmask caches for up to 2048 countries x 1024 opinion modifiers
 constexpr uint32_t kOpCountryCap   = 2048u;
 constexpr uint32_t kRivalBitWords  = kOpCountryCap / 64u;
 constexpr int32_t  kOpModBitCap    = 1024;
@@ -1007,7 +1026,6 @@ constexpr int32_t  kOpModFlatCap   = 1024;
 static_assert(kOpCountryCap == kRivalBitWords * 64u, "kOpCountryCap must be a multiple of 64");
 static_assert(kOpModBitCap == kOpModBitWords * 64, "kOpModBitCap must be a multiple of 64");
 
-// Direct-indexed flat plan cache for opinion modifiers (0=empty, 1=building, 2=ready, 3=ineligible)
 BilinearPlan                                 g_opmod_plans[kOpModFlatCap]{};
 alignas(64) std::atomic<uint8_t>             g_opmod_plan_state[kOpModFlatCap]{};
 // 0 = uninitialized, 1 = ineligible sentinel, else = immutable const BilinearPlan* for session
@@ -1018,13 +1036,11 @@ static __forceinline const BilinearPlan* OpModPlanIneligibleSentinel() noexcept 
     return reinterpret_cast<const BilinearPlan*>(static_cast<uintptr_t>(1u));
 }
 
-// 0-RVA verify that COpinionModifier::GetValue (0x0077AD70) delegates to MTTH_EvalList(mod+0x80, out, scope)
 static bool VerifyOpModZeroMtthFold(uintptr_t opmod_val_va, uintptr_t mtth_eval_va) noexcept {
     if (!opmod_val_va || !mtth_eval_va) return false;
     uint8_t buf[0x180u]{};
     if (!perf_hook::SafeReadBytes(opmod_val_va, buf, sizeof(buf))) return false;
     for (size_t i = 0x100u; i + 18u <= sizeof(buf); ++i) {
-        // 48 8D 8E 80 00 00 00 ... E8 <rel32>
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x8Eu &&
             buf[i + 3u] == 0x80u && buf[i + 4u] == 0x00u && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u) {
             for (size_t j = i + 7u; j + 5u <= sizeof(buf) && j < i + 20u; ++j) {
@@ -1105,8 +1121,6 @@ struct alignas(64) OpUnaryMaskEntry {
 OpUnaryMaskEntry* g_op_mask_a = nullptr;
 OpUnaryMaskEntry* g_op_mask_b = nullptr;
 
-// CountAllyRivals (0x007FCB00): counts eff_ally = holder(ally)->+0x10 in holder(A)
-// where (rel(eff_ally -> B)+0x120) & 0x60 != 0.
 using FnCountAllyRivals = int32_t(__fastcall*)(const uint8_t* country_a, const uint8_t* country_b);
 FnCountAllyRivals g_orig_count_ally_rivals = nullptr;
 
@@ -1191,13 +1205,12 @@ bool TestRival60OutBit(uint32_t eff_cid,
             for (int32_t i = 0; i < rel_cnt; ++i) {
                 const uint8_t* rel = rels[i];
                 if (!rel) { overflow = 1u; break; }
-                // Verified 0x007FCBC6: test byte ptr [rax + 0x120], 0x60
                 if (((*reinterpret_cast<const uint8_t*>(rel + 0x120u)) & 0x60u) == 0u) continue;
                 const uint32_t tid = *reinterpret_cast<const uint32_t*>(rel + 0x0Cu);
                 if (keys[i] != tid) { overflow = 1u; break; }
                 const uint8_t* target = ResolvePoolHitOnly(g_country_pool_slot, tid, 0x20u);
                 if (!target) { overflow = 1u; break; }
-                if (target == country) continue; // self-exclusion matching 0x0BC22B5
+                if (target == country) continue;
                 const uint32_t tidx = tid & 0xFFFFFFu;
                 if (tidx >= kOpCountryCap) { overflow = 1u; break; }
                 local_bits[tidx >> 6u] |= (1ull << (tidx & 63u));
@@ -1322,7 +1335,6 @@ int32_t __fastcall DetourCountAllyRivals(const uint8_t* country_a, const uint8_t
         return g_orig_count_ally_rivals(country_a, country_b);
     }
 
-    // Guard against null relation ever having 0x60 bits set (always 0 in vanilla)
     const uint8_t* null_rel = *reinterpret_cast<const uint8_t* const*>(g_null_country_rel_slot);
     if (null_rel && (((*reinterpret_cast<const uint8_t*>(null_rel + 0x120u)) & 0x60u) != 0u)) {
         return g_orig_count_ally_rivals(country_a, country_b);
@@ -1368,7 +1380,7 @@ int32_t __fastcall DetourCountAllyRivals(const uint8_t* country_a, const uint8_t
         const uint32_t b_word = b_idx >> 6u;
         const uint64_t b_bit  = 1ull << (b_idx & 63u);
         for (uint8_t i = 0u; i < ally_cnt; ++i) {
-            if (eff_allies[i] == b_id) continue; // self-exclusion matching 0x0BC22B5
+            if (eff_allies[i] == b_id) continue;
             bool hit = false;
             if (!TestRival60OutBit(eff_allies[i], ep, b_word, b_bit, hit)) {
                 return g_orig_count_ally_rivals(country_a, country_b);
@@ -1386,17 +1398,15 @@ int32_t __fastcall DetourCountAllyRivals(const uint8_t* country_a, const uint8_t
     return sum;
 }
 
-// Per-country rival bitset cache for CountMutualRivals (0x0076B9F0)
-// Dynamically heap-allocated (2048 entries x 320B = 640KB, zero .bss bloat)
 using FnCountMutualRivals = int32_t(__fastcall*)(const uint8_t* rel_holder_a, const uint8_t* country_b);
 FnCountMutualRivals g_orig_count_mutual_rivals = nullptr;
 
 struct alignas(64) RivalBitsetEntry {
-    std::atomic<uint32_t> seq{0u};       // odd = writer active, even (!=0) = valid snapshot
+    std::atomic<uint32_t> seq{0u};
     uint32_t              epoch{0u};
     uint32_t              country_id{0u};
-    uint8_t               overflow{0u};  // 1 if rival idx >= kOpCountryCap, unresolved, dup, or non-parallel
-    uint8_t               has_any{0u};   // 1 if at least one rival bit is set
+    uint8_t               overflow{0u};
+    uint8_t               has_any{0u};
     uint16_t              pad{0u};
     uint64_t              bits[kRivalBitWords]{};
 };
@@ -1460,13 +1470,12 @@ bool GetOrBuildRivalBitset(const uint8_t* country,
             for (int32_t i = 0; i < rel_cnt; ++i) {
                 const uint8_t* rel = rels[i];
                 if (!rel) { overflow = 1u; break; }
-                // Bit 5 (0x20) of CRelation+0x120 is the rival flag (verified 0x076BA79 / 0x076BAD0)
                 if (((*reinterpret_cast<const uint32_t*>(rel + 0x120u)) & 0x20u) == 0u) continue;
                 const uint32_t tid = *reinterpret_cast<const uint32_t*>(rel + 0x0Cu);
                 if (keys[i] != tid) { overflow = 1u; break; }
                 const uint8_t* target = ResolvePoolHitOnly(g_country_pool_slot, tid, 0x20u);
                 if (!target) { overflow = 1u; break; }
-                if (target == country) continue; // self-exclusion (0x076BA74 & 0x0BC22B5)
+                if (target == country) continue;
                 const uint32_t tidx = tid & 0xFFFFFFu;
                 if (tidx >= kOpCountryCap) { overflow = 1u; break; }
                 const uint64_t mask = 1ull << (tidx & 63u);
@@ -1505,10 +1514,8 @@ int32_t __fastcall DetourCountMutualRivals(const uint8_t* rel_holder_a, const ui
         return g_orig_count_mutual_rivals(rel_holder_a, country_b);
     }
 
-    // Quick empty exit matching 0x076BA1E (country_b has zero relations)
     if (*reinterpret_cast<const int32_t*>(country_b + 0x3024u + g_country_hi_delta) <= 0) return 0;
 
-    // Guard against null relation ever having rival bit set (always 0 in vanilla)
     const uint8_t* null_rel = *reinterpret_cast<const uint8_t* const*>(g_null_country_rel_slot);
     if (null_rel && (((*reinterpret_cast<const uint32_t*>(null_rel + 0x120u)) & 0x20u) != 0u)) {
         return g_orig_count_mutual_rivals(rel_holder_a, country_b);
@@ -1522,7 +1529,6 @@ int32_t __fastcall DetourCountMutualRivals(const uint8_t* rel_holder_a, const ui
     }
     if (!has_b) return 0;
 
-    // Resolve effective_country_a verbatim per 0x076BA87..0x076BAAF
     const uint8_t* owner_a = *reinterpret_cast<const uint8_t* const*>(rel_holder_a + 0x10u);
     if (!owner_a) return g_orig_count_mutual_rivals(rel_holder_a, country_b);
     const uint8_t* holder_a = *reinterpret_cast<const uint8_t* const*>(owner_a + 0x2F10u + g_country_hi_delta);
@@ -1548,8 +1554,6 @@ int32_t __fastcall DetourCountMutualRivals(const uint8_t* rel_holder_a, const ui
     return static_cast<int32_t>(sum);
 }
 
-// CRelationHolder::CountMutualPactPartners (0x0076BC00): counts C != B in B->relations
-// where (B, owner_a in holder(C)) || (C in holder(owner_a) && C in holder(B)).
 using FnCountMutualPacts = int32_t(__fastcall*)(const uint8_t* rel_holder_a, const uint8_t* country_b);
 FnCountMutualPacts g_orig_count_mutual_pacts = nullptr;
 
@@ -1907,8 +1911,6 @@ int32_t __fastcall DetourCountMutualPacts(const uint8_t* rel_holder_a, const uin
     return res;
 }
 
-// CDiplomaticAction::IsPossible (0x00A4D9E0) Memo +
-// CActionMakeRival::IsPossible (0x00AEAA50) Cheap-Checks-First Reorder
 using FnDiploActionPossible = uint8_t(__fastcall*)(const uint8_t* action);
 using FnMakeRivalPossible   = uint8_t(__fastcall*)(const uint8_t* action, int32_t roll_arg);
 using FnRelLookup           = const uint8_t*(__fastcall*)(const uint8_t* rel_mgr, const uint8_t* other);
@@ -1945,7 +1947,6 @@ struct alignas(32) DiploPossL2Slot {
 };
 alignas(64) DiploPossL2Slot g_diplo_poss_l2[4096u]{};
 
-// Verified 0x00A4D9E0..0x00A4DD26: reads ONLY action+0x20 (actor_id), action+0x24 (recip_id),
 uint8_t __fastcall DetourDiploActionPossible(const uint8_t* action) noexcept {
     if (!action) return g_orig_diplo_action_possible(action);
     if (!stellaris_sim::IsScriptProfilerOffExport()) {
@@ -1954,7 +1955,6 @@ uint8_t __fastcall DetourDiploActionPossible(const uint8_t* action) noexcept {
     const uint8_t* const action_type = *reinterpret_cast<const uint8_t* const*>(action + 0x40u);
     if (!action_type) return g_orig_diplo_action_possible(action);
 
-    // Zero-modifier fast-out (0x00A4DC1F..0x00A4DC57)
     if (*reinterpret_cast<const int32_t*>(action_type + 0x61Cu) == 0) {
         return (*reinterpret_cast<const int64_t*>(action_type + 0x600u) > 0) ? 1u : 0u;
     }
@@ -2012,7 +2012,6 @@ static bool DecodeMakeRivalHelpers(uintptr_t fn_addr) noexcept {
     uintptr_t ai_ent  = 0u;
     uintptr_t ai_att  = 0u;
     for (size_t i = 0x200u; i + 20u <= sizeof(buf); ++i) {
-        // 0x00AEACFB: 49 8B D1 49 8B C8 E8 <rel32> 84 C0
         if (!can_tgt &&
             buf[i] == 0x49u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xD1u &&
             buf[i + 3u] == 0x49u && buf[i + 4u] == 0x8Bu && buf[i + 5u] == 0xC8u &&
@@ -2021,7 +2020,6 @@ static bool DecodeMakeRivalHelpers(uintptr_t fn_addr) noexcept {
             std::memcpy(&rel, buf + i + 7u, 4u);
             can_tgt = fn_addr + i + 11u + static_cast<intptr_t>(rel);
         }
-        // 0x00AEAD4B: 48 8B 89 A8 1F 00 00 8B 56 24 E8 <rel32> 80 B8 8A 00 00 00 00
         if (!ai_ent &&
             buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x89u &&
             buf[i + 3u] == 0xA8u && buf[i + 4u] == 0x1Fu && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u &&
@@ -2031,7 +2029,6 @@ static bool DecodeMakeRivalHelpers(uintptr_t fn_addr) noexcept {
             std::memcpy(&rel, buf + i + 11u, 4u);
             ai_ent = fn_addr + i + 15u + static_cast<intptr_t>(rel);
         }
-        // 0x00AEAE2D: 48 8B 89 A8 1F 00 00 48 8D 56 24 E8 <rel32> 83 F8 02
         if (!ai_att &&
             buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x89u &&
             buf[i + 3u] == 0xA8u && buf[i + 4u] == 0x1Fu && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u &&
@@ -2049,7 +2046,6 @@ static bool DecodeMakeRivalHelpers(uintptr_t fn_addr) noexcept {
     return true;
 }
 
-// Verified 0x00AEAA50..0x00AEAED9: runs pure read-only O(1) rejections BEFORE 0x00A4D9E0 & 0x007FD7E0!
 uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_arg) noexcept {
     if (!action || !stellaris_sim::IsScriptProfilerOffExport() ||
         !g_country_pool_slot || !g_null_country_slot || !g_null_rel_holder_slot || !g_gamestate_slot ||
@@ -2073,7 +2069,6 @@ uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_a
     const bool a_flag7    = (((*reinterpret_cast<const uint32_t*>(country_a + 0x2EF0u + g_country_hi_delta)) >> 7u) & 1u) != 0u;
     const bool rel_flag14 = (((*reinterpret_cast<const uint32_t*>(rel + 0x120u)) >> 14u) & 1u) != 0u;
 
-    // 0x00AEAB6F..0x00AEAB87
     if (a_flag7 && !rel_flag14) return 0u;
 
     auto eval_diplo_base = [&]() noexcept -> uint8_t {
@@ -2082,7 +2077,6 @@ uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_a
                : g_fn_diplo_action_entry(action);
     };
 
-    // Check both early-return-1 conditions (0x00AEABBD..0x00AEAC96)
     const uint8_t* const ctype_a = *reinterpret_cast<const uint8_t* const*>(country_a + 0x2EE8u + g_country_hi_delta);
     const uint8_t* const ctype_b = *reinterpret_cast<const uint8_t* const*>(country_b + 0x2EE8u + g_country_hi_delta);
     if (ctype_a && (((*reinterpret_cast<const uint32_t*>(ctype_a + 0x80u)) >> 10u) & 1u) != 0u &&
@@ -2101,8 +2095,6 @@ uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_a
         }
     }
 
-    // Cheapest unconditional rejections FIRST (before 0x007FD7E0 & 0x00A4D9E0!):
-    // Roll & country-type bit 8 check when !rel_flag14 (0x00AEAE42..0x00AEAEB8) — rejects ~95% in 2 cycles!
     if (!rel_flag14) {
         if (ctype_a && (((*reinterpret_cast<const uint32_t*>(ctype_a + 0x80u)) >> 8u) & 1u) != 0u) {
             if (!ctype_b || (((*reinterpret_cast<const uint32_t*>(ctype_b + 0x80u)) >> 8u) & 1u) == 0u) {
@@ -2112,12 +2104,10 @@ uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_a
         if ((roll_arg % 1000) >= 50) return 0u;
     }
 
-    // Valid overlord check on B+0x2AB0 (0x00AEADAD..0x00AEADEA)
     const uint32_t ov_id = *reinterpret_cast<const uint32_t*>(country_b + 0x2AB0u + g_country_hi_delta);
     const uint8_t* const ov = ResolvePool(g_country_pool_slot, ov_id, 0x20u, g_null_country_slot);
     if (CallVtableBool(ov + 0x18u, 0x08u)) return 0u;
 
-    // AI diplomacy attitude & flags (0x00AEAD4B..0x00AEAE40)
     const uint8_t* const ai_diplo = *reinterpret_cast<const uint8_t* const*>(country_a + 0x1FA8u);
     const uint8_t* const ent = g_fn_ai_diplo_entry(ai_diplo, recip_id);
     if (ent[0x8Au] != 0u) return 0u;
@@ -2125,10 +2115,8 @@ uint8_t __fastcall DetourMakeRivalPossible(const uint8_t* action, int32_t roll_a
     uint32_t rid_local = recip_id;
     if (g_fn_ai_diplo_att(ai_diplo, &rid_local) != 2) return 0u;
 
-    // CanTargetRival (0x007FD7E0)
     if (g_fn_rival_can_target(country_a, country_b) == 0u) return 0u;
 
-    // Base CDiplomaticAction::IsPossible (memoized!)
     return eval_diplo_base();
 }
 
@@ -2248,7 +2236,6 @@ bool GetOrComputeOpMaskB(const uint8_t* country_b,
     return true;
 }
 
-// Returns packed uint64_t: (1ULL << 32) | uint32_t(delta) when handled, or 0 to fall back
 uint64_t __fastcall HelperEvalOpinionModsFast(const uint8_t* country_a,
                                               const uint8_t* country_b,
                                               void* scope) noexcept {
@@ -2287,7 +2274,6 @@ uint64_t __fastcall HelperEvalOpinionModsFast(const uint8_t* country_a,
             bool passed = false;
             const BilinearPlan* plan = trig ? GetOpModPlanFastInline(i, trig) : nullptr;
             if (plan) {
-                // pure_A & pure_B already proven true by bitmask; check residual pure_owner + mixed!
                 passed = true;
                 if (plan->pure_owner_cnt > 0u) {
                     passed = EvalChildIndices(trig, plan->pure_owner_idx, plan->pure_owner_cnt, scope);
@@ -2299,7 +2285,6 @@ uint64_t __fastcall HelperEvalOpinionModsFast(const uint8_t* country_a,
                 passed = (DetourOpModEvalTrig(mod, scope) != 0u);
             }
             if (passed) {
-                // Verified 0x0077AEBC + 0x003D7FC0: when mtth_cnt ([mod+0xAC]) == 0, returns [mod+0x90] directly!
                 if (fold_zero_mtth && *reinterpret_cast<const int32_t*>(mod + 0xACu) == 0) {
                     delta += static_cast<int32_t>(*reinterpret_cast<const int64_t*>(mod + 0x90u) / 100000LL);
                 } else {
@@ -2341,12 +2326,10 @@ bool InstallOpinionLoopStub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Fast bypass when tooltip (rsi) != nullptr
     *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xF6u;
     uint8_t* jnz_fb1 = p;
-    *p++ = 0x75u; *p++ = 0x00u; // jnz fallback
+    *p++ = 0x75u; *p++ = 0x00u;
 
-    // Save volatile regs (7 pushes = 56B) + sub rsp, 0x28 (40B) => 96B (16B aligned)
     *p++ = 0x50u;
     *p++ = 0x51u;
     *p++ = 0x52u;
@@ -2354,18 +2337,17 @@ bool InstallOpinionLoopStub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u; // sub rsp, 0x28
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x28u;
 
-    // HelperEvalOpinionModsFast(r14, rbx, r12)
     *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF1u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDAu; // mov rdx, rbx
-    *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE0u; // mov r8, r12
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDAu;
+    *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE0u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperEvalOpinionModsFast);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
+    *p++ = 0xFFu; *p++ = 0xD0u;
 
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u; // add rsp, 0x28
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x28u;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
     *p++ = 0x41u; *p++ = 0x59u;
@@ -2375,31 +2357,28 @@ bool InstallOpinionLoopStub(uintptr_t site_addr, uintptr_t done_tgt) {
 
     *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC2u;
     p -= 3;
-    // Test handled flag in bit 32 via `bt rax, 32` without clobbering rax
-    *p++ = 0x48u; *p++ = 0x0Fu; *p++ = 0xBAu; *p++ = 0xE0u; *p++ = 0x20u; // bt rax, 32
+    *p++ = 0x48u; *p++ = 0x0Fu; *p++ = 0xBAu; *p++ = 0xE0u; *p++ = 0x20u;
     uint8_t* jnc_fb2 = p;
-    *p++ = 0x73u; *p++ = 0x00u; // jnc fallback_pop_rax
+    *p++ = 0x73u; *p++ = 0x00u;
 
-    *p++ = 0x01u; *p++ = 0xC7u; // add edi, eax
+    *p++ = 0x01u; *p++ = 0xC7u;
     *p++ = 0x58u;
     if (!AppendRel32Jmp(p, done_tgt)) return false;
 
     jnc_fb2[1] = static_cast<uint8_t>(p - (jnc_fb2 + 2));
     *p++ = 0x58u;
 
-    // fallback: replay `mov rcx, [g_opmod_db_slot]; mov [rsp+0x68], rcx; jmp site_addr + 12`
     jnz_fb1[1] = static_cast<uint8_t>(p - (jnz_fb1 + 2));
     *p++ = 0x48u; *p++ = 0xB9u;
     const uint64_t db_slot = static_cast<uint64_t>(g_opmod_db_slot);
     std::memcpy(p, &db_slot, 8u); p += 8u;
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x09u; // mov rcx, [rcx]
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x68u; // mov [rsp+0x68], rcx
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x09u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x68u;
     if (!AppendRel32Jmp(p, site_addr + 12u)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_W1b_OpinionLoop", site_addr, orig, 12u, stub);
 }
 
-// UpdateCasusBelli Pure-A Outer Filter (0x0076F45F) + Potential/IsValid
 using FnCbPotOrVal = uint8_t(__fastcall*)(const uint8_t* cb, void* scope);
 FnCbPotOrVal g_orig_cb_potential = nullptr;
 FnCbPotOrVal g_orig_cb_isvalid   = nullptr;
@@ -2408,15 +2387,14 @@ struct CbOuterTls {
     const void* cb         = nullptr;
     uint32_t    country_id = 0xFFFFFFFFu;
     uint32_t    epoch      = 0u;
-    uint8_t     pot_prefix = 0u; // leading contiguous pure_a children of potential already verified
+    uint8_t     pot_prefix = 0u;
     uint8_t     pot_all_a  = 0u;
-    uint8_t     val_prefix = 0u; // leading contiguous pure_a children of is_valid (ONLY when pot_all_a == 1)
+    uint8_t     val_prefix = 0u;
     uint8_t     val_all_a  = 0u;
     uint8_t     valid      = 0u;
 };
 thread_local CbOuterTls t_cb_outer{};
 
-// Per-epoch TLS single-clause pure_B cache for Casus Belli (keyed by (cb, country_b_id, is_val, child_idx))
 struct CbPureBSlot {
     const void* cb;
     uint32_t    country_b_id;
@@ -2496,7 +2474,7 @@ static inline bool EvalCbTriggerRemainingOrdered(const uint8_t* cb,
 uint8_t __fastcall HelperCheckCbPureA(const uint8_t* cb, const uint8_t* country_a, void* scope) noexcept {
     t_cb_outer.valid = 0u;
     if (!cb || !country_a || !scope) return 1u;
-    if (cb[0x71u] != 0u) return 0u; // disabled CB
+    if (cb[0x71u] != 0u) return 0u;
     if (!stellaris_sim::IsScriptProfilerOffExport()) return 1u;
 
     const uint8_t* pot_trig = cb + 0x80u;
@@ -2506,7 +2484,6 @@ uint8_t __fastcall HelperCheckCbPureA(const uint8_t* cb, const uint8_t* country_
     uint8_t val_prefix = 0u;
     uint8_t val_all_a  = 0u;
 
-    // Strictly evaluate only the leading contiguous pure_a prefix of `potential` in exact vanilla order.
     if (*reinterpret_cast<const int32_t*>(cb + 0x10Cu) == 0) {
         pot_all_a = 1u;
     } else if (const BilinearPlan* p_pot = GetOrBuildBilinearPlan(pot_trig)) {
@@ -2519,7 +2496,6 @@ uint8_t __fastcall HelperCheckCbPureA(const uint8_t* cb, const uint8_t* country_
         }
     }
 
-    // Only touch `is_valid` when `potential` is 100% satisfied for all targets (prevents premature script errors).
     if (pot_all_a != 0u) {
         if (*reinterpret_cast<const int32_t*>(cb + 0x1E4u) == 0) {
             val_all_a = 1u;
@@ -2605,7 +2581,6 @@ bool InstallCbOuterFilterStub(uintptr_t site_addr, uintptr_t next_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // Save volatile regs (rax, rcx, rdx, r8, r9, r10, r11); r15 is dead at 0x076F45F, use r15 to guarantee 16B stack align
     *p++ = 0x50u;
     *p++ = 0x51u;
     *p++ = 0x52u;
@@ -2613,21 +2588,20 @@ bool InstallCbOuterFilterStub(uintptr_t site_addr, uintptr_t next_tgt) {
     *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xE7u; // mov r15, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xE7u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
 
-    // HelperCheckCbPureA(rdi, r12, rbp + 0x70)
     *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u; // mov rdx, r12
-    *p++ = 0x4Cu; *p++ = 0x8Du; *p++ = 0x45u; *p++ = 0x70u; // lea r8, [rbp+0x70]
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u;
+    *p++ = 0x4Cu; *p++ = 0x8Du; *p++ = 0x45u; *p++ = 0x70u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperCheckCbPureA);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
+    *p++ = 0xFFu; *p++ = 0xD0u;
 
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xFCu; // mov rsp, r15
-    *p++ = 0x84u; *p++ = 0xC0u; // test al, al
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xFCu;
+    *p++ = 0x84u; *p++ = 0xC0u;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
     *p++ = 0x41u; *p++ = 0x59u;
@@ -2635,21 +2609,19 @@ bool InstallCbOuterFilterStub(uintptr_t site_addr, uintptr_t next_tgt) {
     *p++ = 0x5Au;
     *p++ = 0x59u;
     *p++ = 0x58u;
-    if (!AppendRel32Jcc(p, 0x84u, next_tgt)) return false; // jz next_tgt (skip entire inner country loop!)
+    if (!AppendRel32Jcc(p, 0x84u, next_tgt)) return false;
 
-    // Replay `mov r15, [g_gamestate_slot]; xor esi, esi; xor r14d, r14d; jmp site_addr + 12`
     *p++ = 0x49u; *p++ = 0xBFu;
     const uint64_t gs_slot = static_cast<uint64_t>(g_gamestate_slot);
     std::memcpy(p, &gs_slot, 8u); p += 8u;
-    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0x3Fu; // mov r15, [r15]
-    *p++ = 0x33u; *p++ = 0xF6u;             // xor esi, esi
-    *p++ = 0x45u; *p++ = 0x33u; *p++ = 0xF6u; // xor r14d, r14d
+    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0x3Fu;
+    *p++ = 0x33u; *p++ = 0xF6u;
+    *p++ = 0x45u; *p++ = 0x33u; *p++ = 0xF6u;
     if (!AppendRel32Jmp(p, site_addr + 12u)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_W2a_CbOuterFilter", site_addr, orig, 12u, stub);
 }
 
-// CPlanetDecision::Potential & IsAllowed Unified Country-Level Memo
 using FnDecPotential    = uint8_t(__fastcall*)(const uint8_t* dec, void* scope, uint8_t check_flag);
 using FnDecIsAllowed    = uint8_t(__fastcall*)(const uint8_t* dec, void* scope, uint8_t check_flag, void* tooltip);
 using FnScopeGetPlanet  = uint8_t*(__fastcall*)(void* scope);
@@ -2669,7 +2641,7 @@ struct DecOwnerMemoTls {
     const void* dec;
     const void* owner;
     uint32_t    epoch;
-    uint8_t     mode; // 0 = Potential, 1 = IsAllowed
+    uint8_t     mode;
     uint8_t     res;
 };
 thread_local DecOwnerMemoTls t_dec_owner_memo[1024u]{};
@@ -2714,7 +2686,7 @@ static inline uint8_t LookupDecOwnerMemo(const uint8_t* dec,
             return l2_r;
         }
     }
-    return 2u; // miss
+    return 2u;
 }
 
 static inline void StoreDecOwnerMemo(const uint8_t* dec,
@@ -2789,7 +2761,6 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
     uint8_t* planet = g_fn_scope_get_planet(scope);
     if (!planet || !CallVtableBool(planet, 0x20u)) return 0u;
 
-    // Single-pass owner resolution (inlines 0x04E84D0 + 0x04E8763; verified 0x04E8557!)
     const uintptr_t pvt = *reinterpret_cast<const uintptr_t*>(planet);
     using FnGetOwnerId = uint32_t*(__fastcall*)(uint8_t*, uint32_t*);
     uint32_t direct_oid = 0xFFFFFFFFu;
@@ -2807,7 +2778,6 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
         if (owner == null_country || !CallVtableBool(owner + 0x18u, 0x08u)) return 0u;
     }
 
-    // Lazy occupation check ONLY if dec[0xC90] != 0
     if (dec[0xC90u] != 0u) {
         if (!is_direct_owner) return 0u;
         const uint32_t psys_id = *reinterpret_cast<const uint32_t*>(planet + 0xC0u);
@@ -2815,8 +2785,6 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
         if (g_fn_planet_is_occ(psys) != 0u) return 0u;
     }
 
-    // Planet `owner` link reads direct owner (vt[+0x58]), not sys_obj->owner;
-    // gate pure_owner_idx memo strictly on is_direct_owner.
     const uint8_t* pot_trig = dec + 0x570u;
     const BilinearPlan* plan = (*reinterpret_cast<const int32_t*>(dec + 0x5FCu) != 0)
                                ? GetOrBuildBilinearPlan(pot_trig) : nullptr;
@@ -2829,7 +2797,7 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
 
     if (prereq_cnt > 0 || eval_pure_owner) {
         const uint32_t ep = stellaris_deep::GetDeepEpoch();
-        const uint8_t memo_mode = eval_pure_owner ? 0u : 2u; // 0 = prereqs+pure_owner, 2 = prereqs-only
+        const uint8_t memo_mode = eval_pure_owner ? 0u : 2u;
         uintptr_t h_raw = 0u;
         uint8_t owner_ok = LookupDecOwnerMemo(dec, owner, ep, memo_mode, h_raw);
         if (owner_ok == 2u) {
@@ -2858,7 +2826,6 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
         if (owner_ok == 0u) return 0u;
     }
 
-    // Lazy build-queue check ONLY if dec+0xC68 > 0 || dec+0xC84 != 0
     if (*reinterpret_cast<const int64_t*>(dec + 0xC68u) > 0 || *reinterpret_cast<const int32_t*>(dec + 0xC84u) != 0) {
         const uint32_t bq_id = *reinterpret_cast<const uint32_t*>(planet + 0xC4u);
         const uint8_t* bq = ResolvePool(g_buildq_pool_slot, bq_id, 0x08u, g_null_buildq_slot);
@@ -2911,7 +2878,6 @@ uint8_t __fastcall DetourDecIsAllowed(const uint8_t* dec, void* scope, uint8_t c
     bool is_direct_owner = false;
     if (EvalDecPotentialInternal(dec, scope, check_flag, &owner, &is_direct_owner) == 0u) return 0u;
 
-    // Verified 0x004E8B36: empty allow trigger -> return 1
     if (*reinterpret_cast<const int32_t*>(dec + 0x6D4u) == 0) return 1u;
 
     const uint8_t* allow_trig = dec + 0x648u;
@@ -2947,12 +2913,9 @@ uint8_t __fastcall DetourDecIsAllowed(const uint8_t* dec, void* scope, uint8_t c
     return stellaris_sim::FastEvalChildDirect(const_cast<uint8_t*>(allow_trig), scope);
 }
 
-// Forward declarations for CIsPlanetClassTrigger dynamic token check (defined below)
 bool g_is_pclass_dyn_ready = false;
 static inline bool IsPlanetClassDynamicToken(uint32_t tok) noexcept;
 
-// CAIInteriorMinister::EnactDecisions (0x00CDD940) + PlanetLambda (0x00CDDDA0):
-// country-first prefilter + planet-class bucketing (planet_obj+0x148) with exact RNG parity.
 using FnEnactDecisions       = void(__fastcall*)(uint8_t* minister);
 using FnEnactDecisionsLambda = void(__fastcall*)(uint8_t* ctx, uint64_t planet_target);
 using FnEnactTieBreak        = int32_t(__fastcall*)(uint8_t* minister);
@@ -2974,9 +2937,9 @@ struct DecPlanetFilter {
     static constexpr uint32_t kMaxExclClasses = 8u;
     const void* pclasses[kMaxOrClasses]{};
     const void* excl_pclasses[kMaxExclClasses]{};
-    uint8_t     pclass_cnt      = 0u; // 0 = unrestricted; 1..16 = must match one of pclasses[]
-    uint8_t     excl_pclass_cnt = 0u; // 0..8 = must NOT match any of excl_pclasses[]
-    uint8_t     contradiction   = 0u; // 1 = empty planet-class intersection (always false)
+    uint8_t     pclass_cnt      = 0u;
+    uint8_t     excl_pclass_cnt = 0u;
+    uint8_t     contradiction   = 0u;
     uint8_t     pad[5]{};
     uint64_t    req_flag_bloom  = 0ULL;
     uint64_t    req_mod_bloom   = 0ULL;
@@ -3042,8 +3005,6 @@ static inline void IntersectPlanetClassFilter(DecPlanetFilter& out,
     if (keep == 0u) out.contradiction = 1u;
 }
 
-// Extracts exact planet classes for a PURE `is_planet_class` / `OR(is_planet_class)` / `CScriptedTrigger`
-// predicate whose falsification proves `planet_class` is NOT any of the extracted classes!
 static bool TryExtractPurePlanetClassUnionForNeg(const uint8_t* trig,
                                                  int depth,
                                                  const void* out_set[DecPlanetFilter::kMaxExclClasses],
@@ -3072,7 +3033,6 @@ static bool TryExtractPurePlanetClassUnionForNeg(const uint8_t* trig,
         return false;
     }
     if (kind == 1u) {
-        // Single-child AND wrapper around is_planet_class / OR(...)
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (ch && cnt == 1) {
@@ -3081,7 +3041,6 @@ static bool TryExtractPurePlanetClassUnionForNeg(const uint8_t* trig,
         return false;
     }
     if (kind == 2u) {
-        // Pure OR of planet-class checks: NOT(A OR B) <=> (NOT A) AND (NOT B)
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (!ch || cnt <= 0 || cnt > static_cast<int32_t>(DecPlanetFilter::kMaxExclClasses)) return false;
@@ -3114,13 +3073,11 @@ static void ExtractPlanetFilterRec(const uint8_t* trig, int depth, DecPlanetFilt
     }
 
     if (kind == 4u) {
-        // Verified 0x01AF9C14..0x01AF9C31: mode == 1 evaluates inner trigger on same scope
         if (trig[0xE8u] == 1u) {
             const uint8_t* inner = *reinterpret_cast<const uint8_t* const*>(trig + 0xD0u);
             if (trig[0xE0u] == 1u) {
                 ExtractPlanetFilterRec(inner, depth + 1, out);
             } else if (trig[0xE0u] == 0u) {
-                // Negated scripted trigger (e.g. is_artificial = no): extract excluded planet classes!
                 const void* neg_set[DecPlanetFilter::kMaxExclClasses]{};
                 uint8_t neg_cnt = 0u;
                 if (TryExtractPurePlanetClassUnionForNeg(inner, depth + 1, neg_set, neg_cnt)) {
@@ -3132,7 +3089,6 @@ static void ExtractPlanetFilterRec(const uint8_t* trig, int depth, DecPlanetFilt
     }
 
     if (kind == 3u) {
-        // CNorTrigger: NOR(c_0, c_1, ...) => NOT(c_i) for every child c_i!
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (!ch || cnt <= 0 || cnt > kMaxBilinearChildren) return;
@@ -3148,8 +3104,6 @@ static void ExtractPlanetFilterRec(const uint8_t* trig, int depth, DecPlanetFilt
     }
 
     if (kind == 2u) {
-        // COrTrigger: union planet classes only if every live branch restricts class;
-        // intersect required flag/mod blooms common to all live branches.
         const uint8_t* const* ch = *reinterpret_cast<const uint8_t* const* const*>(trig + 0x80u);
         const int32_t cnt = *reinterpret_cast<const int32_t*>(trig + 0x8Cu);
         if (!ch || cnt <= 0 || cnt > static_cast<int32_t>(DecPlanetFilter::kMaxOrClasses)) return;
@@ -3208,22 +3162,28 @@ static void ExtractPlanetFilterRec(const uint8_t* trig, int depth, DecPlanetFilt
     }
 
     if (g_addr_has_flag_base_eval != 0u && v3 == g_addr_has_flag_base_eval) {
-        // Verified 0x01B08456: static flag ID when [trig+0x248] == 0; v[14] scope mask bit 1 (0x02) == Planet
         if (*reinterpret_cast<const uint64_t*>(trig + 0x248u) == 0u) {
             const auto* vslots = reinterpret_cast<const uintptr_t*>(vt);
             uint64_t smask = 0ULL;
-            if (vslots[14] != 0u &&
+            uint8_t fbytes[8]{};
+            if (vslots[14] != 0u && vslots[31] >= 0x10000ULL &&
                 stellaris_sim::TryDecodeConstMaskLeaf(reinterpret_cast<const uint8_t*>(vslots[14]), 32u, smask) &&
-                (smask & 2ULL) != 0ULL) {
-                const uint16_t fid = *reinterpret_cast<const uint16_t*>(trig + 0x220u);
-                out.req_flag_bloom |= PlanetFlagBloomBit(fid);
+                (smask & 2ULL) != 0ULL &&
+                perf_hook::SafeReadBytes(vslots[31], fbytes, sizeof(fbytes)) &&
+                fbytes[0] == 0x48u && fbytes[1] == 0x8Bu && fbytes[2] == 0xCAu && fbytes[3] == 0xE9u) {
+                int32_t rel32 = 0;
+                std::memcpy(&rel32, fbytes + 4u, 4u);
+                const uintptr_t tgt = static_cast<uintptr_t>(static_cast<int64_t>(vslots[31] + 8u) + rel32);
+                if (tgt > g_host_base && g_pdata_index.IsInText(static_cast<uint32_t>(tgt - g_host_base))) {
+                    const uint16_t fid = *reinterpret_cast<const uint16_t*>(trig + 0x220u);
+                    out.req_flag_bloom |= PlanetFlagBloomBit(fid);
+                }
             }
         }
         return;
     }
 
     if (g_addr_has_modifier_trig != 0u && v3 == g_addr_has_modifier_trig) {
-        // Verified 0x01B06BB7: required CStaticModifier* at [trig+0x78]
         const void* mp = *reinterpret_cast<const void* const*>(trig + 0x78u);
         out.req_mod_bloom |= PlanetModBloomBit(mp);
         return;
@@ -3393,7 +3353,6 @@ static inline uint8_t EvalEnactResidualCol(const uint8_t* trig,
                ? stellaris_sim::FastEvalAndDirect(const_cast<uint8_t*>(trig), scope)
                : EvalBilinearResidual(trig, plan, scope, 2ULL);
     }
-    // Both pure_owner and pure_b already verified true in prefilter -> direct-v3 Planet residual JIT!
     return EvalBilinearResidualNoCountry(trig, plan, scope, 2ULL);
 }
 
@@ -3407,7 +3366,6 @@ static inline uint8_t EvalEnactResidualUncol(const uint8_t* trig,
     if (plan->pure_owner_cnt == 0u) {
         return EvalBilinearResidualNoCountry(trig, plan, scope, 2ULL);
     }
-    // pure_b already verified true; pure_owner (unsuppressed) must still evaluate on planet scope
     if (plan->pure_a_cnt > 0u && !EvalChildIndices(trig, plan->pure_a_idx, plan->pure_a_cnt, scope)) return 0u;
     if (plan->pure_owner_cnt > 0u && !EvalChildIndices(trig, plan->pure_owner_idx, plan->pure_owner_cnt, scope)) return 0u;
     if (plan->mixed_cnt > 0u && !EvalChildIndices(trig, plan->mixed_idx, plan->mixed_cnt, scope)) return 0u;
@@ -3464,13 +3422,11 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
         const uint8_t* d = decs[i];
         if (!d || d[0x71u] != 0u) continue;
 
-        // Static zero-ai_weight elimination: 0x0CDE4A8 (`test rax, rax; jle`) skips BEFORE +100 and 0x1CBAC30
         if (*reinterpret_cast<const int64_t*>(d + 0xC30u) <= 0 &&
             *reinterpret_cast<const int32_t*>(d + 0xC4Cu) == 0) {
             continue;
         }
 
-        // Country-level CPrerequisites check (exact mirror of 0x04E8865..0x04E88D4)
         const int32_t prereq_cnt = *reinterpret_cast<const int32_t*>(d + 0xC1Cu);
         if (prereq_cnt > 0) {
             const uint8_t* const* prereqs = *reinterpret_cast<const uint8_t* const* const*>(d + 0xC10u);
@@ -3489,7 +3445,6 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
         const uint8_t has_pot = (*reinterpret_cast<const int32_t*>(d + 0x5FCu) != 0) ? 1u : 0u;
         const uint8_t* pot_trig = d + 0x570u;
         const BilinearPlan* pot_plan = has_pot ? GetOrBuildBilinearPlan(pot_trig) : nullptr;
-        // Hoisted pure_b (`from = { ... }`): sc_from is ALWAYS `country` for BOTH col and uncol!
         if (pot_plan && pot_plan->pure_b_cnt > 0u) {
             if (!eval_pure_b_on_country(pot_trig, pot_plan)) continue;
         }
@@ -3529,7 +3484,6 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
             return ce;
         };
 
-        // Uncolonized candidate eligibility: dec[0xC90]==0, no error-suppressed pure_owner, no top-level `exists = owner`
         if (chk_occ == 0u) {
             bool uncol_ok = true;
             if (pot_plan && pot_plan->pure_owner_cnt > 0u && AllPureOwnerErrorSuppressed(pot_trig, pot_plan)) {
@@ -3549,7 +3503,6 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
             }
         }
 
-        // Colonized candidate eligibility: hoist pure_owner on `country`
         bool col_ok = true;
         if (pot_plan && pot_plan->pure_owner_cnt > 0u) {
             col_ok = eval_on_country(pot_trig, pot_plan->pure_owner_idx, pot_plan->pure_owner_cnt);
@@ -3565,8 +3518,6 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
     if (sc_o_init) TeardownLightScope(sc_o);
 }
 
-// Foreign-owned planets (direct_owner != country): hoist only country-independent filters;
-// prereqs & pure_owner are memoized per (dec, eff_owner, epoch).
 static void BuildEnactForeignPrefilter(EnactDecisionsTlsCtx& ectx,
                                        const uint8_t* country,
                                        const uint8_t* dec_arr) noexcept {
@@ -3743,7 +3694,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         return;
     }
 
-    // Fast-path standard planet targets (tag == 0)
     const int8_t   tag    = static_cast<int8_t>(planet_target >> 32u);
     const uint32_t obj_id = static_cast<uint32_t>(planet_target);
     if (tag != 0) {
@@ -3761,7 +3711,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         return;
     }
 
-    // Resolve direct owner first; if uncolonized, resolve system owner via planet_iface->vt[+0x80]()
     const uintptr_t pvt = *reinterpret_cast<const uintptr_t*>(planet_iface);
     using FnGetOwnerId = uint32_t*(__fastcall*)(uint8_t*, uint32_t*);
     uint32_t direct_oid = 0xFFFFFFFFu;
@@ -3782,14 +3731,12 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
                     ? ResolvePool(g_country_pool_slot, *reinterpret_cast<const uint32_t*>(sys_obj + 0x1598u), 0x20u, g_null_country_slot)
                     : null_country;
         if (!sys_obj || eff_owner == null_country || !CallVtableBool(eff_owner + 0x18u, 0x08u)) {
-            // Every decision fails 0x04E87A9: advance RNG exactly per 0x00CDDE2A and return!
             *reinterpret_cast<uint32_t*>(ai_ctx + 0x32Cu) = r9d + 1u;
             return;
         }
     }
 
     const bool is_foreign_owner = (eff_owner != country);
-    // Exact RNG step on *(minister + 8) + 0x32C (0x00CDDDD1..0x00CDDE2A)
     *reinterpret_cast<uint32_t*>(ai_ctx + 0x32Cu) = r9d + 1u;
 
     const EnactBucketSet* bset = nullptr;
@@ -3805,7 +3752,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         bset = actx->foreign;
     }
 
-    // Planet-class bucketing lookup (verified CPlanet::m_pPlanetClass at planet_obj + 0x148)
     const void* const planet_class = *reinterpret_cast<const void* const*>(planet_obj + 0x148u);
     const auto& any_cands = bset->any_cands;
     const std::vector<EnactCandEntry>* const cls_cands = bset->FindBucket(planet_class);
@@ -3813,7 +3759,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
     const size_t n_cls = cls_cands ? cls_cands->size() : 0u;
     if (n_any == 0u && n_cls == 0u) return;
 
-    // Planet flags at planet_obj+0x218/+0x224; timed modifiers at planet_iface+0x268/+0x274 (stride 0x28).
     uint64_t planet_flag_bloom = 0ULL;
     if (bset->any_flag_bloom) {
         const uint16_t* fl_arr = *reinterpret_cast<const uint16_t* const*>(planet_obj + 0x218u);
@@ -3836,7 +3781,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         }
     }
 
-    // Exact scope RNG seed derivation (0x00CDDF7F..0x00CDE200)
     const uint32_t r15d      = PdxEnactRngMix(r10_330, r9d) & 0x7FFFFFFFu;
     const uint32_t r8d       = PdxEnactRngMix(0x5EA6BA9Fu, r15d);
     const uint32_t r12d      = PdxEnactRngMix(0u, r8d) & 0x7FFFFFFFu;
@@ -3848,7 +3792,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
     InitEnactScopePod(sc_from, 4ull, country_id, from_seed, sc_from.bytes());
     InitEnactScopePod(sc_planet, 2ull, obj_id, r8d + 1u, sc_from.bytes());
 
-    // Hoist occupation check 1x per colonized planet
     bool is_occ = false;
     if (is_direct_owner && bset->any_check_occ) {
         const uint32_t psys_id = *reinterpret_cast<const uint32_t*>(planet_iface + 0xC0u);
@@ -3856,7 +3799,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         is_occ = (g_fn_planet_is_occ(psys) != 0u);
     }
 
-    // Hoist queued decision list 1x per planet
     const void* queued_decs[32]{};
     int32_t queued_cnt = 0;
     bool bq_overflow = false;
@@ -3897,7 +3839,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
     using FnApplyWeightMod = void(__fastcall*)(void* mod, int64_t* io_weight, void* scope);
     using FnItemGetDec     = uint8_t(__fastcall*)(const void*, const void*, const void**);
 
-    // 2-way merge walk over `any_cands` and `cls_cands` by `orig_idx` -> 100% exact decision order!
     size_t ia = 0u;
     size_t ib = 0u;
     while (ia < n_any || ib < n_cls) {
@@ -3969,7 +3910,6 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
             if (allow_ok == 0u) continue;
         }
 
-        // Exact ai_weight evaluation (0x00CDE442..0x00CDE500)
         int64_t w = *reinterpret_cast<const int64_t*>(d + 0xC30u);
         const int32_t mod_cnt = *reinterpret_cast<const int32_t*>(d + 0xC4Cu);
         if (mod_cnt > 0) {
@@ -4016,8 +3956,6 @@ static uintptr_t DecodeEnactTieBreakFn(uintptr_t lambda_addr) noexcept {
     return 0u;
 }
 
-// CStarbaseComponent::Potential (0x009BFD00) + Possible (0x009BFB00) +
-// CMegastructureType::Potential (0x00E69D30) + CanBuildInSystem (0x00E65370)
 using FnSbCompPotential  = uint8_t(__fastcall*)(const uint8_t* comp, const uint8_t* starbase);
 using FnSbCompPossible   = uint8_t(__fastcall*)(const uint8_t* comp, void* scope, void* tooltip);
 using FnSbGetOwner       = const uint8_t*(__fastcall*)(const uint8_t* starbase);
@@ -4035,7 +3973,7 @@ struct SbOwnerMemoTls {
     const void* comp  = nullptr;
     const void* owner = nullptr;
     uint32_t    epoch = 0u;
-    uint8_t     mode  = 0u; // 0 = Potential, 1 = Possible
+    uint8_t     mode  = 0u;
     uint8_t     res   = 0u;
     uint8_t     pad[2]{};
 };
@@ -4115,12 +4053,10 @@ static uintptr_t DecodeSbGetOwnerFn(uintptr_t sb_pot_addr) noexcept {
     return 0u;
 }
 
-// 0-RVA decode of g_null_tech_mgr_slot from CMegastructureType::Potential (0x00E69D84)
 static uintptr_t DecodeMegaNullTechMgrSlot(uintptr_t mega_pot_addr) noexcept {
     uint8_t buf[0xA0u]{};
     if (!perf_hook::SafeReadBytes(mega_pot_addr, buf, sizeof(buf))) return 0u;
     for (size_t i = 0; i + 17u <= sizeof(buf); ++i) {
-        // 48 8B 0D <disp32> 48 8B 01 48 8D 97 10 05 00 00
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x0Du &&
             buf[i + 7u] == 0x48u && buf[i + 8u] == 0x8Bu && buf[i + 9u] == 0x01u &&
             buf[i + 10u] == 0x48u && buf[i + 11u] == 0x8Du && buf[i + 12u] == 0x97u &&
@@ -4135,7 +4071,6 @@ static uintptr_t DecodeMegaNullTechMgrSlot(uintptr_t mega_pot_addr) noexcept {
 
 uint8_t __fastcall DetourSbCompPotential(const uint8_t* comp, const uint8_t* starbase) noexcept {
     if (!comp || !starbase) return g_orig_sb_comp_potential(comp, starbase);
-    // Immediate fast-outs BEFORE any CEventScope construction or owner lookup (0x009C007B..0x009C008D)
     if (comp[0x71u] != 0u) return 0u;
     if (*reinterpret_cast<const int32_t*>(comp + 0x13E4u) == 0) return 1u;
 
@@ -4156,14 +4091,12 @@ uint8_t __fastcall DetourSbCompPotential(const uint8_t* comp, const uint8_t* sta
     const uint32_t sb_id    = *reinterpret_cast<const uint32_t*>(starbase + 0x08u);
     const uint32_t owner_id = *reinterpret_cast<const uint32_t*>(owner + 0x20u);
 
-    // If trigger has `owner = { ... }` clauses, verify starbase pool hit so `owner` resolves identically to `from`
     if (plan->pure_owner_cnt > 0u && g_sb_obj_pool_slot != 0u) {
         if (ResolvePoolHitOnly(g_sb_obj_pool_slot, sb_id, 0x08u) != starbase) {
             return g_orig_sb_comp_potential(comp, starbase);
         }
     }
 
-    // Memoize pure_owner + pure_b (`from`) country-only clauses per (epoch, comp, owner)
     const bool has_country_clauses = (plan->pure_owner_cnt > 0u || plan->pure_b_cnt > 0u);
     if (has_country_clauses) {
         const uint32_t ep = stellaris_deep::GetDeepEpoch();
@@ -4189,7 +4122,6 @@ uint8_t __fastcall DetourSbCompPotential(const uint8_t* comp, const uint8_t* sta
         if (plan->pure_a_cnt == 0u && plan->mixed_cnt == 0u) return 1u;
     }
 
-    // Evaluate remaining starbase-local/mixed clauses with lightweight POD scopes
     LightEventScope sc_from;
     InitCountryScopePod(sc_from, owner_id);
     *reinterpret_cast<uint32_t*>(sc_from.bytes() + 0x24u) = 0xFFFFFFFFu;
@@ -4199,7 +4131,7 @@ uint8_t __fastcall DetourSbCompPotential(const uint8_t* comp, const uint8_t* sta
     uint8_t* const sb_b = sc_sb.bytes();
     std::memset(sb_b, 0, 0x170u);
     *reinterpret_cast<uintptr_t*>(sb_b + 0x00u) = g_addr_scope_vtbl_a;
-    *reinterpret_cast<uint64_t*>(sb_b + 0x08u)  = 0x20000ull; // Starbase
+    *reinterpret_cast<uint64_t*>(sb_b + 0x08u)  = 0x20000ull;
     *reinterpret_cast<uint32_t*>(sb_b + 0x10u)  = sb_id;
     *reinterpret_cast<uint32_t*>(sb_b + 0x24u)  = 0xFFFFFFFFu;
     *reinterpret_cast<void**>(sb_b + 0x30u)     = sb_b;
@@ -4226,8 +4158,6 @@ uint8_t __fastcall DetourSbCompPotential(const uint8_t* comp, const uint8_t* sta
     return res;
 }
 
-// Verified 0x009BFB00: CStarbaseComponent::Possible(comp, scope, tooltip)
-// Empty check at comp+0x130C, CAndTrigger at comp+0x1280.
 uint8_t __fastcall DetourSbCompPossible(const uint8_t* comp, void* scope, void* tooltip) noexcept {
     if (!comp || !scope || tooltip != nullptr || !stellaris_sim::IsScriptProfilerOffExport()) {
         return g_orig_sb_comp_possible(comp, scope, tooltip);
@@ -4286,8 +4216,6 @@ uint8_t __fastcall DetourSbCompPossible(const uint8_t* comp, void* scope, void* 
     return stellaris_sim::FastEvalAndDirect(const_cast<uint8_t*>(poss_trig), scope);
 }
 
-// Starbase AI: SizeAllowBldg (0x008B9ED0) + SizeAllowMod (0x008B9F60)
-// Session-Invariant DB Memo + CanBuildBuilding (0x008C3650) Pre-Scope Hoist
 using FnSbSizeAllow      = uint8_t(__fastcall*)(const uint8_t* sb, const uint8_t* comp_type, int32_t slot_idx);
 using FnSbCanBuildBldg   = uint8_t(__fastcall*)(const uint8_t* sb, const uint8_t* bldg_type, int32_t slot_idx, void* tooltip);
 using FnSbCanBuildInner  = uint8_t(__fastcall*)(const uint8_t* sb, void* scope, const uint8_t* bldg_type, int32_t slot_idx, void* tooltip);
@@ -4296,9 +4224,9 @@ FnSbSizeAllow     g_orig_sb_size_allow_bldg     = nullptr;
 FnSbSizeAllow     g_orig_sb_size_allow_mod      = nullptr;
 FnSbCanBuildBldg  g_orig_sb_can_build_bldg      = nullptr;
 FnSbCanBuildInner g_fn_sb_can_build_bldg_inner  = nullptr;
-uint32_t          g_sb_size_slot_cnt_off[2]     = {0u, 0u}; // decoded 0-RVA from 0x05A90F0 / 0x05A9200
-uint32_t          g_sb_can_build_max_slot_off   = 0u;       // decoded 0-RVA from 0x08C76B7 (0x14E8)
-uint8_t           g_sb_can_build_size_kind      = 0xFFu;    // 0 = bldg, 1 = mod, 0xFF = unknown
+uint32_t          g_sb_size_slot_cnt_off[2]     = {0u, 0u};
+uint32_t          g_sb_can_build_max_slot_off   = 0u;
+uint8_t           g_sb_can_build_size_kind      = 0xFFu;
 
 struct SbSizeAllowTlsSlot {
     const void* sb_level  = nullptr;
@@ -4328,7 +4256,6 @@ static uint32_t DecodeSbSizeSlotCntOff(uintptr_t fn_addr) noexcept {
     if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return 0u;
     uintptr_t callee = 0u;
     for (size_t i = 0u; i + 20u <= sizeof(buf); ++i) {
-        // 48 8B 89 90 08 00 00 48 8B DA 48 8D 54 24 20 E8 <rel32>
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x89u &&
             buf[i + 3u] == 0x90u && buf[i + 4u] == 0x08u && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u &&
             buf[i + 15u] == 0xE8u) {
@@ -4342,7 +4269,6 @@ static uint32_t DecodeSbSizeSlotCntOff(uintptr_t fn_addr) noexcept {
     uint8_t cbuf[0x80u]{};
     if (!perf_hook::SafeReadBytes(callee, cbuf, sizeof(cbuf))) return 0u;
     for (size_t i = 0x20u; i + 7u <= sizeof(cbuf); ++i) {
-        // 44 3B 81 <disp32> (cmp r8d, dword ptr [rcx + disp32])
         if (cbuf[i] == 0x44u && cbuf[i + 1u] == 0x3Bu && cbuf[i + 2u] == 0x81u) {
             uint32_t disp = 0u;
             std::memcpy(&disp, cbuf + i + 3u, 4u);
@@ -4359,7 +4285,6 @@ static bool DecodeSbCanBuildBldgHelpers(uintptr_t can_build_addr,
     if (!perf_hook::SafeReadBytes(can_build_addr, buf, sizeof(buf))) return false;
     uintptr_t inner_va = 0u;
     for (size_t i = 0x300u; i + 20u <= sizeof(buf); ++i) {
-        // 45 8B CF 4D 8B C4 48 8D 54 24 30 48 8B CE E8 <rel32>
         if (buf[i] == 0x45u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xCFu &&
             buf[i + 3u] == 0x4Du && buf[i + 4u] == 0x8Bu && buf[i + 5u] == 0xC4u &&
             buf[i + 6u] == 0x48u && buf[i + 7u] == 0x8Du && buf[i + 8u] == 0x54u &&
@@ -4379,13 +4304,11 @@ static bool DecodeSbCanBuildBldgHelpers(uintptr_t can_build_addr,
     uint32_t max_slot_off = 0u;
     uintptr_t size_call_va = 0u;
     for (size_t i = 0x60u; i + 14u <= sizeof(ibuf); ++i) {
-        // 44 3B BB <disp32> (cmp r15d, dword ptr [rbx + 0x14E8])
         if (!max_slot_off && ibuf[i] == 0x44u && ibuf[i + 1u] == 0x3Bu && ibuf[i + 2u] == 0xBBu) {
             uint32_t disp = 0u;
             std::memcpy(&disp, ibuf + i + 3u, 4u);
             if (disp >= 0x400u && disp <= 0x4000u) max_slot_off = disp;
         }
-        // 45 8B C7 48 8B D6 48 8B CB E8 <rel32>
         if (!size_call_va &&
             ibuf[i] == 0x45u && ibuf[i + 1u] == 0x8Bu && ibuf[i + 2u] == 0xC7u &&
             ibuf[i + 3u] == 0x48u && ibuf[i + 4u] == 0x8Bu && ibuf[i + 5u] == 0xD6u &&
@@ -4414,7 +4337,6 @@ static inline uint8_t EvalSbSizeAllowMemo(uint8_t kind,
     const uint8_t* const sb_level = *reinterpret_cast<const uint8_t* const*>(sb + 0x890u);
     const uint32_t cnt_off = g_sb_size_slot_cnt_off[kind];
     if (!sb_level || cnt_off == 0u) return orig_fn(sb, comp_type, slot_idx);
-    // Out-of-bounds slot_idx triggers error logging in 0x05A90F0/0x05A9200 -> always forward to orig!
     if (slot_idx >= *reinterpret_cast<const int32_t*>(sb_level + cnt_off)) {
         return orig_fn(sb, comp_type, slot_idx);
     }
@@ -4472,8 +4394,6 @@ uint8_t __fastcall DetourSbSizeAllowMod(const uint8_t* sb, const uint8_t* comp_t
     return EvalSbSizeAllowMemo(1u, g_orig_sb_size_allow_mod, sb, comp_type, slot_idx);
 }
 
-// 0x008C3650 + 0x008C7630: hoist O(1) rejections before CEventScope construction,
-// then invoke inner 0x008C7630 with POD LightEventScopes.
 uint8_t __fastcall DetourSbCanBuildBldg(const uint8_t* sb,
                                         const uint8_t* bldg_type,
                                         int32_t slot_idx,
@@ -4483,7 +4403,6 @@ uint8_t __fastcall DetourSbCanBuildBldg(const uint8_t* sb,
         return g_orig_sb_can_build_bldg(sb, bldg_type, slot_idx, tooltip);
     }
 
-    // Valid building branch (0x008C7670 -> jne 0x008C76B7)
     if (CallVtableBool(bldg_type, 0x08u)) {
         if (g_sb_can_build_max_slot_off != 0u &&
             slot_idx >= *reinterpret_cast<const int32_t*>(sb + g_sb_can_build_max_slot_off)) {
@@ -4518,7 +4437,7 @@ uint8_t __fastcall DetourSbCanBuildBldg(const uint8_t* sb,
         uint8_t* const sb_b = sc_sb.bytes();
         std::memset(sb_b, 0, 0x170u);
         *reinterpret_cast<uintptr_t*>(sb_b + 0x00u) = g_addr_scope_vtbl_a;
-        *reinterpret_cast<uint64_t*>(sb_b + 0x08u)  = 0x20000ull; // Starbase
+        *reinterpret_cast<uint64_t*>(sb_b + 0x08u)  = 0x20000ull;
         *reinterpret_cast<uint32_t*>(sb_b + 0x10u)  = sb_id;
         *reinterpret_cast<uint32_t*>(sb_b + 0x24u)  = 0xFFFFFFFFu;
         *reinterpret_cast<void**>(sb_b + 0x30u)     = sb_b;
@@ -4543,7 +4462,7 @@ struct MegaPotTlsSlot {
     const void* mega_type = nullptr;
     const void* country   = nullptr;
     uint32_t    epoch     = 0u;
-    uint8_t     mode      = 0u; // 0 = full (from==null), 1 = prereqs + pure_a
+    uint8_t     mode      = 0u;
     uint8_t     res       = 0u;
     uint8_t     pad[2]{};
 };
@@ -4586,7 +4505,6 @@ static inline uint8_t EvalMegaPureAAndPrereqs(const uint8_t* mega_type,
         }
     }
 
-    // Verified 0x00E69D67..0x00E69DA0: tech/prereq check on country+0x2F18 -> v[+0x98](mega_type+0x510, 0)
     const uint8_t* tm = *reinterpret_cast<const uint8_t* const*>(country + 0x2F18u + g_country_hi_delta);
     if (!tm || !CallVtableBool(tm, 0x88u)) {
         tm = *reinterpret_cast<const uint8_t* const*>(g_null_tech_mgr_slot);
@@ -4668,8 +4586,6 @@ uint8_t __fastcall DetourMegaPotential(const uint8_t* mega_type,
     return g_orig_mega_potential(mega_type, country, from_scope);
 }
 
-// Verified 0x00E65370: CMegastructureType::CanBuildInSystem(mega_type, country, obj)
-// Rejects on mega_type+0x544 != 0, mega_type+0x71 != 0, or cached pure_a/prereq == 0 BEFORE 368B CEventScope ctor!
 uint8_t __fastcall DetourMegaCanBuildSys(const uint8_t* mega_type,
                                          const uint8_t* country,
                                          const uint8_t* obj) noexcept {
@@ -4693,7 +4609,6 @@ uint8_t __fastcall DetourMegaCanBuildSys(const uint8_t* mega_type,
     return g_orig_mega_can_build_sys(mega_type, country, obj);
 }
 
-// Mega AI (0x00CE72A0): country-epoch scoped TLS memos (invalidated on queued orders).
 using FnMegaAiPlan    = uint8_t(__fastcall*)(uint8_t* minister, uint8_t* fleet, void* a3);
 using FnMegaShipCands = uint8_t*(__fastcall*)(uint8_t* out_arr, const uint8_t* fleet, int32_t unused_r8d);
 using FnMegaCanAfford = uint8_t(__fastcall*)(const uint8_t* mega_type, const uint8_t* country, void* tooltip);
@@ -4805,8 +4720,9 @@ struct MegaAiPlanGuard {
     explicit MegaAiPlanGuard(const uint8_t* minister) noexcept
         : prev_active(t_mega_plan_active) {
         const uint32_t cur_ep = stellaris_deep::GetDeepEpoch();
-        // Reuse cache across multiple construction-ship fleets of the SAME empire within the same epoch!
-        if (t_mega_plan_gen == 0u || t_mega_plan_minister != minister || t_mega_plan_epoch != cur_ep) {
+        const bool ro_ctx = stellaris_deep::IsInReadOnlyParForContext();
+        if ((!prev_active && !ro_ctx) ||
+            t_mega_plan_gen == 0u || t_mega_plan_minister != minister || t_mega_plan_epoch != cur_ep) {
             BumpMegaPlanGenTls();
             t_mega_plan_minister    = minister;
             t_mega_plan_epoch       = cur_ep;
@@ -4821,12 +4737,10 @@ struct MegaAiPlanGuard {
     }
 };
 
-// Verified 0x00CE72A0..0x00CE794B: returns 1 when a megastructure build order is queued, 0 otherwise!
 uint8_t __fastcall DetourMegaAiPlan(uint8_t* minister, uint8_t* fleet, void* a3) noexcept {
     MegaAiPlanGuard guard(minister);
     const uint8_t res = g_orig_mega_ai_plan(minister, fleet, a3);
     if (res != 0u) {
-        // Order queued / resources or build-limit state may change -> immediately invalidate country cache!
         BumpMegaPlanGenTls();
         t_mega_ship_cands_valid = false;
         t_mega_ship_cands_fleet = nullptr;
@@ -4834,7 +4748,6 @@ uint8_t __fastcall DetourMegaAiPlan(uint8_t* minister, uint8_t* fleet, void* a3)
     return res;
 }
 
-// out_arr is 24B CPdxArray<Entry16> (+0x08 data via crt_new); valid only inside DetourMegaAiPlan.
 uint8_t* __fastcall DetourMegaShipCands(uint8_t* out_arr,
                                         const uint8_t* fleet,
                                         int32_t unused_r8d) noexcept {
@@ -4880,8 +4793,6 @@ uint8_t* __fastcall DetourMegaShipCands(uint8_t* out_arr,
     return ret;
 }
 
-// Verified 0x00E6AEB0: returns pure bool when tooltip == nullptr.
-// Strictly scoped to t_mega_plan_active (invalidated whenever PlanMegastructure queues an order or switches country/epoch!)
 uint8_t __fastcall DetourMegaCanAfford(const uint8_t* mega_type,
                                        const uint8_t* country,
                                        void* tooltip) noexcept {
@@ -4905,8 +4816,6 @@ uint8_t __fastcall DetourMegaCanAfford(const uint8_t* mega_type,
     return res;
 }
 
-// Verified 0x00E66740: pure read-only check when tooltip == nullptr (scans country->fleets + build limit + CanAfford).
-// Scoped to t_mega_plan_active (invalidated on order queue or country/epoch change).
 uint8_t __fastcall DetourMegaReplicate(const uint8_t* mega_type,
                                        const uint8_t* country,
                                        const uint8_t* sys,
@@ -4937,13 +4846,11 @@ uint8_t __fastcall DetourMegaReplicate(const uint8_t* mega_type,
     return res;
 }
 
-// 0-RVA verify CMegastructureType::GetAiWeight (0x00E6AFE0) evaluates MTTH at [mega_type + 0x2520]
 static bool VerifyMegaAiWeightZeroFold(uintptr_t mega_wt_va, uintptr_t mtth_eval_va) noexcept {
     if (!mega_wt_va || !mtth_eval_va) return false;
     uint8_t buf[0x500u]{};
     if (!perf_hook::SafeReadBytes(mega_wt_va, buf, sizeof(buf))) return false;
     for (size_t i = 0x450u; i + 20u <= sizeof(buf); ++i) {
-        // 48 8D 8E 20 25 00 00 ... E8 <rel32>
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x8Eu &&
             buf[i + 3u] == 0x20u && buf[i + 4u] == 0x25u && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u) {
             for (size_t j = i + 7u; j + 5u <= sizeof(buf) && j < i + 20u; ++j) {
@@ -4960,7 +4867,6 @@ static bool VerifyMegaAiWeightZeroFold(uintptr_t mega_wt_va, uintptr_t mtth_eval
     return false;
 }
 
-// Verified 0x00E6AFE0: pure read-only MTTH evaluation on deterministic scope (seed 0xEDE419C6).
 int64_t* __fastcall DetourMegaAiWeight(const uint8_t* mega_type,
                                        int64_t* out_val,
                                        const uint8_t* country,
@@ -4969,7 +4875,6 @@ int64_t* __fastcall DetourMegaAiWeight(const uint8_t* mega_type,
         return g_orig_mega_ai_weight(mega_type, out_val, country, sys);
     }
 
-    // Zero-modifier constant fold (skips 2x 368B CEventScope ctor/dtor completely!)
     if (g_mega_wt_zero_fold && *reinterpret_cast<const int32_t*>(mega_type + 0x2520u + 0x2Cu) == 0) {
         *out_val = *reinterpret_cast<const int64_t*>(mega_type + 0x2520u + 0x10u);
         return out_val;
@@ -4997,12 +4902,10 @@ int64_t* __fastcall DetourMegaAiWeight(const uint8_t* mega_type,
     return g_orig_mega_ai_weight(mega_type, out_val, country, sys);
 }
 
-// 0-RVA decode of 0x00963EA0 from CMegastructureType::Possible (0x00E6A2D8)
 static uintptr_t DecodeMegaPossibleSysChkFn(uintptr_t mega_poss_addr) noexcept {
     uint8_t buf[0x400u]{};
     if (!perf_hook::SafeReadBytes(mega_poss_addr, buf, sizeof(buf))) return 0u;
     for (size_t i = 0x300u; i + 16u <= sizeof(buf); ++i) {
-        // 49 8B 96 D8 02 00 00 48 8B CE E8 <rel32>
         if (buf[i] == 0x49u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x96u &&
             buf[i + 3u] == 0xD8u && buf[i + 4u] == 0x02u && buf[i + 5u] == 0x00u && buf[i + 6u] == 0x00u &&
             buf[i + 7u] == 0x48u && buf[i + 8u] == 0x8Bu && buf[i + 9u] == 0xCEu &&
@@ -5067,8 +4970,6 @@ static inline uint8_t EvalMegaPossPureBMemo(const uint8_t* mega_type,
     return res;
 }
 
-// CMegastructureType::Possible (0x00E69F40): checks mega_type+0x2D8, then evaluates
-// CAndTrigger at mega_type+0x2298 (+0x2324 count) on sc_sys (type=0x80, from=sc_country).
 uint8_t __fastcall DetourMegaPossible(const uint8_t* mega_type,
                                       const uint8_t* country,
                                       const uint8_t* sys,
@@ -5084,7 +4985,6 @@ uint8_t __fastcall DetourMegaPossible(const uint8_t* mega_type,
     const uint8_t* const poss_trig = mega_type + 0x2298u;
     const BilinearPlan* const plan = (poss_cnt > 0) ? GetOrBuildBilinearPlan(poss_trig) : nullptr;
 
-    // Country-scoped TLS memo inside PlanMegastructure when result cannot depend on `from_scope` (fromfrom)
     const bool can_sys_memo = t_mega_plan_active &&
                               (from_scope == nullptr || poss_cnt == 0 || (plan != nullptr && plan->mixed_cnt == 0u));
     MegaPossSysTlsSlot* sys_sl = nullptr;
@@ -5133,18 +5033,17 @@ uint8_t __fastcall DetourMegaPossible(const uint8_t* mega_type,
         }
     }
 
-    // Build exact lightweight POD scopes matching 0x00E6A26F..0x00E6A2C0
     LightEventScope sc_country;
     InitCountryScopePod(sc_country, *reinterpret_cast<const uint32_t*>(country + 0x20u));
     *reinterpret_cast<uint32_t*>(sc_country.bytes() + 0x24u)  = 0xFFFFFFFFu;
-    *reinterpret_cast<const void**>(sc_country.bytes() + 0x38u) = from_scope;
+    *reinterpret_cast<const void**>(sc_country.bytes() + 0x38u) = from_scope ? from_scope : sc_country.bytes();
     *reinterpret_cast<uint32_t*>(sc_country.bytes() + 0x68u)  = 0xEDE419C6u;
 
     LightEventScope sc_sys;
     uint8_t* const sys_b = sc_sys.bytes();
     std::memset(sys_b, 0, 0x170u);
     *reinterpret_cast<uintptr_t*>(sys_b + 0x00u) = g_addr_scope_vtbl_a;
-    *reinterpret_cast<uint64_t*>(sys_b + 0x08u)  = 0x80ull; // GalacticObject (System)
+    *reinterpret_cast<uint64_t*>(sys_b + 0x08u)  = 0x80ull;
     *reinterpret_cast<uint32_t*>(sys_b + 0x10u)  = *reinterpret_cast<const uint32_t*>(sys + 0x08u);
     *reinterpret_cast<uint32_t*>(sys_b + 0x24u)  = 0xFFFFFFFFu;
     *reinterpret_cast<void**>(sys_b + 0x30u)     = sys_b;
@@ -5180,8 +5079,6 @@ uint8_t __fastcall DetourMegaPossible(const uint8_t* mega_type,
     return store_sys_memo(res);
 }
 
-// CAIInteriorMinister::BuildArmies (0x00CE5130): per-(country, epoch) TLS army-count cache
-// gated strictly on IsInReadOnlyParForContext().
 using FnArmyQueueCount = void(__fastcall*)(uint8_t* bq_mgr, uint32_t country_id, uint8_t unused_r8, void* closure_ptr);
 FnArmyQueueCount g_fn_army_queue_count = nullptr;
 uintptr_t        g_army_pool_slot      = 0u;
@@ -5212,7 +5109,6 @@ void __fastcall HelperPopulateArmyTypeCounts(const uint8_t* country, uint8_t* ar
         return;
     }
 
-    // 1. Exact build-queue scan via decoded queue-counter (triple-indirection closure: &p1 -> &p0 -> arr_struct)
     const uint8_t* const gs = *reinterpret_cast<const uint8_t* const*>(g_gamestate_slot);
     if (gs) {
         uint8_t* const sub750 = *reinterpret_cast<uint8_t* const*>(gs + 0x750u);
@@ -5224,7 +5120,6 @@ void __fastcall HelperPopulateArmyTypeCounts(const uint8_t* country, uint8_t* ar
         }
     }
 
-    // 2. Exact owned-armies loop (dynamically decoded country->armies data/cnt offsets) with prefetch
     if (country) {
         const uint32_t* const army_ids = *reinterpret_cast<const uint32_t* const*>(country + g_country_armies_data_off);
         const int32_t         army_cnt = *reinterpret_cast<const int32_t*>(country + g_country_armies_cnt_off);
@@ -5282,14 +5177,12 @@ bool InstallArmyTypeCountCacheStub(uintptr_t fn_addr) noexcept {
     uint32_t  armies_cnt_off  = 0u;
 
     for (size_t i = 0x580u; i + 0x100u <= sizeof(buf); ++i) {
-        // 48 8D 45 18 48 89 85 88 00 00 00 48 8D 85 88 00 00 00
         if (buf[i] == 0x48u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x45u && buf[i + 3u] == 0x18u &&
             buf[i + 4u] == 0x48u && buf[i + 5u] == 0x89u && buf[i + 6u] == 0x85u &&
             buf[i + 7u] == 0x88u && buf[i + 8u] == 0x00u && buf[i + 9u] == 0x00u && buf[i + 10u] == 0x00u &&
             buf[i + 11u] == 0x48u && buf[i + 12u] == 0x8Du && buf[i + 13u] == 0x85u &&
             buf[i + 14u] == 0x88u && buf[i + 15u] == 0x00u) {
             site_off = i;
-            // Decode queue-count call (`4C 8D 8D 48 06 00 00 E8 <rel32>`) and country->armies offsets (`49 8B BE <off> 49 63 86 <off+0xC>`)
             for (size_t j = i + 0x30u; j + 26u <= sizeof(buf) && j < i + 0x58u; ++j) {
                 if (buf[j] == 0x4Cu && buf[j + 1u] == 0x8Du && buf[j + 2u] == 0x8Du &&
                     buf[j + 3u] == 0x48u && buf[j + 4u] == 0x06u && buf[j + 7u] == 0xE8u) {
@@ -5310,7 +5203,6 @@ bool InstallArmyTypeCountCacheStub(uintptr_t fn_addr) noexcept {
                     break;
                 }
             }
-            // Decode g_ArmyPool (`48 8B 15 disp32`), g_NullArmy (`48 8B 1D disp32`), and done (`49 8B FC 48 8B 35`)
             for (size_t j = i + 0x58u; j + 11u <= sizeof(buf) && j < i + 0xF0u; ++j) {
                 if (!apool_va && buf[j] == 0x48u && buf[j + 1u] == 0x8Bu && buf[j + 2u] == 0x15u &&
                     buf[j + 7u] == 0x48u && buf[j + 8u] == 0x85u && buf[j + 9u] == 0xD2u) {
@@ -5350,23 +5242,21 @@ bool InstallArmyTypeCountCacheStub(uintptr_t fn_addr) noexcept {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // rbx is dead across 0x00CE574B..0x00CE5828; save/restore rsp in rbx for guaranteed 16B alignment
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF1u;                   // mov rcx, r14 (country)
-    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x55u; *p++ = 0x18u;     // lea rdx, [rbp + 0x18] (arr_struct)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;                   // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;     // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;     // sub rsp, 0x20
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF1u;
+    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x55u; *p++ = 0x18u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     const uintptr_t hfn = reinterpret_cast<uintptr_t>(&HelperPopulateArmyTypeCounts);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &hfn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                                 // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;                   // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     if (!AppendRel32Jmp(p, done_va)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_C6d_ArmyTypeCountCache", site_va, buf + site_off, 11u, stub);
 }
 
-// Per-Tick CSR Fleet Visibility Index (0x00348DD0 + 0x007E3180)
 using FnVisFleetsParFor = void(__fastcall*)(void* ctx, int32_t a2, int32_t count, uint8_t a4);
 using FnVisFleets       = void(__fastcall*)(uint8_t* country);
 using FnCanSeeFleet     = uint8_t(__fastcall*)(const uint8_t* country, const uint8_t* fleet, uint8_t unused);
@@ -5445,7 +5335,6 @@ struct VisWorkerTls {
 };
 thread_local VisWorkerTls t_vis_tls;
 
-// Baseline-SSE2 (100% unaligned _mm_loadu_si128) scan of uint8_t intel[] for bytes >= 3
 static inline int32_t ScanIntelGe3Sse2(const uint8_t* intel, int32_t len, uint32_t* out_idx, int32_t out_cap) noexcept {
     int32_t out_n = 0;
     int32_t i = 0;
@@ -5453,7 +5342,7 @@ static inline int32_t ScanIntelGe3Sse2(const uint8_t* intel, int32_t len, uint32
     for (; i + 16 <= len; i += 16) {
         const __m128i v   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(intel + i));
         const __m128i mx  = _mm_max_epu8(v, v3);
-        const __m128i eq  = _mm_cmpeq_epi8(mx, v); // byte == max(byte, 3) <=> byte >= 3
+        const __m128i eq  = _mm_cmpeq_epi8(mx, v);
         uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(eq));
         while (mask != 0u) {
             unsigned long b = 0;
@@ -5488,7 +5377,6 @@ static inline void ClearForceVisHashSet(uint8_t* country) noexcept {
 }
 
 static inline void WriteU32PdxArraySorted(uint8_t* arr_base, const std::vector<uint32_t>& src) noexcept {
-    // CPdxArray<uint32_t>: +0x08 data, +0x10 cap, +0x14 size
     const int32_t need = static_cast<int32_t>(src.size());
     *reinterpret_cast<int32_t*>(arr_base + 0x14u) = 0;
     if (need <= 0) return;
@@ -5501,7 +5389,6 @@ static inline void WriteU32PdxArraySorted(uint8_t* arr_base, const std::vector<u
         return;
     }
 
-    // Grow via game's exact CPdxArray::InsertAt (allocator-exact!) until cap >= need
     for (int32_t i = 0; i < need; ++i) {
         if (*reinterpret_cast<const int32_t*>(arr_base + 0x10u) >= need) {
             uint32_t* dst = *reinterpret_cast<uint32_t* const*>(arr_base + 0x08u);
@@ -5560,12 +5447,10 @@ void BuildVisCsrIndex() noexcept {
                 st.fleet_idx_to_k.resize(nsz, 0u);
             }
 
-            // Match Loop 2 visited[fidx]=1 after valid check
             st.seen_gen[fidx] = st.tick_gen;
             st.fleet_idx_to_k[fidx] = 0xFFFFFFFFu;
             if (fidx > st.max_fleet_idx) st.max_fleet_idx = fidx;
 
-            // Exact CanSeeFleet eligibility checks (0x07E45DD..0x07E45FA)
             if (*reinterpret_cast<const int32_t*>(f + 0x1340u) >= *reinterpret_cast<const int32_t*>(f + 0x32Cu)) continue;
             const uint32_t flags = *reinterpret_cast<const uint32_t*>(f + 0x1268u);
             if ((flags & 0x20u) != 0u) continue;
@@ -5611,8 +5496,6 @@ void BuildVisCsrIndex() noexcept {
         }
     }
 
-    // Sort st.fleets ONCE per day by fleet_id ascending so DetourVisFleets extracts strictly sorted
-    // new_vis & newly_vis directly from L1-resident 1-bit-per-fleet bitsets with ZERO per-country std::sort!
     if (st.fleets.size() > 1u) {
         std::sort(st.fleets.begin(), st.fleets.end(),
                   [](const VisFleetRec& a, const VisFleetRec& b) noexcept {
@@ -5688,7 +5571,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
         return;
     }
 
-    // 1. Exact clear + storm force-vis population on country+0x1F50
     ClearForceVisHashSet(country);
     stellaris_deep::PopulateForceVisibleStorms(country);
 
@@ -5709,7 +5591,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
     }
     tls.rare_vis.clear();
 
-    // 2. Mark existing _VisibleFleets (country + 0x1F70) into L1-resident old_bits
     const uint32_t* old_arr = *reinterpret_cast<const uint32_t* const*>(country + 0x1F78u);
     const int32_t   old_cnt = *reinterpret_cast<const int32_t*>(country + 0x1F84u);
     uint32_t old_csr_matched = 0u;
@@ -5720,7 +5601,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
             const uint32_t fid  = old_arr[i];
             const uint32_t fidx = fid & 0xFFFFFFu;
             if (fidx < seen_sz && st.seen_gen[fidx] == st.tick_gen) {
-                // Only valid if fleet_id matches the current generation in CSR
                 const uint32_t k = st.fleet_idx_to_k[fidx];
                 if (k != 0xFFFFFFFFu && st.fleets[k].fleet_id == fid) {
                     const uint64_t bit = 1ULL << (k & 63u);
@@ -5736,7 +5616,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
                 }
             } else {
                 old_had_extra = true;
-                // Rare edge case: fleet in old _VisibleFleets not listed in g_gamestate->fleets
                 const uint8_t* f = ResolvePoolHitOnly(g_fleet_pool_slot, fid, 0x30u);
                 if (f && g_fn_can_see_fleet(country, f, 0u) != 0u) {
                     bool dup = false;
@@ -5765,7 +5644,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
         }
     }
 
-    // 3B. Ally-visible fleets (bit9 owners: 1x GetRelationFlags per empire instead of per fleet!)
     for (const Bit9OwnerRec& bo : st.bit9_owners) {
         if (bo.owner_ptr == country) continue;
         uint32_t rel_fl = 0u;
@@ -5844,7 +5722,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
         }
     }
 
-    // 4. Compare vis_bits vs old_bits in L1: if identical & 0 rare IDs, skip rewriting country+0x1F70 completely!
     bool bits_equal = true;
     bool any_newly  = false;
     for (uint32_t w = 0u; w < n_words; ++w) {
@@ -5862,7 +5739,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
         return;
     }
 
-    // 5. Extract already-sorted new_vis & newly_vis via _BitScanForward64 (ZERO std::sort on CSR fleets!)
     tls.new_vis.clear();
     if (tls.rare_vis.empty()) {
         for (uint32_t w = 0u; w < n_words; ++w) {
@@ -5919,7 +5795,6 @@ void __fastcall DetourVisFleets(uint8_t* country) noexcept {
     }
 }
 
-// ResolveScopeLink (0x0066DB20) + CScopeChangeTrigger::EvaluateProfiled (0x01AF7430)
 using FnResolveScopeLink = uint8_t*(__fastcall*)(const uint8_t* link, uint8_t* out, const uint8_t* parent, const char* key_str);
 using FnScopeChangeEval  = uint8_t(__fastcall*)(uint8_t* self, const uint8_t* parent_scope);
 using FnExistsTrigEval   = uint8_t(__fastcall*)(uint8_t* self, const uint8_t* parent_scope);
@@ -5930,7 +5805,6 @@ FnScopeChangeEval  g_orig_scope_change_eval  = nullptr;
 FnExistsTrigEval   g_orig_exists_trig_eval   = nullptr;
 FnScopeIsValid     g_fn_scope_isvalid        = nullptr;
 
-// Exact inline mirror of 0x0DE9930 + iface->v[+0x58] for CPopGroup / pop-container +0x10F8 location
 static inline bool ResolvePopContainerOwnerId(const uint8_t* container, uint32_t& out_owner_id) noexcept {
     if (!container || !g_planet_pool_slot || !g_null_planet_slot || !g_ship_pool_slot || !g_null_ship_slot) {
         return false;
@@ -5938,7 +5812,7 @@ static inline bool ResolvePopContainerOwnerId(const uint8_t* container, uint32_t
     const uint64_t loc    = *reinterpret_cast<const uint64_t*>(container + 0x10F8u);
     const int8_t   tag    = static_cast<int8_t>(loc >> 32u);
     const uint32_t obj_id = static_cast<uint32_t>(loc);
-    if (tag == -1) return false; // 0x0DE99F0 abort path -> fall back to vanilla
+    if (tag == -1) return false;
 
     const uint8_t* iface = nullptr;
     if (tag == 0) {
@@ -5958,9 +5832,8 @@ static inline bool ResolvePopContainerOwnerId(const uint8_t* container, uint32_t
 }
 
 static inline void CopySimpleScopePod(uint8_t* dst, const uint8_t* src) noexcept {
-    // Exact POD mirror of CEventScope copy ctor when extra/subptrs/arr_cnt == 0
     *reinterpret_cast<uintptr_t*>(dst + 0x00u) = g_addr_scope_vtbl_a;
-    std::memcpy(dst + 0x08u, src + 0x08u, 0x40u); // +0x08..+0x47 (type, id, direct_ptr, root, from, prev)
+    std::memcpy(dst + 0x08u, src + 0x08u, 0x40u);
     *reinterpret_cast<uint64_t*>(dst + 0x48u)  = 0ull;
     *reinterpret_cast<uint64_t*>(dst + 0x50u)  = 0ull;
     *reinterpret_cast<uint64_t*>(dst + 0x58u)  = 0ull;
@@ -5977,13 +5850,11 @@ static inline void ZeroScopeIdentity(uint8_t* dst) noexcept {
     std::memset(dst + 0x08u, 0, 0x20u);
 }
 
-// Try to resolve one step of a simple scope link into `out` from `cur`,
-// assuming caller has ALREADY verified IsSimpleEventScope(cur)!
 static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t* out, const uint8_t* cur) noexcept {
     if (tok == 0xFFFFFFFFu) return false;
     const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(cur + 0x30u);
 
-    if (tok == g_rt_tok_this) { // this
+    if (tok == g_rt_tok_this) {
         CopySimpleScopePod(out, cur);
         *reinterpret_cast<const void**>(out + 0x30u) = root;
         *reinterpret_cast<const void**>(out + 0x40u) = cur;
@@ -6015,19 +5886,19 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
     }
 
     if (tok == g_rt_tok_prev ||
-        (g_rt_tok_prev2 != 0xFFFFFFFFu && tok >= g_rt_tok_prev2 && tok <= g_rt_tok_prev4)) { // prev..prevprevprevprev
+        (g_rt_tok_prev2 != 0xFFFFFFFFu && tok >= g_rt_tok_prev2 && tok <= g_rt_tok_prev4)) {
         const int hops = (tok == g_rt_tok_prev) ? 1 : static_cast<int>(tok - g_rt_tok_prev2) + 2;
         const uint8_t* tgt = cur;
         for (int h = 0; h < hops; ++h) {
-            const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x40u);
-            if (!nxt || nxt == tgt) {
-                CopySimpleScopePod(out, cur);
-                ZeroScopeIdentity(out);
-                *reinterpret_cast<const void**>(out + 0x30u) = root;
-                *reinterpret_cast<const void**>(out + 0x40u) = cur;
-                return true;
-            }
-            tgt = nxt;
+            tgt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x40u);
+            if (!tgt) return false;
+        }
+        if (tgt == cur) {
+            CopySimpleScopePod(out, cur);
+            ZeroScopeIdentity(out);
+            *reinterpret_cast<const void**>(out + 0x30u) = root;
+            *reinterpret_cast<const void**>(out + 0x40u) = cur;
+            return true;
         }
         if (!IsSimpleEventScope(tgt) || !root) return false;
         CopySimpleScopePod(out, tgt);
@@ -6037,7 +5908,7 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
         return true;
     }
 
-    if (tok == g_rt_tok_fromfrom) { // fromfrom
+    if (tok == g_rt_tok_fromfrom) {
         const uint8_t* tgt = cur;
         for (int h = 0; h < 2; ++h) {
             const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x38u);
@@ -6057,7 +5928,7 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
         return true;
     }
 
-    if (tok == g_rt_tok_owner) { // owner (verified Country/Planet/Ship/Fleet/System/Starbase)
+    if (tok == g_rt_tok_owner) {
         const uint64_t stype = *reinterpret_cast<const uint64_t*>(cur + 0x08u);
         const uint8_t* dptr  = *reinterpret_cast<const uint8_t* const*>(cur + 0x1Cu);
         const uint32_t sid   = *reinterpret_cast<const uint32_t*>(cur + 0x10u);
@@ -6069,23 +5940,19 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
             owner_id = *reinterpret_cast<const uint32_t*>(c + 0x20u);
             resolved = true;
         } else if (stype == 0x40ull && g_fleet_pool_slot && g_null_fleet_slot) {
-            // Verified 0x0066ECCF..0x0066ECDD: CFleet owner_id at +0x44C
             const uint8_t* fl = dptr ? dptr : ResolvePool(g_fleet_pool_slot, sid, 0x30u, g_null_fleet_slot);
             owner_id = *reinterpret_cast<const uint32_t*>(fl + 0x44Cu);
             resolved = true;
         } else if (stype == 0x08ull && g_ship_pool_slot && g_null_ship_slot && g_fleet_pool_slot && g_null_fleet_slot) {
-            // Verified 0x0066EC34..0x0066EC4A: CShip -> fleet(+0xA58) -> owner_id(+0x44C)
             const uint8_t* sh = dptr ? dptr : ResolvePool(g_ship_pool_slot, sid, 0x18u, g_null_ship_slot);
             const uint8_t* fl = ResolvePool(g_fleet_pool_slot, *reinterpret_cast<const uint32_t*>(sh + 0xA58u), 0x30u, g_null_fleet_slot);
             owner_id = *reinterpret_cast<const uint32_t*>(fl + 0x44Cu);
             resolved = true;
         } else if (stype == 0x80ull && g_gal_pool_slot && g_null_gal_slot) {
-            // Verified 0x0066ED0A..0x0066ED18: CGalacticObject owner_id at +0x1598
             const uint8_t* sys = dptr ? dptr : ResolvePool(g_gal_pool_slot, sid, 0x08u, g_null_gal_slot);
             owner_id = *reinterpret_cast<const uint32_t*>(sys + 0x1598u);
             resolved = true;
         } else if (stype == 0x02ull && g_planet_pool_slot && g_null_planet_slot) {
-            // Verified 0x0066EC14..0x0066EC2F: [planet+0x20]->vt[+0x58](&tmp) -> *ret
             const uint8_t* pl = dptr ? dptr : ResolvePool(g_planet_pool_slot, sid, 0x18u, g_null_planet_slot);
             const uint8_t* iface = pl + 0x20u;
             const uintptr_t ivt = *reinterpret_cast<const uintptr_t*>(iface);
@@ -6095,18 +5962,15 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
             owner_id = oidp ? *oidp : 0xFFFFFFFFu;
             resolved = true;
         } else if (stype == 0x4000ull && dptr != nullptr) {
-            // Verified 0x0066EDBB..0x0066EDC6: CStarbase owner_id at +0x28
             owner_id = *reinterpret_cast<const uint32_t*>(dptr + 0x28u);
             resolved = true;
         } else if (stype == 0x20ull && g_popgroup_pool_slot && g_null_popgroup_slot &&
                    g_planet_sys_pool_slot && g_null_planet_sys_slot) {
-            // Verified 0x0066EC4F..0x0066ECCA: CPopGroup -> +0x1A8 container -> +0x10F8 -> 0x0DE9930 -> v[+0x58]
             const uint8_t* pop = dptr ? dptr : ResolvePool(g_popgroup_pool_slot, sid, 0x10u, g_null_popgroup_slot);
             const uint32_t container_id = *reinterpret_cast<const uint32_t*>(pop + 0x1A8u);
             const uint8_t* container = ResolvePool(g_planet_sys_pool_slot, container_id, 0x10u, g_null_planet_sys_slot);
             resolved = ResolvePopContainerOwnerId(container, owner_id);
         } else if (stype == 0x10000000000ull && g_planet_sys_pool_slot && g_null_planet_sys_slot) {
-            // Verified 0x0066F014..0x0066F04F: PopContainer -> +0x10F8 -> 0x0DE9930 -> v[+0x58]
             const uint8_t* container = dptr ? dptr : ResolvePool(g_planet_sys_pool_slot, sid, 0x10u, g_null_planet_sys_slot);
             resolved = ResolvePopContainerOwnerId(container, owner_id);
         }
@@ -6126,8 +5990,6 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
     return false;
 }
 
-// Devirtualized inline CEventScope::IsValid fast-path for Country/Planet/Ship/Fleet/System
-// Avoids g_fn_scope_isvalid + indirect virtual call when pool object is generation-valid!
 alignas(64) std::atomic<uintptr_t> g_scope_vt_true[5]{};
 
 static __forceinline uint8_t FastScopeIdentityIsValid(uint64_t stype,
@@ -6164,7 +6026,7 @@ static __forceinline uint8_t FastScopeIdentityIsValid(uint64_t stype,
     if (slot < 5u && pool_slot != 0u) {
         out_handled = true;
         const uint8_t* obj = ptr ? ptr : ResolvePoolHitOnly(pool_slot, id, gen_off);
-        if (!obj) return 0u; // Generation miss -> null singleton is always invalid!
+        if (!obj) return 0u;
         const uint8_t* iface = obj + this_off;
         const uintptr_t vt   = *reinterpret_cast<const uintptr_t*>(iface);
         if (vt == g_scope_vt_true[slot].load(std::memory_order_relaxed)) {
@@ -6191,7 +6053,6 @@ static inline uint8_t FastScopeIsValidInline(const uint8_t* scope) noexcept {
     return handled ? res : g_fn_scope_isvalid(scope);
 }
 
-// Zero-copy scope identity walk for simple links without copying a 368B LightEventScope.
 static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
                                                const uint8_t* scope,
                                                uint64_t& out_type,
@@ -6209,7 +6070,7 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
     while (cur_link) {
         const uint32_t tok = *reinterpret_cast<const uint32_t*>(cur_link + 0x68u);
         if (tok == 0xFFFFFFFFu) return false;
-        if (tok == g_rt_tok_this) { // this
+        if (tok == g_rt_tok_this) {
         } else if (tok == g_rt_tok_root) {
             if (!orig_root) return false;
             cur_scope = orig_root;
@@ -6230,7 +6091,7 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
                 cur_id    = *reinterpret_cast<const uint32_t*>(frm + 0x10u);
                 cur_dptr  = *reinterpret_cast<const uint8_t* const*>(frm + 0x1Cu);
             }
-        } else if (tok == g_rt_tok_fromfrom) { // fromfrom
+        } else if (tok == g_rt_tok_fromfrom) {
             if (!cur_scope) return false;
             const uint8_t* tgt = cur_scope;
             bool empty = false;
@@ -6251,17 +6112,16 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
                 cur_dptr  = *reinterpret_cast<const uint8_t* const*>(tgt + 0x1Cu);
             }
         } else if (tok == g_rt_tok_prev ||
-                   (g_rt_tok_prev2 != 0xFFFFFFFFu && tok >= g_rt_tok_prev2 && tok <= g_rt_tok_prev4)) { // prev..prevprevprevprev
+                   (g_rt_tok_prev2 != 0xFFFFFFFFu && tok >= g_rt_tok_prev2 && tok <= g_rt_tok_prev4)) {
             if (cur_link != link || !cur_scope) return false;
             const int hops = (tok == g_rt_tok_prev) ? 1 : static_cast<int>(tok - g_rt_tok_prev2) + 2;
             const uint8_t* tgt = cur_scope;
-            bool empty = false;
             for (int h = 0; h < hops; ++h) {
-                const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x40u);
-                if (!nxt || nxt == tgt) { empty = true; break; }
-                tgt = nxt;
+                tgt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x40u);
+                if (!tgt) return false;
             }
-            cur_scope = nullptr; // prev rewrites `from = root->from`, so disallow subsequent `from` chasing
+            const bool empty = (tgt == cur_scope);
+            cur_scope = nullptr;
             if (empty) {
                 cur_type = 0ull;
                 cur_id   = 0u;
@@ -6271,7 +6131,7 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
                 cur_id   = *reinterpret_cast<const uint32_t*>(tgt + 0x10u);
                 cur_dptr = *reinterpret_cast<const uint8_t* const*>(tgt + 0x1Cu);
             }
-        } else if (tok == g_rt_tok_owner) { // owner
+        } else if (tok == g_rt_tok_owner) {
             uint32_t owner_id = 0xFFFFFFFFu;
             bool resolved = false;
             if (cur_type == 4ull) {
@@ -6334,7 +6194,6 @@ __declspec(noinline) static bool TryResolveScopeLinkChainedCold(uint32_t first_t
                                                                 const uint8_t* nxt,
                                                                 uint8_t* out,
                                                                 const uint8_t* parent) noexcept {
-    // Iterative chained-link fast path (cold out-of-line so hot single-token callers avoid 368B frame!)
     LightEventScope tmp;
     if (!TryResolveSingleTokenFastNoSimpleCheck(first_tok, out, parent)) return false;
     const uint8_t* cur_link = nxt;
@@ -6344,7 +6203,7 @@ __declspec(noinline) static bool TryResolveScopeLinkChainedCold(uint32_t first_t
         CopySimpleScopePod(out, tmp.bytes());
         cur_link = *reinterpret_cast<const uint8_t* const*>(cur_link + 0x188u);
     }
-    *reinterpret_cast<const void**>(out + 0x40u) = parent; // preserve original prev (0x06728F4)
+    *reinterpret_cast<const void**>(out + 0x40u) = parent;
     return true;
 }
 
@@ -6380,7 +6239,7 @@ __declspec(noinline) static uint8_t TryExistsTrigScopeFallbackCold(const uint8_t
 
 uint8_t __fastcall DetourExistsTrigEval(uint8_t* self, const uint8_t* parent_scope) noexcept {
     if (self && parent_scope && g_fn_scope_isvalid) {
-        const uint8_t* link = self + 0x78u; // inline CScopeLink member (verified 0x1B30878)
+        const uint8_t* link = self + 0x78u;
         uint64_t stype = 0ull;
         uint32_t sid   = 0u;
         const uint8_t* dptr = nullptr;
@@ -6389,7 +6248,6 @@ uint8_t __fastcall DetourExistsTrigEval(uint8_t* self, const uint8_t* parent_sco
             const uint8_t valid = FastScopeIdentityIsValid(stype, sid, dptr, handled);
             if (handled) {
                 if (valid != 0u) return 1u;
-                // Invalid -> fall back to original so vanilla 0x0675580 error logging stays 100% identical
                 return g_orig_exists_trig_eval(self, parent_scope);
             }
         }
@@ -6398,8 +6256,6 @@ uint8_t __fastcall DetourExistsTrigEval(uint8_t* self, const uint8_t* parent_sco
     return g_orig_exists_trig_eval(self, parent_scope);
 }
 
-// Per-thread nested scope-change pool (eliminates 368B stack frame + MSVC /GS security cookie in DetourScopeChangeEval!)
-// Lazy-zero: clean_mask bit d == 1 iff slots[d] already has clean simple tail (+0x00, +0x48..+0x16F).
 constexpr uint32_t kScopeChangePoolDepth = 16u;
 struct ScopeChangePoolTls {
     LightEventScope slots[kScopeChangePoolDepth];
@@ -6521,13 +6377,12 @@ uint8_t __fastcall DetourScopeChangeEval(uint8_t* self, const uint8_t* parent_sc
         return DetourScopeChangeEvalDeepCold(self, parent_scope, link);
     }
 
-    // Force-inlined hot path for single-token {owner, root, from, prev} on simple scopes
     if (*reinterpret_cast<const uint8_t* const*>(link + 0x188u) == nullptr &&
         IsSimpleEventScopeFast(parent_scope)) [[likely]] {
         const uint32_t tok  = *reinterpret_cast<const uint32_t*>(link + 0x68u);
         const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(parent_scope + 0x30u);
 
-        if (tok != 0xFFFFFFFFu && tok == g_rt_tok_owner) { // owner
+        if (tok != 0xFFFFFFFFu && tok == g_rt_tok_owner) {
             const uint64_t stype = *reinterpret_cast<const uint64_t*>(parent_scope + 0x08u);
             const uint32_t sid   = *reinterpret_cast<const uint32_t*>(parent_scope + 0x10u);
             const uint8_t* dptr  = *reinterpret_cast<const uint8_t* const*>(parent_scope + 0x1Cu);
@@ -6572,7 +6427,6 @@ uint8_t __fastcall DetourScopeChangeEval(uint8_t* self, const uint8_t* parent_sc
                         InitCleanScopeTailCold(cb);
                         t_sc_pool.clean_mask |= mask_bit;
                     }
-                    // Write only hot 64B header (+0x08..+0x47) + metadata (+0x68, +0x168)
                     *reinterpret_cast<uint64_t*>(cb + 0x08u)    = 4ull;
                     *reinterpret_cast<uint32_t*>(cb + 0x10u)    = owner_id;
                     *reinterpret_cast<uint32_t*>(cb + 0x14u)    = 0u;
@@ -6593,7 +6447,7 @@ uint8_t __fastcall DetourScopeChangeEval(uint8_t* self, const uint8_t* parent_sc
                     return res;
                 }
             }
-        } else if (tok != 0xFFFFFFFFu && (tok == g_rt_tok_root || tok == g_rt_tok_from || tok == g_rt_tok_prev)) { // root, from, prev
+        } else if (tok != 0xFFFFFFFFu && (tok == g_rt_tok_root || tok == g_rt_tok_from || tok == g_rt_tok_prev)) {
             const uint8_t* src_scope = nullptr;
             const void*    out_from  = nullptr;
             bool           empty_id  = false;
@@ -6668,8 +6522,6 @@ uint8_t __fastcall DetourScopeChangeEval(uint8_t* self, const uint8_t* parent_sc
     return DetourScopeChangeEvalSlow(self, parent_scope, link, depth);
 }
 
-// ResolveDynamicFlagId (0x00B020C0): positive IDs (!= 0xFFFF) stay valid all session;
-// negative IDs (== 0xFFFF) are valid while *g_flag_tbl_cnt_ptr is unchanged.
 using FnResolveDynFlag = uint16_t*(__fastcall*)(uint16_t* out_id,
                                                 const uint8_t* scope,
                                                 const uint8_t* link,
@@ -6692,7 +6544,6 @@ static bool DecodeFlagLookupHelpers(uintptr_t resolve_dyn_flag_addr) noexcept {
     if (!perf_hook::SafeReadBytes(resolve_dyn_flag_addr, buf, sizeof(buf))) return false;
     uintptr_t lookup_addr = 0u;
     for (size_t i = 0x40u; i + 11u <= sizeof(buf); ++i) {
-        // 0x00B02141: E8 <rel32> 0F B7 08 66 89 0B
         if (buf[i] == 0xE8u &&
             buf[i + 5u] == 0x0Fu && buf[i + 6u] == 0xB7u && buf[i + 7u] == 0x08u &&
             buf[i + 8u] == 0x66u && buf[i + 9u] == 0x89u && buf[i + 10u] == 0x0Bu) {
@@ -6705,7 +6556,6 @@ static bool DecodeFlagLookupHelpers(uintptr_t resolve_dyn_flag_addr) noexcept {
     if (!lookup_addr) return false;
     g_fn_flag_str_lookup = reinterpret_cast<FnFlagStrLookup>(lookup_addr);
 
-    // Decode Robin-Hood flag table m_Count (buckets_va + 8 == mask_va - 4) from 0x01C37E30
     uint8_t lbuf[0x90u]{};
     if (perf_hook::SafeReadBytes(lookup_addr, lbuf, sizeof(lbuf))) {
         uintptr_t mask_va    = 0u;
@@ -6773,8 +6623,6 @@ uint16_t* __fastcall DetourResolveDynFlag(uint16_t* out_id,
         return g_orig_resolve_dyn_flag(out_id, scope, link, prefix, err_ctx, log_err);
     }
 
-    // Exact Paradox CString layout (verified 0x00B01E80..0x00B01E95):
-    // +0x10: SSO inline buf or char* heap ptr (when cap >= 0x10), +0x20: len, +0x28: cap
     const uint64_t plen64 = *reinterpret_cast<const uint64_t*>(prefix + 0x20u);
     if (plen64 == 0ull || plen64 > kDynFlagMaxInline) {
         return g_orig_resolve_dyn_flag(out_id, scope, link, prefix, err_ctx, log_err);
@@ -6843,7 +6691,6 @@ uint16_t* __fastcall DetourResolveDynFlag(uint16_t* out_id,
     uint16_t res_id = 0xFFFFu;
     uint32_t cnt_before = g_flag_tbl_cnt_ptr ? *g_flag_tbl_cnt_ptr : 0u;
     if (g_fn_flag_str_lookup != nullptr) {
-        // Zero-heap-alloc direct lookup skipping 0x00B01E00 completely!
         // Verified 0x00B01E7C..0x00B01EC0 + 0x002D9C20: prefix + unsigned decimal(target_obj_id)
         char buf[kDynFlagMaxInline + 16u];
         std::memcpy(buf, pdata, plen);
@@ -6882,16 +6729,14 @@ uint16_t* __fastcall DetourResolveDynFlag(uint16_t* out_id,
     return out_id;
 }
 
-// CIsPlanetClassTrigger::Evaluate (0x01B025F0): fast static Planet-scope path.
 using FnIsPlanetClassTrig = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* scope);
 FnIsPlanetClassTrig g_orig_is_planet_class_trig = nullptr;
 
-constexpr uint32_t kIsPclassDynLimit = 0x8000u; // covers 0..0x7FFF (4 KB bitset)
+constexpr uint32_t kIsPclassDynLimit = 0x8000u;
 constexpr uint32_t kIsPclassDynWords = kIsPclassDynLimit / 64u;
 alignas(64) uint64_t g_is_pclass_dyn_bits[kIsPclassDynWords]{};
 
 static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
-    // Walks CIsPlanetClassTrigger::Evaluate's switch tree to extract the dynamic scope-token set.
     constexpr size_t kScanBytes = 0x600u;
     uint8_t buf[kScanBytes]{};
     if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
@@ -6961,7 +6806,6 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
     };
     SwitchWalkNode stack[256]{};
     uint32_t sp = 0u;
-    // Track visited PCs (in a valid switch tree each basic block has a unique incoming acc)
     uint8_t visited_pc[kScanBytes]{};
     int64_t visited_acc[kScanBytes]{};
 
@@ -6976,38 +6820,38 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
 
         while (pc >= sw_start && pc < dyn_off) {
             if (visited_pc[pc]) {
-                if (visited_acc[pc] != acc) return false; // ambiguous merge -> fail closed
+                if (visited_acc[pc] != acc) return false;
                 break;
             }
             visited_pc[pc]  = 1u;
             visited_acc[pc] = acc;
 
             const uint8_t b0 = buf[pc];
-            if (b0 == 0x81u && pc + 6 <= dyn_off && buf[pc + 1] == 0xF9u) { // cmp ecx, imm32
+            if (b0 == 0x81u && pc + 6 <= dyn_off && buf[pc + 1] == 0xF9u) {
                 int32_t imm = 0;
                 std::memcpy(&imm, buf + pc + 2, 4u);
                 cmp_imm = static_cast<int64_t>(imm);
                 has_cmp = true;
                 pc += 6;
-            } else if (b0 == 0x83u && pc + 3 <= dyn_off && buf[pc + 1] == 0xF9u) { // cmp ecx, imm8
+            } else if (b0 == 0x83u && pc + 3 <= dyn_off && buf[pc + 1] == 0xF9u) {
                 cmp_imm = static_cast<int64_t>(static_cast<int8_t>(buf[pc + 2]));
                 has_cmp = true;
                 pc += 3;
-            } else if (b0 == 0x81u && pc + 6 <= dyn_off && buf[pc + 1] == 0xE9u) { // sub ecx, imm32
+            } else if (b0 == 0x81u && pc + 6 <= dyn_off && buf[pc + 1] == 0xE9u) {
                 int32_t imm = 0;
                 std::memcpy(&imm, buf + pc + 2, 4u);
                 acc += static_cast<int64_t>(imm);
                 has_cmp = false;
                 pc += 6;
-            } else if (b0 == 0x83u && pc + 3 <= dyn_off && buf[pc + 1] == 0xE9u) { // sub ecx, imm8
+            } else if (b0 == 0x83u && pc + 3 <= dyn_off && buf[pc + 1] == 0xE9u) {
                 acc += static_cast<int64_t>(static_cast<int8_t>(buf[pc + 2]));
                 has_cmp = false;
                 pc += 3;
-            } else if (b0 == 0xFFu && pc + 2 <= dyn_off && buf[pc + 1] == 0xC9u) { // dec ecx
+            } else if (b0 == 0xFFu && pc + 2 <= dyn_off && buf[pc + 1] == 0xC9u) {
                 acc += 1LL;
                 has_cmp = false;
                 pc += 2;
-            } else if (b0 == 0x85u && pc + 2 <= dyn_off && buf[pc + 1] == 0xC9u) { // test ecx, ecx
+            } else if (b0 == 0x85u && pc + 2 <= dyn_off && buf[pc + 1] == 0xC9u) {
                 cmp_imm = 0LL;
                 has_cmp = true;
                 pc += 2;
@@ -7034,12 +6878,12 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
                     pc += 5;
                 } else {
                     if (pc + 2 > dyn_off) return false;
-                    cc = (b0 == 0xEBu) ? 0xE9u : static_cast<uint8_t>(b0 + 0x10u); // 74->84, 75->85, 7F->8F, 77->87
+                    cc = (b0 == 0xEBu) ? 0xE9u : static_cast<uint8_t>(b0 + 0x10u);
                     tgt = pc + 2 + static_cast<int32_t>(static_cast<int8_t>(buf[pc + 1]));
                     pc += 2;
                 }
 
-                if (cc == 0x84u) { // je
+                if (cc == 0x84u) {
                     if (tgt == dyn_off) {
                         if (!record_tok(has_cmp ? (acc + cmp_imm) : acc)) return false;
                     } else if (tgt >= sw_start && tgt < dyn_off) {
@@ -7048,7 +6892,7 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
                     } else if (tgt != static_off) {
                         return false;
                     }
-                } else if (cc == 0x85u) { // jne
+                } else if (cc == 0x85u) {
                     if (tgt == static_off) {
                         if (pc == dyn_off) {
                             if (!record_tok(has_cmp ? (acc + cmp_imm) : acc)) return false;
@@ -7056,14 +6900,14 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
                     } else {
                         return false;
                     }
-                } else if (cc == 0x8Fu || cc == 0x8Cu || cc == 0x8Du || cc == 0x8Eu) { // jg/jl/jge/jle
+                } else if (cc == 0x8Fu || cc == 0x8Cu || cc == 0x8Du || cc == 0x8Eu) {
                     if (tgt >= sw_start && tgt < dyn_off) {
                         if (sp >= 256u) return false;
                         stack[sp++] = { tgt, acc, cmp_imm, has_cmp };
                     } else if (tgt != static_off) {
                         return false;
                     }
-                } else if (cc == 0xE9u) { // jmp
+                } else if (cc == 0xE9u) {
                     if (tgt == static_off) {
                         break;
                     } else if (tgt >= sw_start && tgt < dyn_off) {
@@ -7071,7 +6915,7 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
                     } else {
                         return false;
                     }
-                } else if (cc == 0x87u) { // ja -> MSVC indirect jump table
+                } else if (cc == 0x87u) {
                     if (tgt != static_off || !has_cmp || cmp_imm < 0 || cmp_imm > 2048) return false;
                     if (pc + 10 > dyn_off ||
                         buf[pc] != 0x48u || buf[pc + 1] != 0x63u || buf[pc + 2] != 0xC1u ||
@@ -7125,7 +6969,7 @@ static bool InitIsPlanetClassDynamicBitset(uintptr_t fn_addr) noexcept {
                     break;
                 }
             } else {
-                return false; // unknown opcode inside switch tree -> fail closed
+                return false;
             }
         }
     }
@@ -7153,7 +6997,6 @@ uint8_t __fastcall DetourIsPlanetClassTrig(const uint8_t* self, const uint8_t* s
                 *reinterpret_cast<const void* const*>(p18 + 0xCB0u)) ? 1u : 0u;
     }
 
-    // 99.9% static planet-class check on Planet scope (stype == 2)
     if (stype == 2ull &&
         self[0x218u] == 0u &&
         *reinterpret_cast<const int32_t*>(self + 0x214u) == 0 &&
@@ -7161,7 +7004,6 @@ uint8_t __fastcall DetourIsPlanetClassTrig(const uint8_t* self, const uint8_t* s
         const uint32_t pid = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
         const uint8_t* planet_obj = ResolvePool(g_planet_pool_slot, pid, 0x18u, g_null_planet_slot);
         if (!planet_obj) return 0u;
-        // GetPlanet(0x0B00470) returns planet_obj + 0x20; 0x01B02A5B reads [iface + 0x128] == [planet_obj + 0x148]
         return (*reinterpret_cast<const void* const*>(planet_obj + 0x148u) ==
                 *reinterpret_cast<const void* const*>(self + 0x220u)) ? 1u : 0u;
     }
@@ -7169,8 +7011,6 @@ uint8_t __fastcall DetourIsPlanetClassTrig(const uint8_t* self, const uint8_t* s
     return g_orig_is_planet_class_trig(self, scope);
 }
 
-// CHasHyperlaneToTrigger::Evaluate: resolves self+0x220 once (avoiding vanilla's
-// double 368B CEventScope build) and dispatches directly to GalacticObject or Country.
 using FnHasHyperlaneToTrig = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* scope);
 using FnHhtGetGalObj       = const uint8_t*(__fastcall*)(const uint8_t* scope);
 using FnHhtCountryHasHl    = uint8_t(__fastcall*)(const uint8_t* country_hl_mgr,
@@ -7192,7 +7032,6 @@ uint32_t             g_hht_hl_cnt_off         = 0u;
 uint32_t             g_hht_hl_ptr_off         = 0u;
 uint32_t             g_hht_gal_owner_off      = 0u;
 
-// Runtime scope-link token IDs auto-decoded from ResolveScopeLink (version-independent)
 uint32_t g_hht_tok_this     = 0u;
 uint32_t g_hht_tok_root     = 0u;
 uint32_t g_hht_tok_prev     = 0u;
@@ -7203,7 +7042,6 @@ uint32_t g_hht_tok_prev2    = 0u;
 uint32_t g_hht_tok_prev3    = 0u;
 uint32_t g_hht_tok_prev4    = 0u;
 
-// Saved event_target lookup helpers auto-decoded from ResolveScopeLink
 FnHhtEventTargetFind g_hht_fn_local_et_a  = nullptr;
 FnHhtEventTargetFind g_hht_fn_local_et_b  = nullptr;
 FnHhtEventTargetFind g_hht_fn_global_et_a = nullptr;
@@ -7245,7 +7083,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         return (tgt > static_cast<int64_t>(host_base)) ? static_cast<uintptr_t>(tgt) : 0u;
     };
 
-    // 1. Decode self + link_off (add rcx, disp32), ResolveScopeLink call, and GetCountry call
     uint32_t  link_off       = 0u;
     uintptr_t resolve_fn_va  = 0u;
     uintptr_t get_country_va = 0u;
@@ -7266,7 +7103,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         }
     }
 
-    // 2. Decode gal_pool_slot, null_gal_slot, country_hl_off, and CountryHasHyperlaneFn
     uintptr_t gal_pool_slot     = 0u;
     uintptr_t null_gal_slot     = 0u;
     uint32_t  country_hl_off    = 0u;
@@ -7298,7 +7134,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         }
     }
 
-    // 3. Decode GetGalacticObject, hyperlane count/ptr offsets, and verify 0x20 stride + +8 target id
     uintptr_t get_gal_obj_va = 0u;
     uint32_t  hl_cnt_off     = 0u;
     uint32_t  hl_ptr_off     = 0u;
@@ -7332,7 +7167,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         return false;
     }
 
-    // 4. Decode country pool + null sentinel directly from GetCountry (fallback to global resolved slots)
     uintptr_t country_pool_slot = 0u;
     uintptr_t null_country_slot = 0u;
     if (get_country_va > host_base) {
@@ -7361,7 +7195,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
     if (!country_pool_slot) country_pool_slot = g_country_pool_slot;
     if (!null_country_slot) null_country_slot = g_null_country_slot;
 
-    // 5. Decode CGalacticObject owner_id offset (0x1598) from CountryHasHyperlane prologue
     uint32_t gal_owner_off = 0u;
     {
         uint8_t chb[0x40]{};
@@ -7375,7 +7208,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         }
     }
 
-    // 6. Auto-decode runtime scope-link tokens + event_target helpers from ResolveScopeLink
     const uint32_t res_rva = static_cast<uint32_t>(resolve_fn_va - host_base);
     uint32_t rb = 0u, re = 0u;
     size_t res_sz = 0x5600u;
@@ -7394,7 +7226,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
     uint32_t tok_fromfrom = 0u, tok_prev2 = 0u, tok_prev3 = 0u, tok_prev4 = 0u;
 
     for (size_t i = 0x20u; i + 45u <= res_sz; ++i) {
-        // Jump table 1: this, root, prev, from, owner
         if (!tok_this &&
             rbuf[i] == 0x81u && rbuf[i + 1u] == 0xE9u &&
             rbuf[i + 6u] == 0x83u && rbuf[i + 7u] == 0xF9u &&
@@ -7441,7 +7272,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
                 }
             }
         }
-        // Chained sub-chain: fromfrom, prevprev, prevprevprev, prevprevprevprev
         if (!tok_fromfrom &&
             rbuf[i] == 0x81u && rbuf[i + 1u] == 0xE9u &&
             rbuf[i + 6u] == 0x74u &&
@@ -7466,7 +7296,6 @@ static bool DecodeHasHyperlaneToHelpers(uintptr_t host_base, uintptr_t hht_fn_ad
         return false;
     }
 
-    // 7. Optional: auto-decode static saved event_target lookup helpers from ResolveScopeLink
     uintptr_t et_loc_a = 0u, et_loc_b = 0u, et_glb_a = 0u, et_glb_b = 0u, et_gs_slot = 0u;
     for (size_t i = 0x20u; i + 0x90u <= res_sz; ++i) {
         if (rbuf[i] == 0x41u && rbuf[i + 1u] == 0x0Fu && rbuf[i + 2u] == 0xB7u && rbuf[i + 3u] == 0x95u &&
@@ -7599,7 +7428,7 @@ static inline bool TryResolveHhtScopeLink(const uint8_t* link,
             if (!cur_scope) return false;
             const uint8_t* f1 = *reinterpret_cast<const uint8_t* const*>(cur_scope + 0x38u);
             if (!f1) return false;
-            if (*reinterpret_cast<const uint64_t*>(f1 + 0x08u) == 0ull) {
+            if (f1 == cur_scope || *reinterpret_cast<const uint64_t*>(f1 + 0x08u) == 0ull) {
                 cur_scope = nullptr;
                 cur_type  = 0ull;
                 cur_id    = 0u;
@@ -7607,7 +7436,7 @@ static inline bool TryResolveHhtScopeLink(const uint8_t* link,
             } else {
                 const uint8_t* f2 = *reinterpret_cast<const uint8_t* const*>(f1 + 0x38u);
                 if (!f2) return false;
-                if (*reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
+                if (f2 == f1 || *reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
                     cur_scope = nullptr;
                     cur_type  = 0ull;
                     cur_id    = 0u;
@@ -7668,7 +7497,6 @@ static inline bool TryResolveHhtScopeLink(const uint8_t* link,
                    (tok < 0x6Bu || tok == 0xFFFFFFFFu) &&
                    cur_link[0x198u] != 0u &&
                    *reinterpret_cast<const uint64_t*>(cur_link + 0x20u) == 0ull) {
-            // Static saved event_target:<name> (exact mirror of ResolveScopeLink default branch)
             const uint8_t* const et_src = et_scope ? et_scope : scope;
             const uint16_t et_id = *reinterpret_cast<const uint16_t*>(cur_link + 0x190u);
             const uint8_t* et    = g_hht_fn_local_et_a(et_src, et_id);
@@ -7807,7 +7635,6 @@ uint8_t __fastcall DetourHasHyperlaneToTrig(const uint8_t* self, const uint8_t* 
     return g_orig_has_hyperlane_to(self, scope);
 }
 
-// CAnySystemTrigger::Evaluate & FilterSystemCandidates: O(deg) hyperlane pruning.
 using FnCollectValidSys   = int32_t(__fastcall*)(uint32_t* out_buf);
 using FnAnySystemTrig     = uint8_t(__fastcall*)(const uint8_t* self, const uint8_t* parent_scope);
 using FnFilterSystemCands = void(__fastcall*)(const uint8_t* effect_obj,
@@ -7822,10 +7649,10 @@ FnAnySystemTrig     g_orig_any_system_trig       = nullptr;
 FnFilterSystemCands g_orig_filter_sys_cands      = nullptr;
 FnEventScopeAssign  g_fn_scope_assign            = nullptr;
 
-uint32_t  g_sys_valid_flag_off = 0u; // CGalacticObject active-in-galaxy byte (+0x15A4)
-uint32_t  g_sys_gs_cnt_off     = 0u; // CGameState galactic-object array count (+0x38C)
-uintptr_t g_sys_gs_slot        = 0u; // g_pGameState pointer slot
-uint32_t  g_filter_limit_off   = 0u; // Embedded limit CAndTrigger offset (+0xC0)
+uint32_t  g_sys_valid_flag_off = 0u;
+uint32_t  g_sys_gs_cnt_off     = 0u;
+uintptr_t g_sys_gs_slot        = 0u;
+uint32_t  g_filter_limit_off   = 0u;
 
 std::atomic<uintptr_t> g_any_sys_and_vt{0u};
 std::atomic<uintptr_t> g_filter_limit_and_vt{0u};
@@ -7853,8 +7680,6 @@ static bool DecodeSystemLoopHelpers(uintptr_t host_base,
         return (tgt > static_cast<int64_t>(host_base)) ? static_cast<uintptr_t>(tgt) : 0u;
     };
 
-    // 1. Decode g_sys_gs_slot, g_sys_gs_cnt_off (+0x38C), g_sys_valid_flag_off (+0x15A4)
-    // directly from CollectAllValidGalacticObjectIds.
     uint8_t cbuf[0xC0]{};
     if (!perf_hook::SafeReadBytes(collect_fn_va, cbuf, sizeof(cbuf))) return false;
 
@@ -7875,7 +7700,6 @@ static bool DecodeSystemLoopHelpers(uintptr_t host_base,
     if (!gs_slot) gs_slot = g_gamestate_slot;
     if (!gs_slot || !gs_cnt_off || !valid_flag_off) return false;
 
-    // 2. Decode CEventScope::operator= (inherit-saved-targets/vars helper) from CAnySystemTrigger::Evaluate
     uintptr_t assign_va = 0u;
     if (any_sys_fn_va > host_base) {
         uint8_t abuf[0x180]{};
@@ -7892,8 +7716,6 @@ static bool DecodeSystemLoopHelpers(uintptr_t host_base,
     }
     if (!assign_va) assign_va = scope_assign_fallback_va;
 
-    // 3. Decode embedded limit trigger offset (+0xC0) from FilterSystemCandidates
-    // (Note: MSVC shrink-wrapped PDATA splits the function; read fixed 0xF0 bytes directly.)
     uint32_t limit_off = 0u;
     if (filter_fn_va > host_base) {
         uint8_t fbuf[0xF0]{};
@@ -7971,8 +7793,6 @@ static inline bool IsFilterLimitCAnd(const uint8_t* limit) noexcept {
     return false;
 }
 
-// Extracts loop-invariant `has_hyperlane_to = T` from a CAndTrigger; hyperlanes are
-// bidirectional, and each neighbor is verified active (+0x15A4), IsValid, and symmetric.
 static bool TryFindHyperlaneNeighborFilter(const uint8_t* and_trig,
                                            const uint8_t* inner_scope_template,
                                            const uint8_t* et_scope,
@@ -8002,7 +7822,6 @@ static bool TryFindHyperlaneNeighborFilter(const uint8_t* and_trig,
         const uint8_t* const link = c + g_hht_link_off;
         const uint32_t tok = *reinterpret_cast<const uint32_t*>(link + 0x68u);
 
-        // First token must be strictly loop-invariant (never `this` or `owner` of the candidate system).
         if (tok == g_hht_tok_this || tok == g_hht_tok_owner) continue;
         const bool is_static_et = g_hht_et_ready &&
                                   (tok < 0x6Bu || tok == 0xFFFFFFFFu) &&
@@ -8045,7 +7864,6 @@ static bool TryFindHyperlaneNeighborFilter(const uint8_t* and_trig,
             const uint8_t* const nbr = ResolvePoolHitOnly(g_hht_gal_pool_slot, nbr_id, 0x08u);
             if (!nbr || nbr[g_sys_valid_flag_off] == 0u || !IsGalacticObjValidFast(nbr)) continue;
 
-            // Belt-and-suspenders reverse hyperlane check (nbr -> target_sys_id)
             const int32_t rev_cnt = *reinterpret_cast<const int32_t*>(nbr + g_hht_hl_cnt_off);
             if (rev_cnt <= 0) continue;
             const uint8_t* const rev_ptr = *reinterpret_cast<const uint8_t* const*>(nbr + g_hht_hl_ptr_off);
@@ -8132,8 +7950,6 @@ uint8_t __fastcall DetourAnySystemTrig(const uint8_t* self, const uint8_t* paren
                               self[0x08u] == 0u &&
                               *reinterpret_cast<const uint64_t*>(self + 0x30u) == 0ull;
 
-    // Fast path 1: O(deg(T)) hyperlane neighbor pruning when self is a CAndTrigger containing
-    // a loop-invariant `has_hyperlane_to = <system>`. Works for BOTH simple and event-target-bearing scopes!
     if (is_cand) {
         uint64_t proxy_q[9]{};
         uint8_t* const proxy_scope = reinterpret_cast<uint8_t*>(proxy_q);
@@ -8187,8 +8003,6 @@ uint8_t __fastcall DetourAnySystemTrig(const uint8_t* self, const uint8_t* paren
                 return found;
             }
 
-            // Non-simple parent (e.g. saved event_targets or local vars): construct ONE real CEventScope
-            // via CEventScope::operator= and evaluate only the O(deg) hyperlane neighbors!
             if (g_fn_scope_assign && g_fn_event_scope_dtor) {
                 LightEventScope full_sc;
                 uint8_t* const cb = full_sc.bytes();
@@ -8230,7 +8044,6 @@ uint8_t __fastcall DetourAnySystemTrig(const uint8_t* self, const uint8_t* paren
         }
     }
 
-    // Simple parent scope: CollectAllValidGalacticObjectIds yields only IsValid systems.
     if (IsSimpleEventScopeFast(parent_scope) && g_fn_collect_valid_sys &&
         g_sys_gs_slot != 0u && g_sys_gs_cnt_off != 0u) {
         const uint32_t depth = t_any_sys_pool.depth;
@@ -8315,7 +8128,6 @@ void __fastcall DetourFilterSystemCandidates(const uint8_t* effect_obj,
     const bool use_fast_and  = (limit[0x08u] == 0u &&
                                 *reinterpret_cast<const uint64_t*>(limit + 0x30u) == 0ull);
 
-    // Fast path 1: O(deg(T)) hyperlane candidate pruning for every_system / random_system / ordered_system
     uint32_t cands[64];
     int32_t  cand_cnt = 0;
     if (TryFindHyperlaneNeighborFilter(limit, scope, scope, cands, 64, cand_cnt)) {
@@ -8350,7 +8162,6 @@ void __fastcall DetourFilterSystemCandidates(const uint8_t* effect_obj,
             }
         }
 
-        // Exact vanilla swap-and-pop compaction preserving bit-identical kept AND discarded order
         int32_t cnt = n;
         for (int32_t i = 0; i < cnt; ++i) {
             const uint32_t id = out_buf[i];
@@ -8372,8 +8183,6 @@ void __fastcall DetourFilterSystemCandidates(const uint8_t* effect_obj,
         return;
     }
 
-    // Fast path 2: General FilterSystemCandidates on base CEventScope with simple CAndTrigger limit —
-    // skip redundant CEventScope::IsValid (all collected system IDs are proven valid) + EvaluateProfiled.
     if (scope_is_base && use_fast_and) {
         const int32_t n = g_fn_collect_valid_sys(out_buf);
         if (n <= 0) {
@@ -8410,7 +8219,6 @@ void __fastcall DetourFilterSystemCandidates(const uint8_t* effect_obj,
     g_orig_filter_sys_cands(effect_obj, scope, out_count, out_buf);
 }
 
-// 0x00F5D860 Ship Movement Worker + 0x00DB9930 CShip::UpdateMovementParallel
 using FnShipMovWorker   = void(__fastcall*)(uint8_t* ctx);
 using FnShipMovPar      = void(__fastcall*)(uint8_t* ship);
 using FnTlsCtxGet       = uint8_t*(__fastcall*)(void* reg);
@@ -8491,7 +8299,6 @@ static bool DecodeShipMovOrderToken(uintptr_t mov_par_fn_va,
         if (tgt != fleet_chk_b_va) continue;
 
         const size_t win_start = (i >= 48u) ? (i - 48u) : 0u;
-        // Primary strict match: `48 8D 0D <rel32>` (lea rcx, [rip + fleet_chk_b_str]) followed by `BA <imm32>` (mov edx, imm32)
         if (fleet_chk_b_str_va != 0u) {
             for (size_t j = win_start; j + 12u <= i; ++j) {
                 if (buf[j] == 0x48u && buf[j + 1u] == 0x8Du && buf[j + 2u] == 0x0Du && buf[j + 7u] == 0xBAu) {
@@ -8508,7 +8315,6 @@ static bool DecodeShipMovOrderToken(uintptr_t mov_par_fn_va,
                 }
             }
         }
-        // Secondary fallback within the 48B pre-call window: `BA <imm32>` followed by valid instruction prefix
         for (size_t j = i; j >= win_start + 5u; --j) {
             const size_t pos = j - 5u;
             if (buf[pos] != 0xBAu) continue;
@@ -8527,14 +8333,11 @@ static bool DecodeShipMovOrderToken(uintptr_t mov_par_fn_va,
 
 void __fastcall DetourShipMovPar(uint8_t* ship) noexcept {
     if (!ship) return;
-    // 1. CShip::IsAlive via [ship+0x20]->vtable[+0x70]
     if (!CallVtableBool(ship + 0x20u, 0x70u)) return;
 
-    // 2. Early-out on bits 5/8 of [ship+0x510]
     const uint32_t fl510 = *reinterpret_cast<const uint32_t*>(ship + 0x510u);
     if ((fl510 & 0x120u) != 0u) return;
 
-    // 3. Single CFleetHandle::Resolve instead of 3x (exact 0x0DB9A4D..0x0DB9B00 semantics!)
     const uint8_t* a28 = *reinterpret_cast<const uint8_t* const*>(ship + 0xA28u);
     const uint8_t  r14b = a28[0x100u];
     uint8_t* fleet = nullptr;
@@ -8549,8 +8352,6 @@ void __fastcall DetourShipMovPar(uint8_t* ship) noexcept {
     }
     bool chk_b = false;
     if (a28[0x101u] != 0u) {
-        // Exact 64-byte MSVC std::function<bool(const COrder*)> SBO layout (0x00DB9A90..0x00DB9AB3):
-        // fn_buf[0] = stateless lambda vtable (g_fleet_chk_b_str_va), fn_buf[7] (+0x38) = &fn_buf[0].
         uint64_t fn_buf[8]{};
         fn_buf[0] = g_fleet_chk_b_str_va;
         fn_buf[7] = reinterpret_cast<uint64_t>(fn_buf);
@@ -8569,7 +8370,6 @@ void __fastcall DetourShipMovPar(uint8_t* ship) noexcept {
         }
     }
 
-    // 4. Stationary Fixed-Point Invariant Skip on non-combat path (when instant_move == 0 & staging clean)
     if (!is_combat && *reinterpret_cast<const uint8_t*>(g_instant_move_flag_va) == 0u && ship[0x1320u] == 0u) {
         if (*reinterpret_cast<const int64_t*>(ship + 0xAD0u) == 0) {
             const int64_t cur_angle = *reinterpret_cast<const int64_t*>(ship + 0xAE8u);
@@ -8580,13 +8380,12 @@ void __fastcall DetourShipMovPar(uint8_t* ship) noexcept {
                 LookupExactHeading(cur_angle, hx, hy);
                 if (*reinterpret_cast<const int64_t*>(ship + 0xAD8u) == hx &&
                     *reinterpret_cast<const int64_t*>(ship + 0xAE0u) == hy) {
-                    return; // Mathematical identity transform: skip 78B staging + dirty flag + Commit copy-back!
+                    return;
                 }
             }
         }
     }
 
-    // 5. Exact 78B staging copy [ship+0xAB0..0xAF4] -> [ship+0x12D0..0x1314] + dirty=1
     *reinterpret_cast<uint64_t*>(ship + 0x12D0u) = *reinterpret_cast<const uint64_t*>(ship + 0xAB0u);
     *reinterpret_cast<uint64_t*>(ship + 0x12D8u) = *reinterpret_cast<const uint64_t*>(ship + 0xAB8u);
     *reinterpret_cast<uint64_t*>(ship + 0x12E0u) = *reinterpret_cast<const uint64_t*>(ship + 0xAC0u);
@@ -8616,7 +8415,6 @@ void __fastcall DetourShipMovWorker(uint8_t* ctx) noexcept {
     int32_t idx = atomic_idx->fetch_add(step, std::memory_order_acq_rel);
     if (idx >= total) return;
 
-    // Hoist TLS crash-context pointer & movement delta ONCE per worker call!
     uint8_t* tls_ctx = g_fn_tls_ctx_get(reinterpret_cast<void*>(g_tls_ctx_reg_va));
     const int64_t delta = *reinterpret_cast<const int64_t*>(g_ship_mov_delta_va);
 
@@ -8636,7 +8434,6 @@ void __fastcall DetourShipMovWorker(uint8_t* ctx) noexcept {
 
             DetourShipMovPar(ship);
 
-            // Write-eliding [ship+0x1318] clamp (eliminates dirtying CL for saturated ships!)
             const int32_t st  = *reinterpret_cast<const int32_t*>(ship + 0xEB0u);
             const int64_t cur = *reinterpret_cast<const int64_t*>(ship + 0x1318u);
             int64_t nxt = (st == 1) ? (cur + delta) : (cur - delta);
@@ -8652,7 +8449,6 @@ void __fastcall DetourShipMovWorker(uint8_t* ctx) noexcept {
     } while (idx < total);
 }
 
-// CCountry::UpdateSystemIntel RAII TLS Bitset + HasKnownObject (0x007EB260)
 using FnUpdSysIntel = void(__fastcall*)(uint8_t* country);
 using FnHasKnownObj = uint8_t(__fastcall*)(const uint8_t* country, const uint8_t* obj);
 
@@ -8771,7 +8567,6 @@ uint8_t __fastcall DetourHasKnownObj(const uint8_t* country, const uint8_t* obj)
     if (!country || !obj) return g_orig_has_known_obj(country, obj);
     const uint32_t cid = *reinterpret_cast<const uint32_t*>(country + 0x20u);
 
-    // 1. Safe devirtualization of vfn_58 and vfn_60
     const uintptr_t vt   = *reinterpret_cast<const uintptr_t*>(obj);
     const uintptr_t fn58 = *reinterpret_cast<const uintptr_t*>(vt + 0x58u);
     const uintptr_t fn60 = *reinterpret_cast<const uintptr_t*>(vt + 0x60u);
@@ -8800,15 +8595,12 @@ uint8_t __fastcall DetourHasKnownObj(const uint8_t* country, const uint8_t* obj)
     }
     if (o2 == cid) return 1u;
 
-    // 2. Extract (type, id) identically to 0x07EB2A9..0x07EB2D7
     const int32_t ty = *reinterpret_cast<const int32_t*>(obj + 0xB4u);
     uint32_t id = 0xFFFFFFFFu;
     if (ty == 0)      id = *reinterpret_cast<const uint32_t*>(obj - 0x08u);
     else if (ty == 1) id = *reinterpret_cast<const uint32_t*>(obj - 0x68u);
     else if (ty == 2) id = *reinterpret_cast<const uint32_t*>(obj - 0x28u);
 
-    // 3. O(1) L1 bitset + top_gen lookup when active inside UpdateSystemIntel
-    // Verify backing array (data, cnt) has not grown/reallocated mid-call before trusting snapshot!
     const uint8_t* data = *reinterpret_cast<const uint8_t* const*>(country + 0x1E18u);
     const int32_t  cnt  = *reinterpret_cast<const int32_t*>(country + 0x1E24u);
     const KnownObjTlsTable& t = t_known_obj;
@@ -8825,7 +8617,6 @@ uint8_t __fastcall DetourHasKnownObj(const uint8_t* country, const uint8_t* obj)
         }
     }
 
-    // 4. Branchless 64-bit key lower_bound fallback
     return BinarySearchKnownObjBranchless(data, cnt, ty, id);
 }
 
@@ -8846,13 +8637,11 @@ int32_t __fastcall DetourCollectKnownRelIds(uint32_t* out_ids, void* scope) noex
     const int32_t   ccnt = *reinterpret_cast<const int32_t*>(gs + 0x35Cu);
     if (!cids || ccnt <= 0) return 0;
 
-    // Fallback if null relation ever has bit 4 set (never true in vanilla)
     const uint8_t* null_rel = *reinterpret_cast<const uint8_t* const*>(g_null_country_rel_slot);
     if (null_rel && ((*reinterpret_cast<const uint32_t*>(null_rel + 0x120u) & 0x10u) != 0u)) {
         return g_orig_collect_known_rel(out_ids, scope);
     }
 
-    // Hoist rel_mgr ONCE outside the loop! (0x1997D04..0x1997D36)
     const uint8_t* rsi = *reinterpret_cast<const uint8_t* const*>(self + 0x3320u + g_country_hi_delta);
     if (!rsi) return g_orig_collect_known_rel(out_ids, scope);
     const uint8_t* h   = *reinterpret_cast<const uint8_t* const*>(rsi + 0x2F10u + g_country_hi_delta);
@@ -8867,10 +8656,9 @@ int32_t __fastcall DetourCollectKnownRelIds(uint32_t* out_ids, void* scope) noex
     const uint8_t* const* rvals = *reinterpret_cast<const uint8_t* const* const*>(rel_mgr + 0x18u);
     if (!rkeys || !rvals || rlen <= 0) return 0;
 
-    // Build stack bitset of known country indices (up to 4096 indices = 512B stack!) + verify exact id via open hash
     constexpr uint32_t kStackMaxIdx = 4096u;
     uint64_t known_bits[kStackMaxIdx / 64u]{};
-    uint32_t known_id_tab[kStackMaxIdx]; // only read when bit is set; if collision, fallback
+    uint32_t known_id_tab[kStackMaxIdx];
     bool     has_overflow = false;
 
     for (int32_t k = 0; k < rlen; ++k) {
@@ -8893,7 +8681,6 @@ int32_t __fastcall DetourCollectKnownRelIds(uint32_t* out_ids, void* scope) noex
 
     if (has_overflow) return g_orig_collect_known_rel(out_ids, scope);
 
-    // Filter g_pGameState->countries in EXACT original order
     const uint8_t* null_country = *reinterpret_cast<const uint8_t* const*>(g_null_country_slot);
     const uint32_t null_cid     = *reinterpret_cast<const uint32_t*>(null_country + 0x20u);
     const bool     null_in_bits = ((null_cid & 0xFFFFFFu) < kStackMaxIdx &&
@@ -8922,7 +8709,6 @@ int32_t __fastcall DetourCollectKnownRelIds(uint32_t* out_ids, void* scope) noex
     return out_n;
 }
 
-// CShip::UpdateRegenRates (0x00DD1A70) Fused Single-Pass 13-Key SSE2
 using FnShipUpdRegen = void(__fastcall*)(uint8_t* ship);
 FnShipUpdRegen g_orig_ship_upd_regen = nullptr;
 
@@ -8934,16 +8720,14 @@ uintptr_t g_starbase_pool_slot    = 0u;
 uintptr_t g_null_starbase_slot    = 0u;
 uintptr_t g_mod_def_db_slot       = 0u;
 
-// Dynamically extracted from 0x00DD1A70 movdqa operands at init (defaults verified: {34,36,443,35}, {41,43,444,42}, {51,53,445,52})
 int32_t g_regen_ids[3][4] = {
-    {34, 36, 443, 35}, // Hull
-    {41, 43, 444, 42}, // Armor
-    {51, 53, 445, 52}  // Shield
+    {34, 36, 443, 35},
+    {41, 43, 444, 42},
+    {51, 53, 445, 52}
 };
 int32_t g_regen_extra_ids[3] = { 0x211, 0x212, 0x210 };
 int32_t g_regen_sb_penalty_id = 0x1F7;
 
-// Bit-exact inline implementation of 0x00DCCE10: (Mul1e5(max_val, pct_mult) / 100) + flat_val
 static inline int64_t CalcRegenMathExact(int64_t max_val, int64_t pct_mult, int64_t flat_val) noexcept {
     const int64_t r10 = stellaris_sim::Mul1e5Exact(max_val, pct_mult);
     int64_t div100 = 0;
@@ -8957,9 +8741,8 @@ static inline int64_t CalcRegenMathExact(int64_t max_val, int64_t pct_mult, int6
     return div100 + flat_val;
 }
 
-// Per-ship_size TLS alias/key-range + 4096-bit direct regen-ID bitset cache for DetourShipUpdRegen
 constexpr uint32_t kRegenBitWords = 64u;
-constexpr uint32_t kRegenBitLimit = kRegenBitWords * 64u; // 4096
+constexpr uint32_t kRegenBitLimit = kRegenBitWords * 64u;
 
 struct ShipSizeRegenSlot {
     const uint8_t* ship_size = nullptr;
@@ -8987,7 +8770,6 @@ struct RegenWorkerTls {
 };
 thread_local RegenWorkerTls t_regen_tls;
 
-// Devirtualization cache for [ship+0x40]->v[0x90] (CShip::GetModifier -> lea rax, [rcx+0xB48]; ret => ship+0xB88)
 alignas(64) std::atomic<uintptr_t> g_cship_vt40_cached{0u};
 alignas(64) std::atomic<uint32_t>  g_cship_vt40_mod_off{0u};
 
@@ -9018,7 +8800,6 @@ static inline const uint8_t* ResolveShipModifierFast(uint8_t* ship) noexcept {
 void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     if (!ship) return;
 
-    // 1. Resolve mod (devirtualized [ship+0x40]->v[0x90] => ship+0xB88), ship_size, fleet, in_combat, sb_bits
     const uint8_t* mod = ResolveShipModifierFast(ship);
 
     const uintptr_t vt518 = *reinterpret_cast<const uintptr_t*>(ship + 0x518u);
@@ -9084,9 +8865,9 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     const int64_t* vals    = *reinterpret_cast<const int64_t* const*>(mod + 0x38u);
 
     const int64_t max_vals[3] = {
-        *reinterpret_cast<const int64_t*>(ship + 0xFB8u), // Hull
-        *reinterpret_cast<const int64_t*>(ship + 0xFC8u), // Armor
-        *reinterpret_cast<const int64_t*>(ship + 0xFC0u)  // Shield
+        *reinterpret_cast<const int64_t*>(ship + 0xFB8u),
+        *reinterpret_cast<const int64_t*>(ship + 0xFC8u),
+        *reinterpret_cast<const int64_t*>(ship + 0xFC0u)
     };
     const int64_t base_pct[3] = {
         *reinterpret_cast<const int64_t*>(ship + 0x548u),
@@ -9099,7 +8880,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
         *reinterpret_cast<const int64_t*>(ship + 0x688u)
     };
 
-    // 2. Per-ship_size TLS cache of all 12 aliases + min/max range + size flags!
     const uint32_t sslot   = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ship_size) >> 5u) * 2654435761u) & RegenWorkerTls::kSizeMask;
     ShipSizeRegenSlot& szc = rtls.sizes[sslot];
     if (szc.ship_size != ship_size || szc.gen != cur_gen) {
@@ -9146,7 +8926,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
     const bool    has_any_alias       = (szc.has_alias != 0u);
     const int32_t (&aliases)[3][4]    = szc.aliases;
 
-    // 3. SINGLE-PASS scan over mod->keys[0..cnt-1] collecting all needed modifier sums!
     int64_t base_v[3][4]{};
     int64_t alias_v[3][4]{};
     int64_t extra_v[3]{};
@@ -9161,7 +8940,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
         const int32_t max_k = szc.max_k;
         const uint64_t* const rbits = szc.regen_bits;
         const bool no_high_ids = (szc.has_high_id == 0u);
-        // Baseline-SSE2 4-wide range filter + 1-cycle direct 4096-bit regen-ID bitset reject
         const __m128i vmin = _mm_set1_epi32(min_k - 1);
         const __m128i vmax = _mm_set1_epi32(max_k + 1);
         int32_t i = 0;
@@ -9209,7 +8987,6 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
         }
     }
 
-    // Clamp only present keys via exact CModifier::GetValue rules (absent keys -> 0LL without clamping!)
     auto get_shipsize_mod = [&](int s, int q) noexcept -> int64_t {
         int64_t sum = base_hit[s][q] ? stellaris_lategame::ClampMod1e5Fast(base_v[s][q], mdb, g_regen_ids[s][q]) : 0LL;
         if (has_any_alias && aliases[s][q] >= 0 && alias_hit[s][q]) {
@@ -9257,13 +9034,11 @@ void __fastcall DetourShipUpdRegen(uint8_t* ship) noexcept {
             res = stellaris_sim::Mul1e5Exact(res, 100000LL - sb_pen_clamped);
         }
 
-        // Write-eliding store to [ship + 0x1028/30/38]
         int64_t* dst = reinterpret_cast<int64_t*>(ship + out_offs[s]);
         if (*dst != res) *dst = res;
     }
 }
 
-// GetSpyNetwork (0x00BA4C80) + CIntelEntry::Update (0x00890EF0) TLS caches.
 using FnGetSpyNetwork    = uint8_t*(__fastcall*)(const uint8_t* mgr, const uint8_t* target_country);
 using FnIntelEntryUpdate = void(__fastcall*)(void* self, const void* owner_country, const void* target_country);
 
@@ -9287,7 +9062,6 @@ struct SpyNetTlsCache {
 };
 thread_local SpyNetTlsCache t_spynet_tls{};
 
-// 2-slot TLS scope cache for CIntelEntry::Update (forward + reverse pairs) + FirstContactLookup slot.
 struct IntelSpyNetSlot {
     const uint8_t* mgr    = nullptr;
     const uint8_t* target = nullptr;
@@ -9346,7 +9120,6 @@ void __fastcall DetourIntelEntryUpdate(void* self, const void* owner_country, co
     g_orig_intel_entry_update(self, owner_country, target_country);
 }
 
-// FirstContactLookup (0x009EC990) 1-entry TLS dedup inside CIntelEntry::Update
 using FnFirstContactLookup = uint32_t*(__fastcall*)(const uint8_t* fc_map, uint32_t* out_id, uint32_t target_id);
 FnFirstContactLookup g_orig_first_contact_lookup = nullptr;
 
@@ -9366,7 +9139,6 @@ uint32_t* __fastcall DetourFirstContactLookup(const uint8_t* fc_map, uint32_t* o
     return ret;
 }
 
-// CSpyNetwork::ApplyMod (0x006E78D0), GetInfiltrationLevel (0x006E9C20), and CalcMaxIntel/Change caches.
 using FnSpyGetInfilLevel = int32_t(__fastcall*)(const uint8_t* spynet, void* tooltip);
 using FnSpyGetMaxInfil   = int32_t(__fastcall*)(const uint8_t* spynet, const uint8_t* cmod, void* tooltip);
 using FnApplySpynetMod   = void(__fastcall*)(int64_t* io_val, const uint8_t* cmod, int32_t add_id, int32_t mult_id, void* tooltip);
@@ -9430,7 +9202,6 @@ static bool DecodeSpyInfilHelpers(uintptr_t fn_addr) noexcept {
     uint8_t buf[0x760u]{};
     if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
 
-    // Decode GetMaxInfil call in prologue: 48 8D 91 E8 00 00 00 E8 <rel32>
     g_fn_spy_get_max_infil = nullptr;
     for (size_t p = 0x10u; p + 12u <= 0x60u; ++p) {
         if (buf[p] == 0x48u && buf[p + 1u] == 0x8Du && buf[p + 2u] == 0x91u &&
@@ -9444,7 +9215,6 @@ static bool DecodeSpyInfilHelpers(uintptr_t fn_addr) noexcept {
     }
 
     for (size_t i = 0x480u; i + 40u <= sizeof(buf); ++i) {
-        // 41 B9 <imm32> 45 8D 41 FF 49 8D 96 E8 00 00 00 ... E8 <rel32>
         if (buf[i] == 0x41u && buf[i + 1u] == 0xB9u &&
             buf[i + 6u] == 0x45u && buf[i + 7u] == 0x8Du && buf[i + 8u] == 0x41u && buf[i + 9u] == 0xFFu &&
             buf[i + 10u] == 0x49u && buf[i + 11u] == 0x8Du && buf[i + 12u] == 0x96u &&
@@ -9514,7 +9284,6 @@ int32_t __fastcall DetourSpyGetInfilLevel(const uint8_t* spynet, void* tooltip) 
         int64_t cost = *g_base_infil_cost_ptr;
         if (val - cost <= 0) return 0;
 
-        // Complete exact level calculation + GetMaxInfil clamp (ZERO duplicate ApplySpynetMod call!)
         if (g_infil_step_cost_ptr != nullptr && g_fn_spy_get_max_infil != nullptr) {
             const int64_t step = *g_infil_step_cost_ptr;
             if (step > 0) {
@@ -9532,7 +9301,6 @@ int32_t __fastcall DetourSpyGetInfilLevel(const uint8_t* spynet, void* tooltip) 
     return g_orig_spy_get_infil_level(spynet, tooltip);
 }
 
-// CIntelEntry::CalcMaxIntel (0x1B1) + CalcIntelChange (0x1AF) per-epoch dense country caches
 struct CountryIntelModSlot {
     std::atomic<uint32_t> seq{0u};
     uint32_t epoch;
@@ -9626,7 +9394,6 @@ static bool InstallIntelCalcMax1B1Stub(uintptr_t fn_addr) noexcept {
     uint32_t mod_off  = 0u;
     int32_t  mod_id   = 0;
     for (size_t i = 0x100u; i + 28u <= sizeof(buf); ++i) {
-        // 49 8D 8E <mod_off:u32> 41 B8 <mod_id:u32> 48 8D 95 <disp:u32> E8 <rel32> 48 8B 30
         if (buf[i] == 0x49u && buf[i + 1u] == 0x8Du && buf[i + 2u] == 0x8Eu &&
             buf[i + 7u] == 0x41u && buf[i + 8u] == 0xB8u &&
             buf[i + 13u] == 0x48u && buf[i + 14u] == 0x8Du && buf[i + 15u] == 0x95u &&
@@ -9652,9 +9419,9 @@ static bool InstallIntelCalcMax1B1Stub(uintptr_t fn_addr) noexcept {
     uint8_t* p = stub;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&HelperGetCountryIntelMod1B1);
     *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF1u;
-    *p++ = 0x48u; *p++ = 0xB8u; std::memcpy(p, &helper_va, 8u); p += 8u;          // mov rax, helper
-    *p++ = 0xFFu; *p++ = 0xD0u;                                                   // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC6u;                                     // mov rsi, rax
+    *p++ = 0x48u; *p++ = 0xB8u; std::memcpy(p, &helper_va, 8u); p += 8u;
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC6u;
     if (!AppendRel32Jmp(p, resume_va)) return false;
     FlushInstructionCache(GetCurrentProcess(), stub, static_cast<SIZE_T>(p - stub));
     return perf_hook::InstallRawNear5Jump("STELLARIS_W9_IntelCalcMax1B1", site_va, buf + site_off, 7u, stub);
@@ -9668,7 +9435,6 @@ static bool InstallIntelCalcChg1AFStub(uintptr_t fn_addr) noexcept {
     int32_t   mod_id   = 0;
     uintptr_t done_va  = 0u;
     for (size_t i = 0x100u; i + 48u <= sizeof(buf); ++i) {
-        // 8B C3 8B 95 <cnt_off:u32> 85 D2 7E <rel8> 4C 8B 85 <keys_off:u32>
         if (buf[i] == 0x8Bu && buf[i + 1u] == 0xC3u &&
             buf[i + 2u] == 0x8Bu && buf[i + 3u] == 0x95u &&
             buf[i + 8u] == 0x85u && buf[i + 9u] == 0xD2u &&
@@ -9680,7 +9446,6 @@ static bool InstallIntelCalcChg1AFStub(uintptr_t fn_addr) noexcept {
             if (cnt_off != keys_off + 0x0Cu || keys_off < 0x2000u || keys_off > 0x6000u) continue;
             const int8_t jle_rel = static_cast<int8_t>(buf[i + 11u]);
             if (jle_rel <= 0x20) continue;
-            // Find 41 81 3C 88 <mod_id:i32> (cmp dword ptr [r8 + rcx*4], mod_id)
             for (size_t k = i + 19u; k + 8u <= sizeof(buf) && k < i + 48u; ++k) {
                 if (buf[k] == 0x41u && buf[k + 1u] == 0x81u && buf[k + 2u] == 0x3Cu && buf[k + 3u] == 0x88u) {
                     int32_t cand_id = 0;
@@ -9703,20 +9468,47 @@ static bool InstallIntelCalcChg1AFStub(uintptr_t fn_addr) noexcept {
 
     const uintptr_t site_va = fn_addr + site_off;
     bool is_near = false;
-    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_va, 64u, &is_near));
+    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_va, 256u, &is_near));
     if (!stub || !is_near) return false;
     uint8_t* p = stub;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&HelperGetCountryIntelMod1AF);
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;                                     // mov rcx, rbp
-    *p++ = 0x48u; *p++ = 0xB8u; std::memcpy(p, &helper_va, 8u); p += 8u;          // mov rax, helper
-    *p++ = 0xFFu; *p++ = 0xD0u;                                                   // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC3u;                                     // mov rbx, rax
+    *p++ = 0x51u;
+    *p++ = 0x52u;
+    *p++ = 0x41u; *p++ = 0x50u;
+    *p++ = 0x41u; *p++ = 0x51u;
+    *p++ = 0x41u; *p++ = 0x52u;
+    *p++ = 0x41u; *p++ = 0x53u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x81u; *p++ = 0xECu; *p++ = 0x80u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;
+    *p++ = 0x48u; *p++ = 0xB8u; std::memcpy(p, &helper_va, 8u); p += 8u;
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC3u;
+    *p++ = 0x41u; *p++ = 0x5Bu;
+    *p++ = 0x41u; *p++ = 0x5Au;
+    *p++ = 0x41u; *p++ = 0x59u;
+    *p++ = 0x41u; *p++ = 0x58u;
+    *p++ = 0x5Au;
+    *p++ = 0x59u;
     if (!AppendRel32Jmp(p, done_va)) return false;
     FlushInstructionCache(GetCurrentProcess(), stub, static_cast<SIZE_T>(p - stub));
     return perf_hook::InstallRawNear5Jump("STELLARIS_W9_IntelCalcChg1AF", site_va, buf + site_off, 8u, stub);
 }
 
-// Per-(mgr, epoch) TLS open-addressing hash map target_id -> spynet* (eliminates O(C^2 * S) linear scans!)
 struct SpyMgrMapEntry {
     uint32_t target_id;
     uint8_t* spynet;
@@ -9781,7 +9573,7 @@ static inline uint8_t* LookupSpyMgrTlsMap(const uint8_t* mgr,
             if (tid == 0xFFFFFFFFu) continue;
             uint32_t slot = (tid * 2654435761u) & mp.mask;
             while (mp.table[slot].target_id != 0xFFFFFFFFu) {
-                if (mp.table[slot].target_id == tid) break; // preserve exact first-match order!
+                if (mp.table[slot].target_id == tid) break;
                 slot = (slot + 1u) & mp.mask;
             }
             if (mp.table[slot].target_id == 0xFFFFFFFFu) {
@@ -9808,8 +9600,6 @@ static inline uint8_t* ComputeSpyNetworkInline(const uint8_t* mgr,
     const uint8_t* sp_pool      = *reinterpret_cast<const uint8_t* const*>(g_spynet_pool_slot);
     const uint8_t* null_country = *reinterpret_cast<const uint8_t* const*>(g_null_country_slot);
 
-    // For non-null target_country: Resolve(CountryPool, net+0x1C) == target_country iff
-    // target_country is live in CountryPool at its own id and net+0x1C == target_country+0x20.
     if (target_country != null_country) {
         if (!target_country) return null_spynet;
         const uint32_t target_id = *reinterpret_cast<const uint32_t*>(target_country + 0x20u);
@@ -9843,7 +9633,6 @@ static inline uint8_t* ComputeSpyNetworkInline(const uint8_t* mgr,
         return null_spynet;
     }
 
-    // Inline target_country == null_country scan (100% bit-exact to 0x0BA4CD0..0x0BA4D86)
     if (!sp_pool) return null_spynet;
     const uint32_t* ids     = *reinterpret_cast<const uint32_t* const*>(mgr + 0x18u);
     const uint32_t  sp_cap  = *reinterpret_cast<const uint32_t*>(sp_pool + 0x20u);
@@ -9863,7 +9652,6 @@ static inline uint8_t* ComputeSpyNetworkInline(const uint8_t* mgr,
     const uint32_t c_cap  = *reinterpret_cast<const uint32_t*>(c_pool + 0x20u);
     const uint8_t* c_ents = *reinterpret_cast<const uint8_t* const*>(c_pool + 0x18u);
 
-    // Pre-check whether null_spynet->0x1C resolves to null_country (always true in vanilla: 0xFFFFFFFF misses c_pool)
     bool null_spynet_is_null_c = true;
     {
         const uint32_t ncid  = *reinterpret_cast<const uint32_t*>(null_spynet + 0x1Cu);
@@ -9910,7 +9698,6 @@ uint8_t* __fastcall DetourGetSpyNetwork(const uint8_t* mgr, const uint8_t* targe
     uint8_t* null_spynet = *reinterpret_cast<uint8_t* const*>(g_null_spynet_slot);
     if (!mgr) return null_spynet;
 
-    // 2-slot TLS scope cache inside CIntelEntry::Update (keeps forward + reverse pairs without thrashing)
     if (t_intel_entry_spynet_active) {
         if (t_intel_entry_slots[0].mgr == mgr && t_intel_entry_slots[0].target == target_country) {
             return t_intel_entry_slots[0].result;
@@ -9930,7 +9717,6 @@ uint8_t* __fastcall DetourGetSpyNetwork(const uint8_t* mgr, const uint8_t* targe
         }
     };
 
-    // 512-slot direct-mapped TLS cache during read-only ParallelFor MT workers
     const bool parfor_on = stellaris_engine::IsParForMtActive();
     uint32_t parfor_ep   = 0u;
     uint32_t cache_slot  = 0u;
@@ -9969,7 +9755,6 @@ uint8_t* __fastcall DetourGetSpyNetwork(const uint8_t* mgr, const uint8_t* targe
     return res;
 }
 
-// CGalacticObject::HasValidStarbase (0x009635A0) Pool Dedup + ParFor Epoch Cache
 using FnHasValidStarbase = uint8_t(__fastcall*)(const uint8_t* sys);
 FnHasValidStarbase g_orig_has_valid_starbase = nullptr;
 
@@ -9990,7 +9775,6 @@ uint8_t __fastcall DetourHasValidStarbase(const uint8_t* sys) noexcept {
         }
     }
 
-    // Single [g_sb_obj_pool_slot] lookup (eliminates 2x duplicate pool lookup in 0x09635A0!)
     const uint32_t* sbid_ptr = *reinterpret_cast<const uint32_t* const*>(sys + 0x630u);
     const uint8_t* sb = sbid_ptr
                         ? ResolvePool(g_sb_obj_pool_slot, *sbid_ptr, 0x08u, g_null_sb_obj_slot)
@@ -10010,8 +9794,6 @@ uint8_t __fastcall DetourHasValidStarbase(const uint8_t* sys) noexcept {
     return res;
 }
 
-// CModifierNode::AddDependent (0x002C95B0): RW lock at [parent+0x124] uses bit 0 = writer,
-// bits 1..31 = reader count (+2/-2); probe [parent+0x128] under shared read lock first.
 using FnModNodeAddDep = void(__fastcall*)(uint8_t* child, uint8_t* parent);
 FnModNodeAddDep g_orig_modnode_add_dep = nullptr;
 
@@ -10066,7 +9848,6 @@ uint32_t __fastcall DetourCloakDetLookup(const void* map_ptr, uint32_t sys_id) n
     const auto* m = static_cast<const uint8_t*>(map_ptr);
     if (*reinterpret_cast<const int32_t*>(m + 0x38u) <= 0) return 0u;
 
-    // L1 dense array hit during 0x00820130 UpdateSystemAccessAndStatusCache)!
     uint32_t tls_val = 0u;
     if (stellaris_lategame::LookupCloakDetTls(map_ptr, sys_id, tls_val)) {
         return tls_val;
@@ -10091,8 +9872,6 @@ uint32_t __fastcall DetourCloakDetLookup(const void* map_ptr, uint32_t sys_id) n
     return 0u;
 }
 
-// Dynamically extract & verify all 3x4 movdqa IDs, 3 extra IDs ([rbp-0x10]), and starbase penalty ID (helper callee).
-// Fail-closed: returns false if any ID or callee pattern cannot be decoded cleanly.
 bool ExtractW8RegenModIds(uintptr_t fn_addr) noexcept {
     if (!fn_addr || fn_addr <= g_host_base) return false;
     uint8_t buf[0x190u]{};
@@ -10120,7 +9899,6 @@ bool ExtractW8RegenModIds(uintptr_t fn_addr) noexcept {
                 if (ok_ids) ++found_xmm;
             }
         }
-        // C7 45 F0 <imm32> (mov dword ptr [rbp-0x10], imm32) + E8 <rel32> (call helper_va)
         if (found_extra < 3 && i + 12u <= sizeof(buf) &&
             buf[i] == 0xC7u && buf[i + 1u] == 0x45u && buf[i + 2u] == 0xF0u && buf[i + 7u] == 0xE8u) {
             int32_t eid   = 0;
@@ -10140,7 +9918,6 @@ bool ExtractW8RegenModIds(uintptr_t fn_addr) noexcept {
     }
     if (found_xmm != 3 || found_extra != 3 || helper_va == 0u) return false;
 
-    // Decode CModifier::GetValue VA (`44 8B 45 40` -> E8) then unique `41 B8 <id>` calling it.
     const uint32_t helper_rva = static_cast<uint32_t>(helper_va - g_host_base);
     uint32_t hb = 0u, he = 0u;
     size_t hread = 0x600u;
@@ -10203,7 +9980,7 @@ bool ExtractW8RegenModIds(uintptr_t fn_addr) noexcept {
     return true;
 }
 
-} // namespace
+}
 
 bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
     g_host_base = host_base;
@@ -10258,7 +10035,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
                                 ? reinterpret_cast<const uint8_t*>(host_base + s.rva_script_profiler_flag)
                                 : nullptr;
 
-    // Auto-decode runtime scope-link token IDs from ResolveScopeLink BEFORE installing any hooks
     if (s.rva_resolve_scope_link_fn) {
         const uintptr_t res_va = host_base + s.rva_resolve_scope_link_fn;
         const uint32_t res_rva = s.rva_resolve_scope_link_fn;
@@ -10381,7 +10157,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
     add_bad(s.rva_varval_get_fixed2_fn);
     add_bad(s.rva_collect_known_rel_ids_fn);
 
-    // Opinion Trigger fast path + Bilinear Loop + CountMutualRivals bitset
     if (cfg.opinion_bilinear_opt && s.rva_opmod_eval_trig_fn && s.near_opmod_eval_trig_fn >= 5u &&
         s.rva_opmod_eval_val_fn && s.rva_opmod_db_ptr) {
         if (!g_op_mask_a) g_op_mask_a = new (std::nothrow) OpUnaryMaskEntry[kOpCountryCap]();
@@ -10531,7 +10306,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
             }
         }
 
-        // CAIInteriorMinister::EnactDecisions + PlanetLambda country-first prefilter + planet-class bucketing
         if (!g_is_pclass_dyn_ready && s.rva_is_planet_class_trig_fn) {
             InitIsPlanetClassDynamicBitset(host_base + s.rva_is_planet_class_trig_fn);
         }
@@ -10558,7 +10332,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
             }
         }
 
-        // CStarbaseComponent::Potential + Possible + CMegastructureType::Potential + CanBuildInSystem
         if (s.rva_sb_comp_potential_fn && s.near_sb_comp_potential_fn >= 5u) {
             const uintptr_t sb_owner_addr = DecodeSbGetOwnerFn(host_base + s.rva_sb_comp_potential_fn);
             if (sb_owner_addr != 0u) {
@@ -10706,8 +10479,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         }
     }
 
-    // CCloakingDetectionMap::Lookup (true LTCG leaf -> MUST use register-preserving wrapper!)
-    // Install before fleet visibility index so it calls DetourCloakDetLookup directly without wrapper overhead.
     g_fn_cloak_det_call = s.rva_cloak_det_lookup_fn
                           ? reinterpret_cast<FnCloakDetLookup>(host_base + s.rva_cloak_det_lookup_fn) : nullptr;
     if (cfg.cloak_det_lookup_fast && s.rva_cloak_det_lookup_fn && s.near_cloak_det_lookup_fn >= 5u) {
@@ -10748,7 +10519,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         }
     }
 
-    // ResolveScopeLink + CScopeChangeTrigger + CExistsTrigger
     if (cfg.scope_link_fast_path && s.rva_resolve_scope_link_fn && s.near_resolve_scope_link_fn >= 5u &&
         g_addr_scope_vtbl_a && g_addr_scope_vtbl_b && g_country_pool_slot && g_null_country_slot) {
         if (s.rva_event_scope_isvalid_fn) {
@@ -10778,7 +10548,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
                     ++g_stats.w4_scope_hooks;
                 }
             }
-            // ResolveDynamicFlagId TLS positive + negative cache + direct 0x01C37E30 lookup
             if (s.rva_resolve_dyn_flag_fn && s.near_resolve_dyn_flag_fn >= 5u && g_fn_scope_isvalid) {
                 DecodeFlagLookupHelpers(host_base + s.rva_resolve_dyn_flag_fn);
                 if (InstallNear5Detour("STELLARIS_C4_ResolveDynFlag",
@@ -10790,7 +10559,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
                 }
             }
         }
-        // CIsPlanetClassTrigger::Evaluate static planet-scope fast-path
         if (s.rva_is_planet_class_trig_fn && s.near_is_planet_class_trig_fn >= 5u &&
             g_planet_pool_slot && g_null_planet_slot &&
             (g_is_pclass_dyn_ready || InitIsPlanetClassDynamicBitset(host_base + s.rva_is_planet_class_trig_fn))) {
@@ -10804,8 +10572,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         }
     }
 
-    // CHasHyperlaneToTrigger::Evaluate single-pass scope resolve + direct hyperlane scan,
-    // plus O(deg) hyperlane pruning for CAnySystemTrigger::Evaluate & FilterSystemCandidates.
     if (cfg.scope_link_fast_path && s.rva_has_hyperlane_to_trig_fn && s.near_has_hyperlane_to_trig_fn >= 5u) {
         g_addr_has_hyperlane_to_trig = host_base + s.rva_has_hyperlane_to_trig_fn;
         if (DecodeHasHyperlaneToHelpers(host_base, host_base + s.rva_has_hyperlane_to_trig_fn)) {
@@ -10849,7 +10615,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         }
     }
 
-    // Ship Movement Worker + UpdateMovementParallel
     if (cfg.ship_movement_fast && s.rva_ship_mov_par_fn && s.near_ship_mov_par_fn >= 5u &&
         s.rva_fleet_handle_resolve_fn && s.rva_fleet_chk_a_fn && s.rva_fleet_chk_b_fn &&
         s.rva_fleet_chk_b_str_ptr && s.rva_ship_combat_mov_fn && s.rva_ship_noncbt_mov_fn &&
@@ -11020,7 +10785,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
         }
     }
 
-    // CModifierNode::AddDependent read-first shared RW spinlock fast path
     if (cfg.modnode_read_first_lock && s.rva_modnode_add_dep_fn && s.near_modnode_add_dep_fn >= 5u) {
         if (InstallNear5Detour("STELLARIS_W11_ModNodeAddDepReadFirst",
                                host_base + s.rva_modnode_add_dep_fn,
@@ -11035,7 +10799,6 @@ bool InitWorker2322Accel(uintptr_t host_base, const Worker2322Config& cfg) {
 }
 
 void NotifyDailyTick() noexcept {
-    // All per-epoch caches use stellaris_deep::GetDeepEpoch() / stellaris_engine::GetParForMtEpoch()
 }
 
 void NotifySessionReset() noexcept {
@@ -11125,7 +10888,6 @@ int32_t ScanIntelGe3Sse2ForTest(const uint8_t* intel, int32_t len, uint32_t* out
 
 uint8_t HasKnownObjBitsetForTest(const int32_t* types, const uint32_t* ids, int32_t count,
                                  int32_t query_type, uint32_t query_id) noexcept {
-    // Build synthetic country struct with sorted 16B entries at +0x1E18/+0x1E24
     struct Entry16 { uint64_t vptr; int32_t type; uint32_t id; };
     std::vector<Entry16> arr(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
@@ -11182,4 +10944,4 @@ uint32_t GetScopeTokenRoot()  noexcept { return g_rt_tok_root;  }
 uint32_t GetScopeTokenFrom()  noexcept { return g_rt_tok_from;  }
 uint32_t GetScopeTokenOwner() noexcept { return g_rt_tok_owner; }
 
-} // namespace stellaris_worker2322
+}

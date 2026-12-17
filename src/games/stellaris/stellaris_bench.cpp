@@ -81,7 +81,6 @@ void __fastcall DetourDailyUpdate(void* game_state) {
         eng::log::StartBackgroundDrainThread();
     }
 
-    // Detect save reload / new game transition cleanly
     int32_t date_days = -1;
     if (game_state) {
         date_days = *reinterpret_cast<const int32_t*>(
@@ -136,7 +135,6 @@ void __fastcall DetourDailyUpdate(void* game_state) {
     g_total_work_ms += work_ms;
     if (work_ms > g_max_day_ms) g_max_day_ms = work_ms;
 
-    // Stellaris uses 30-day months; month-1 settlement occurs on day % 30 == 0
     const bool is_month1 = (date_days >= 0) ? ((date_days % 30) == 0) : ((day_num % 30u) == 1u);
     if (is_month1) {
         if (work_ms > g_max_month1_ms) g_max_month1_ms = work_ms;
@@ -157,7 +155,6 @@ void __fastcall DetourDailyUpdate(void* game_state) {
             uint64_t day_seq;
         } stamp{ date_days, 0u, day_num };
         g_merkle_oos->UpdateEntity(ckit::oos::SubsysId::TriggersEvents, 0u, &stamp, sizeof(stamp));
-        // Hash safe scalar date/tick block at game_state+0xC0 (32 bytes, pointer-free header)
         uint8_t gs_hdr[32]{};
         if (eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(game_state) + 0xC0u, gs_hdr, sizeof(gs_hdr))) {
             g_merkle_oos->UpdateEntity(ckit::oos::SubsysId::RngState, 0u, gs_hdr, sizeof(gs_hdr));
@@ -192,7 +189,7 @@ void __fastcall DetourDailyUpdate(void* game_state) {
     }
 }
 
-} // namespace
+}
 
 bool InitDailyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms) {
     g_log_bench          = cfg.log_bench;
@@ -415,4 +412,4 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     std::fclose(f);
 }
 
-} // namespace stellaris_bench
+}

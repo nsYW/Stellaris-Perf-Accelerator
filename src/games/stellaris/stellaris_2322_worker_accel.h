@@ -5,20 +5,20 @@
 namespace stellaris_worker2322 {
 
 struct Worker2322Config {
-    bool opinion_bilinear_opt   = true; // COpinionModifier::EvaluateTrigger fast path + 0x07D6A57 bilinear bitmask filter
-    bool casus_belli_outer_opt  = true; // UpdateCasusBelli 0x076F45F pure-A outer filter + Potential/IsValid fast paths
-    bool decision_owner_memo    = true; // CPlanetDecision::Potential single-pass owner + unified country-level memo + lazy checks
-    bool vis_fleets_csr_index   = true; // Per-tick CSR Fleet Visibility Index (0x0348DD0 bracket + 0x07E3180 SSE2 union)
-    bool scope_link_fast_path   = true; // ResolveScopeLink single-copy POD + CScopeChangeTrigger inline eval/teardown
-    bool ship_movement_fast     = true; // 0x0F5D860 worker hoist/write-elide + 0x0DB9930 single-resolve & stationary fixed-point skip
-    bool known_obj_bitset       = true; // UpdateSystemIntel RAII TLS O(1) bitset + HasKnownObject devirt & branchless fallback
-    bool collect_known_rel_fast = true; // CollectKnownRelationCountryIds rel_mgr hoist + single-pass bitset filter
-    bool ship_regen_fused_simd  = true; // CShip::UpdateRegenRates 1x resolve + single-pass 13-key SSE2 scan + inline math
-    bool spy_network_fast       = true; // GetSpyNetwork algebraic g_CountryPool elimination + prefetch
-    bool has_starbase_epoch     = true; // CGalacticObject::HasValidStarbase pool dedup + per-ParFor epoch cache
-    bool cloak_det_lookup_fast  = true; // CCloakingDetectionMap::Lookup empty fast-out + TLS dense array + zero-sentinel miss
-    bool decision_is_allowed_opt = true; // CDecision::IsAllowed bilinear plan + country-level owner memo
-    bool modnode_read_first_lock = true; // CModifierNode::AddDependent read-first shared RW spinlock fast path
+    bool opinion_bilinear_opt   = true;
+    bool casus_belli_outer_opt  = true;
+    bool decision_owner_memo    = true;
+    bool vis_fleets_csr_index   = true;
+    bool scope_link_fast_path   = true;
+    bool ship_movement_fast     = true;
+    bool known_obj_bitset       = true;
+    bool collect_known_rel_fast = true;
+    bool ship_regen_fused_simd  = true;
+    bool spy_network_fast       = true;
+    bool has_starbase_epoch     = true;
+    bool cloak_det_lookup_fast  = true;
+    bool decision_is_allowed_opt = true;
+    bool modnode_read_first_lock = true;
 };
 
 struct Worker2322Stats {
@@ -44,7 +44,6 @@ void NotifyDailyTick() noexcept;
 void NotifySessionReset() noexcept;
 Worker2322Stats GetWorker2322Stats() noexcept;
 
-// Auto-decoded runtime scope-link token IDs (0xFFFFFFFFu if unavailable)
 uint32_t GetScopeTokenThis() noexcept;
 uint32_t GetScopeTokenRoot() noexcept;
 uint32_t GetScopeTokenFrom() noexcept;
@@ -56,4 +55,4 @@ uint8_t HasKnownObjBitsetForTest(const int32_t* types, const uint32_t* ids, int3
 int64_t UpdateRegenMathExactForTest(int64_t max_val, int64_t pct_mult, int64_t flat_val) noexcept;
 int32_t CountMutualRivalsBitsetForTest(const uint64_t* a_words, const uint64_t* b_words, size_t n_words) noexcept;
 
-} // namespace stellaris_worker2322
+}

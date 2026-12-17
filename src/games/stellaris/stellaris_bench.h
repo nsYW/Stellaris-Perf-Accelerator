@@ -14,4 +14,4 @@ struct BenchConfig {
 bool InitDailyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms);
 void WriteSummaryReport(const char* dll_dir, const char* pe_summary);
 
-} // namespace stellaris_bench
+}

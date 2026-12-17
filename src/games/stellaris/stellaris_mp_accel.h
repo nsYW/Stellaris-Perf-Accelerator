@@ -8,9 +8,9 @@ struct MpAccelConfig {
     bool     enabled            = true;
     uint32_t steam_chunk_kb     = 64u;
     uint32_t nakama_chunk_kb    = 64u;
-    uint32_t steam_window       = 10u;   // <= 640 KB in-flight (leaves ~384 KB headroom; prevents Sleep(1ms) stall)
-    uint32_t nakama_window      = 24u;   // <= 1.5 MB in-flight on WebSocket/TCP Nakama
-    double   timeout_sec        = 3.0;   // Fast 3.0s Go-Back-N (vs 10-30s vanilla)
+    uint32_t steam_window       = 10u;
+    uint32_t nakama_window      = 24u;
+    double   timeout_sec        = 3.0;
     uint32_t log_channel        = 0xFFFFFFFFu;
 };
 
@@ -36,4 +36,4 @@ bool ProbeStellarisMpSigs(uintptr_t mapped_base,
 bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg);
 void ShutdownMpAccel(bool process_terminating) noexcept;
 
-} // namespace stellaris_mp
+}

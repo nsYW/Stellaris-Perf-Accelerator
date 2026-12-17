@@ -4,19 +4,19 @@
 namespace stellaris_sim_deep {
 
 struct SimDeepAccelConfig {
-    bool modnode_inval_opt     = true; // CModifierNode::InvalidateDependents + MarkNodeDirty fast paths
-    bool varval_bitset_fast    = true; // CVariableValue 5-fn dynamic 4KB scope-change bitset + constant leaf
-    bool event_scope_lifecycle = true; // CEventScope ~CSmallArray / ~CEventScope / op= / ctors leaf fast paths
-    bool galaxy_dist_cache     = true; // CGalaxy zero-lock L1+sharded-L2 hyperlane distance cache
-    bool hyperlane_cost_div    = true; // CStarGraph::GetHyperlaneEdgeCost cached magic division
-    bool pop_scale_div         = true; // PopCountToScale + WorkforceToScale cached magic division
-    bool combat_hab_mod_simd   = true; // Combat weapon/dmg-red + CalcHabitability SSE2 CModifier scans
-    bool event_scope_getowner  = true; // CEventScope::GetOwner auto-decoded O(1) bsf jump table
-    bool arr2e_clear_fast      = true; // CArray<T_0x2E>::Clear empty leaf + stride add
-    bool loc_db_hash_sidecar   = true; // CLocalisationDatabase::Find O(1) flat hash sidecar
-    bool gui_find_child_fast   = true; // CContainerWindow::FindChildByName zero-alloca ASCII fast scan
-    bool gui_batch_delete_opt  = true; // CGui::Update O(K*N)->O(N+K) batch deferred window removal
-    bool timer_dtor_o1_index   = false; // CTimer::~CTimer O(N)->O(1) linked-list node hash index (opt-in)
+    bool modnode_inval_opt     = true;
+    bool varval_bitset_fast    = true;
+    bool event_scope_lifecycle = true;
+    bool galaxy_dist_cache     = true;
+    bool hyperlane_cost_div    = true;
+    bool pop_scale_div         = true;
+    bool combat_hab_mod_simd   = true;
+    bool event_scope_getowner  = true;
+    bool arr2e_clear_fast      = true;
+    bool loc_db_hash_sidecar   = true;
+    bool gui_find_child_fast   = true;
+    bool gui_batch_delete_opt  = true;
+    bool timer_dtor_o1_index   = false;
 };
 
 struct SimDeepAccelStats {
@@ -55,4 +55,4 @@ uint32_t  ComputeEventScopeSeedHash(uint32_t seed) noexcept;
 uintptr_t TraceScopeBstCaseForTest(uintptr_t fn_base, size_t fn_size, uintptr_t bst_start_va, uint64_t init_rax) noexcept;
 bool      IsScopeBstDispatchOpcode(const uint8_t* bytes4) noexcept;
 
-} // namespace stellaris_sim_deep
+}

@@ -52,4 +52,4 @@ StartupAccelStats GetStartupAccelStats() noexcept;
 uint64_t ComputeAdaptivePhysfsBuffer(int64_t file_len, uint64_t requested_buf) noexcept;
 bool IsStaticReadOnlyGamePath(const char* path, const char* game_dir_lower) noexcept;
 
-} // namespace stellaris_startup
+}

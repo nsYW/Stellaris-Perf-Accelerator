@@ -107,7 +107,6 @@ void TestModifierGetValueParity() {
 
     const int32_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 65, 128};
     for (int32_t sz : sizes) {
-        // Test unaligned base offsets +0, +1, +2, +3
         for (int align_off = 0; align_off < 4; ++align_off) {
             std::vector<int32_t> keys_buf(static_cast<size_t>(sz + align_off + 4), -1);
             std::vector<int64_t> vals_buf(static_cast<size_t>(sz * 2 + 4), 0LL);
@@ -165,7 +164,6 @@ void TestEconMod1e5Parity() {
             if (keys[static_cast<size_t>(p)] != kIdA) keys[static_cast<size_t>(p)] = kIdB;
         }
 
-        // Mix small, negative, and large overflow-split triggering base_int values
         int32_t base_int = 0;
         if ((trial % 7) == 0) {
             base_int = static_cast<int32_t>((rng() % 2000000u)) - 1000000;
@@ -225,13 +223,9 @@ void TestRobinHood192Parity() {
         CHECK(got == end_ptr, "RobinHood192FindFast miss mismatch for key=%u", miss);
     }
 
-    // Regression test: tail chain hitting the 0xFF (int8_t -1) end sentinel MUST terminate immediately
-    // without walking past end_ptr (previously uint8_t(0xFF) >= psl walked OOB!).
     {
         std::vector<uint8_t> tail_tbl((kTotalSlots + 2u) * 0xC0u, 0u);
         const uint8_t* tail_end = tail_tbl.data() + static_cast<size_t>(kMask + 1 + kMaxDist) * 0xC0u;
-        // Fill every slot from kMask through kMask + kMaxDist with colliding PSLs, then 0xFF sentinel at tail_end,
-        // and put a poison non-zero byte right after tail_end that an OOB probe would wrongly read.
         for (size_t s = static_cast<size_t>(kMask); s <= static_cast<size_t>(kMask + kMaxDist); ++s) {
             uint8_t* b = tail_tbl.data() + s * 0xC0u;
             b[4] = static_cast<uint8_t>(s - static_cast<size_t>(kMask) + 1u);
@@ -239,7 +233,6 @@ void TestRobinHood192Parity() {
             std::memcpy(b + 8u, &dummy, 4u);
         }
         tail_tbl[static_cast<size_t>(kMask + 1 + kMaxDist) * 0xC0u + 4u] = 0xFFu;
-        // Pick a key that hashes to slot == kMask
         uint32_t tail_key = 0u;
         for (uint32_t cand = 1u; cand < 100000u; ++cand) {
             if ((fnv4(cand) & static_cast<uint32_t>(kMask)) == static_cast<uint32_t>(kMask)) {
@@ -247,7 +240,6 @@ void TestRobinHood192Parity() {
                 break;
             }
         }
-        // Put tail_key AFTER the sentinel to prove an OOB walk would falsely find it instead of returning tail_end!
         uint8_t* oob_b = tail_tbl.data() + static_cast<size_t>(kMask + 2 + kMaxDist) * 0xC0u;
         oob_b[4] = static_cast<uint8_t>(kMaxDist + 3u);
         std::memcpy(oob_b + 8u, &tail_key, 4u);
@@ -290,7 +282,6 @@ void TestConstMaskDecoderAndHelpers() {
     CHECK(!stellaris_save::IsLocalSavPathAscii("save games/mp_autosave.sav"), "reject mp_ .sav");
     CHECK(!stellaris_save::IsLocalSavPathAscii("logs/error.log"), "reject non-sav");
 
-    // Static read-only VFS negative-cache path allowlist/denylist tests
     const char* gd = "e:\\steamlibrary\\steamapps\\common\\stellaris\\";
     CHECK(stellaris_startup::IsStaticReadOnlyGamePath("E:/SteamLibrary/steamapps/common/Stellaris/gfx/models/ships/corvette.mesh", gd),
           "accept base game gfx");
@@ -307,7 +298,6 @@ void TestConstMaskDecoderAndHelpers() {
     CHECK(!stellaris_startup::IsStaticReadOnlyGamePath("E:\\SteamLibrary\\steamapps\\common\\Stellaris\\plugins\\stellaris_perf_accel.log", gd),
           "reject .log inside game dir");
 
-    // CLog::Write O(N) single-pass '\n' -> "\r\n" bit-exact parity fuzzer (2,000 cases)
     {
         std::mt19937 rng(0xC106F457u);
         for (int tc = 0; tc < 2000; ++tc) {
@@ -319,7 +309,6 @@ void TestConstMaskDecoderAndHelpers() {
                 else if (r == 1u) src[i] = '\r';
                 else src[i] = static_cast<char>('a' + (r % 26u));
             }
-            // Vanilla O(N^2) reference: unconditionally replace every '\n' with "\r\n"
             std::string ref = src;
             size_t pos = 0u;
             while ((pos = ref.find('\n', pos)) != std::string::npos) {
@@ -346,7 +335,7 @@ void TestConstMaskDecoderAndHelpers() {
     ds.avail_in  = static_cast<uint32_t>(payload.size());
     ds.next_out  = comp.data();
     ds.avail_out = static_cast<uint32_t>(comp.size());
-    CHECK(ckit::zng::BridgeDeflate(&ds, 4 /*Z_FINISH*/) == 1 /*Z_STREAM_END*/, "zng deflate");
+    CHECK(ckit::zng::BridgeDeflate(&ds, 4 ) == 1 , "zng deflate");
     const uint32_t comp_len = ds.total_out;
     CHECK(ckit::zng::BridgeDeflateEnd(&ds) == 0, "zng deflateEnd");
 
@@ -399,7 +388,6 @@ int64_t Mul1e5Ref128(int64_t a, int64_t b) noexcept {
 }
 
 void TestWxTriggerJitAndSfold() {
-    // TRUE W^X x86-64 Trigger Micro-JIT verification (AND / OR / NOR + short-circuit + RX seal)
     int calls = 0;
     MockTrigChild c_true1{1u, &calls};
     MockTrigChild c_true2{1u, &calls};
@@ -425,7 +413,6 @@ void TestWxTriggerJitAndSfold() {
         {reinterpret_cast<uintptr_t>(&c_false), reinterpret_cast<uintptr_t>(&MockTrigEval), reinterpret_cast<uintptr_t>(&MockTrigOpt)},
         {reinterpret_cast<uintptr_t>(&c_true1), reinterpret_cast<uintptr_t>(&MockTrigEval), reinterpret_cast<uintptr_t>(&MockTrigOpt)},
     };
-    // Direct opt_fn == 0 + invert == true (CScriptedTrigger = no / NOT) verification
     const ckit::jit::BoolTriggerChildDesc and_inv_pass[] = {
         {reinterpret_cast<uintptr_t>(&c_true1), reinterpret_cast<uintptr_t>(&MockTrigEval), 0u, false},
         {reinterpret_cast<uintptr_t>(&c_false), reinterpret_cast<uintptr_t>(&MockTrigEval), 0u, true},
@@ -510,7 +497,6 @@ void TestWxTriggerJitAndSfold() {
 }
 
 void TestJzmcAndKswiFlagParity() {
-    // K-SWI Bitset256 smoke check
     eng::algo::Bitset256 bs{};
     bs.Clear();
     CHECK(!bs.TestBit(0u) && !bs.TestBit(137u), "Bitset256 initially empty");
@@ -521,7 +507,6 @@ void TestJzmcAndKswiFlagParity() {
     CHECK(bs.TestBit(0u) && bs.TestBit(137u) && bs.TestBit(255u) && !bs.TestBit(136u), "Bitset256 SetBit/TestBit");
     CHECK(bs.BloomMayContain(0xCAFEBABE12345678ULL), "Bitset256 BloomMayContain");
 
-    // J-ZMC + K-SWI L0 Bloom shadow parity + invalidation
     std::mt19937 rng(0x1234C0DEu);
     uint8_t dummy_owners[8]{};
     uint32_t total_rejects = 0u;
@@ -535,19 +520,16 @@ void TestJzmcAndKswiFlagParity() {
             keys[static_cast<size_t>(i)] = k;
             present[static_cast<size_t>(k)] = 1u;
         }
-        // Build shadow + verify 0 false negatives across every present key
         for (int32_t i = 0; i < cnt; ++i) {
             CHECK(stellaris_sim::JzmcMayContainKey(owner, keys.data(), cnt, keys[static_cast<size_t>(i)]),
                   "J-ZMC false negative owner=%d key=%d", oi, keys[static_cast<size_t>(i)]);
         }
-        // Verify fast rejection of absent keys (512-bit 3-hash Bloom: 0 FN guaranteed, >85% fast reject)
         for (int32_t k = 0; k < 4000; k += 13) {
             if (!present[static_cast<size_t>(k)]) {
                 const bool may = stellaris_sim::JzmcMayContainKey(owner, keys.data(), cnt, k);
                 if (!may) ++total_rejects;
             }
         }
-        // Mutate keys in-place + invalidate owner -> newly added key MUST immediately be visible
         int32_t new_key = -1;
         for (int32_t k = 100; k < 4000; ++k) {
             if (!present[static_cast<size_t>(k)]) { new_key = k; break; }
@@ -560,8 +542,6 @@ void TestJzmcAndKswiFlagParity() {
     }
     CHECK(total_rejects > 1500u, "Expected >1500 J-ZMC zero-rejects, got %u", total_rejects);
 
-    // Late-game / heavy-mod stress: 150 active modifiers in one CModifier -> 768-bit 3-hash Bloom
-    // must maintain 0 FN and >85% fast-reject rate (vs ~37% reject rate on legacy 256-bit Bloom!).
     {
         uint8_t lg_owner = 0u;
         constexpr int32_t kLgCnt = 150;
@@ -589,7 +569,6 @@ void TestJzmcAndKswiFlagParity() {
               "Late-game 150-key 768-bit Bloom reject rate too low: %u/%u", lg_rejected, lg_absent);
     }
 
-    // K-SWI 8-wide unaligned SSE2 uint16_t flag scan parity (5,000 cases incl. offsets +0..+7)
     const int32_t flag_sizes[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 65, 128};
     int cases = 0;
     for (int32_t sz : flag_sizes) {
@@ -621,7 +600,6 @@ void TestJzmcAndKswiFlagParity() {
 void TestHeavyModOn2IndexParity() {
     std::mt19937 rng(0x57E11A55u);
 
-    // ReaderVar O(1) index parity (0x158 stride, key @ +0x30): small, large, duplicates, append, mutation
     {
         constexpr size_t kStride = 0x158u;
         constexpr size_t kKeyOff = 0x30u;
@@ -639,9 +617,8 @@ void TestHeavyModOn2IndexParity() {
             return -1;
         };
 
-        // Initial 64 entries with intentional duplicate at index 10 and 40
         for (int32_t i = 0; i < 64; ++i) set_key(i, 1000 + i * 3);
-        set_key(40, 1000 + 10 * 3); // duplicate -> MUST return FIRST index (10)
+        set_key(40, 1000 + 10 * 3);
         for (int32_t q = 990; q < 1220; ++q) {
             const int32_t ref = linear_find(64, q);
             const int32_t got = stellaris_sim::ReaderVarFindIndexedForTest(&dummy_arr, buf.data(), 64, q);
@@ -661,7 +638,6 @@ void TestHeavyModOn2IndexParity() {
         }
     }
 
-    // DeferredRef O(1) presence index parity (0xA8 stride, uint64_t key @ +0x60)
     {
         constexpr size_t kStride = 0xA8u;
         constexpr size_t kKeyOff = 0x60u;
@@ -695,7 +671,6 @@ void TestHeavyModOn2IndexParity() {
 void TestPtrSse2AndHyperlaneSsspParity() {
     std::mt19937 rng(0xB4BDD011u);
 
-    // Baseline-SSE2 pointer search parity (incl. unaligned offsets & duplicate first-match)
     int ptr_cases = 0;
     const int32_t ptr_sizes[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 64, 131};
     for (int32_t sz : ptr_sizes) {
@@ -718,8 +693,6 @@ void TestPtrSse2AndHyperlaneSsspParity() {
         }
     }
 
-    // Hyperlane SSSP Dijkstra parity vs Bellman-Ford reference:
-    // exact (dist, hops) tie-breaking + disconnected clusters + random graphs
     auto bellman_ford_ref = [](int32_t n, int16_t src,
                                const std::vector<std::vector<stellaris_sim::HyperlaneTestEdge>>& adj,
                                std::vector<int64_t>& ref_d,
@@ -754,7 +727,6 @@ void TestPtrSse2AndHyperlaneSsspParity() {
         }
     };
 
-    // Handcrafted equal-distance tie-breaking + isolated island test
     {
         std::vector<std::vector<stellaris_sim::HyperlaneTestEdge>> adj(7);
         adj[0] = {{1, 50}, {2, 25}};
@@ -784,12 +756,10 @@ void TestPtrSse2AndHyperlaneSsspParity() {
         }
     }
 
-    // 40 random graphs with small edge weights to force frequent distance ties + disconnected components
     int graph_nodes_checked = 0;
     for (int g = 0; g < 40; ++g) {
         const int32_t n = 12 + static_cast<int32_t>(rng() % 48u);
         std::vector<std::vector<stellaris_sim::HyperlaneTestEdge>> adj(static_cast<size_t>(n));
-        // Leave last 3 nodes as a separate cluster
         const int32_t main_n = n - 3;
         for (int32_t u = 0; u < main_n; ++u) {
             const int32_t deg = 1 + static_cast<int32_t>(rng() % 4u);
@@ -842,7 +812,6 @@ int64_t NewtonIsqrt64Ref(int64_t x) noexcept {
 }
 
 void TestLocAndIsqrt64Parity() {
-    // FastIsqrt64Exact + LIVE x64 execution of EmitIsqrt64StubForTest (both r8 and rcx variants)
     std::vector<int64_t> cases = {
         INT64_MIN, -1000000000000LL, -2LL, -1LL, 0LL, 1LL, 2LL, 3LL, 4LL, 5LL,
         7LL, 8LL, 9LL, 10LL, 15LL, 16LL, 17LL, 24LL, 25LL, 26LL, 99LL, 100LL, 101LL,
@@ -854,7 +823,6 @@ void TestLocAndIsqrt64Parity() {
         (3037000499LL * 3037000499LL) - 1LL, 3037000499LL * 3037000499LL, (3037000499LL * 3037000499LL) + 1LL,
         INT64_MAX - 2LL, INT64_MAX - 1LL, INT64_MAX
     };
-    // Exact double-precision boundary roots around 2^26..2^27 where sqrtsd rounding can differ by +-1
     for (int64_t r = (1LL << 26) - 8LL; r <= (1LL << 26) + 8LL; ++r) {
         cases.push_back(r * r - 1LL);
         cases.push_back(r * r);
@@ -871,7 +839,6 @@ void TestLocAndIsqrt64Parity() {
         cases.push_back(static_cast<int64_t>(rv));
     }
 
-    // W^X RX wrappers: int64_t fn(int64_t x [rcx], uint8_t* xmm_buf [rdx]) verifying xmm0 preservation.
     uint8_t* exec_page = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     CHECK(exec_page != nullptr, "VirtualAlloc for isqrt64 live stub test failed");
@@ -933,7 +900,6 @@ void TestLocAndIsqrt64Parity() {
     }
     if (exec_page) VirtualFree(exec_page, 0u, MEM_RELEASE);
 
-    // Localization O(1) duplicate-index parity (24-byte entries: hash @ +0x00, file_idx @ +0x10)
     {
         constexpr size_t kStride = 24u;
         uint8_t dummy_tbl = 0u;
@@ -956,7 +922,6 @@ void TestLocAndIsqrt64Parity() {
         for (int32_t i = 0; i < 200; ++i) {
             set_entry(i, 0x10000000ULL + static_cast<uint64_t>(i / 2), (i % 5));
         }
-        // Duplicate of index 12 placed at index 150 -> MUST return 12
         set_entry(150, 0x10000000ULL + 6ULL, 2);
 
         for (int32_t i = 0; i < 200; ++i) {
@@ -968,7 +933,6 @@ void TestLocAndIsqrt64Parity() {
             const int32_t got = stellaris_sim::LocAddFindIndexedForTest(&dummy_tbl, buf.data(), 200, h, f);
             CHECK(got == ref, "LocAddFindIndexed mismatch i=%d got=%d ref=%d", i, got, ref);
         }
-        // Same hash, wrong file_idx -> MUST miss (-1)
         CHECK(stellaris_sim::LocAddFindIndexedForTest(&dummy_tbl, buf.data(), 200, 0x10000000ULL + 6ULL, 99) == -1,
               "LocAddFindIndexed wrong file_idx must miss");
         for (int32_t i = 200; i < 450; ++i) {
@@ -995,7 +959,6 @@ void TestLocAndIsqrt64Parity() {
 void TestLateGameKernelsParity() {
     std::mt19937_64 rng(0x1A7E6A3EULL);
 
-    // CalcSmoothShipRotationFast vs exact scalar division reference (20,000 cases)
     {
         constexpr int64_t kTwoPi = 0x996B0LL;
         static const int64_t kThresholds[] = {
@@ -1019,7 +982,6 @@ void TestLateGameKernelsParity() {
             const int64_t thresh = kThresholds[static_cast<size_t>(i) % (sizeof(kThresholds) / sizeof(kThresholds[0]))];
             int64_t target = 0LL, cur = 0LL, max_turn = 0LL;
             if (i < 500) {
-                // Exact boundary probing around threshold & +-kPi
                 const int64_t delta = (i % 5 == 0) ? thresh :
                                       (i % 5 == 1) ? (thresh - 1LL) :
                                       (i % 5 == 2) ? (thresh + 1LL) :
@@ -1041,7 +1003,6 @@ void TestLateGameKernelsParity() {
         }
     }
 
-    // MurmurHash3U32ArrayExact vs standard byte-wise MurmurHash3_x86_32
     {
         auto mmh3_bytewise_ref = [](const void* key, int len, uint32_t seed) -> uint32_t {
             const auto* data = static_cast<const uint8_t*>(key);
@@ -1077,7 +1038,6 @@ void TestLateGameKernelsParity() {
         }
     }
 
-    // FleetPairsInRangeSweepForTest vs brute-force O(N*M) exact 1e5 FixedVec2::LengthSq (2,000 cases)
     {
         auto brute_ref = [](const std::vector<int64_t>& x1, const std::vector<int64_t>& y1,
                             const std::vector<int64_t>& x2, const std::vector<int64_t>& y2,
@@ -1093,7 +1053,6 @@ void TestLateGameKernelsParity() {
             return false;
         };
 
-        // Boundary exact check: dx = 1000000 (10.0), dy = 0 -> Mul1e5Exact(dx,dx) = 10000000 (100.0)
         {
             std::vector<int64_t> x1 = {0LL}, y1 = {0LL};
             std::vector<int64_t> x2 = {1000000LL}, y2 = {0LL};
@@ -1103,7 +1062,6 @@ void TestLateGameKernelsParity() {
                   "FleetPairsInRange boundary dsq == max_dist_sq - 1 must be true");
         }
 
-        // Large 150x150 sweep-line test (both hit and miss) + 2,000 random fleet pairs
         for (int tc = 0; tc < 2000; ++tc) {
             const int32_t n1 = (tc < 20) ? 150 : static_cast<int32_t>(rng() % 36u);
             const int32_t n2 = (tc < 20) ? 150 : static_cast<int32_t>(rng() % 36u);
@@ -1134,7 +1092,6 @@ void TestLateGameKernelsParity() {
         }
     }
 
-    // CountryRelLookupFastForTest vs std::lower_bound (dense, dense-minus-self, sparse, empty)
     {
         auto lb_ref = [](const std::vector<uint32_t>& keys, uint32_t target) -> int32_t {
             auto it = std::lower_bound(keys.begin(), keys.end(), target);
@@ -1161,8 +1118,6 @@ void TestLateGameKernelsParity() {
 }
 
 void TestDeepKernelsParity() {
-    // Exhaustive SinTaylorFastExact parity over ALL 160,001 values [0..160000]
-    // (covers full [0, pi/2] = [0..157080] + safety margin with 0 ULP error)
     {
         for (int64_t x = 0LL; x <= 160000LL; ++x) {
             const int64_t x2  = stellaris_sim::Mul1e5Exact(x,  x);
@@ -1177,7 +1132,6 @@ void TestDeepKernelsParity() {
         }
     }
 
-    // Full MurmurHash3OneShotFast parity over len=0..257, all 4 alignments, arbitrary seeds & tail sizes (0..3)
     {
         auto mmh3_full_ref = [](uint32_t seed, const void* key, int32_t len) -> uint32_t {
             if (!key || len <= 0) {
@@ -1252,10 +1206,8 @@ void TestDeepKernelsParity() {
 void TestEngineAndIoKernelsParity() {
     std::mt19937_64 rng(0xE17614E010ULL);
 
-    // FixedVec2DivExactFast vs exact 128-bit trunc(v * 100000 / d) (20,000 cases + boundary edges)
     {
         auto ref_div1e5 = [](int64_t v, int64_t d) -> int64_t {
-            // Exact via __int128-equivalent using mul128/unsigned or direct int64 when |v| <= 45e9 (|v*100000| < 2^52 < INT64_MAX)
             return (v * 100000LL) / d;
         };
         const int64_t edges[] = {
@@ -1301,7 +1253,6 @@ void TestEngineAndIoKernelsParity() {
         std::printf("[PASS] FixedVec2DivExactFast bit-exact parity (%d cases)\n", cnt);
     }
 
-    // FormatInt32/UInt32/Int64/UInt64Fast vs snprintf
     {
         char got[64], ref[64];
         const int32_t i32_edges[] = {INT32_MIN, INT32_MIN + 1, -100000, -100, -10, -1, 0, 1, 9, 10, 99, 100, 999999, INT32_MAX};
@@ -1331,7 +1282,6 @@ void TestEngineAndIoKernelsParity() {
         }
     }
 
-    // FormatFixed1e5Fast vs exact 0x1D67420 reference (edges + 5,000 random)
     {
         auto ref_f1e5 = [](int64_t raw, char* out, size_t sz) {
             const int64_t q = raw / 100000LL;
@@ -1370,7 +1320,6 @@ void TestEngineAndIoKernelsParity() {
         }
     }
 
-    // FormatFixedQ15Fast vs exact 0x1D68920 reference (edges + 5,000 random)
     {
         auto ref_fq15 = [](int64_t raw, char* out, size_t sz) {
             const bool neg = raw < 0;
@@ -1399,7 +1348,6 @@ void TestEngineAndIoKernelsParity() {
         }
     }
 
-    // ParseFixed1e5Fast vs exact 0x1D67A00 sscanf reference (edges + 5,000 round-trips)
     {
         auto ref_parse = [](const char* s, int64_t* out) -> int {
             long long ip = 0;
@@ -1434,11 +1382,9 @@ void TestEngineAndIoKernelsParity() {
                   "ParseFixed1e5Fast mismatch s='%s' got=(%d,%lld) ref=(%d,%lld)",
                   s, grc, static_cast<long long>(gv), rrc, static_cast<long long>(rv));
         }
-        // Edge strings that must trigger fallback (-1)
         int64_t tmp = 0;
         CHECK(stellaris_io::ParseFixed1e5Fast(" -0.5", &tmp) == -1, "leading space must fallback");
         CHECK(stellaris_io::ParseFixed1e5Fast("+1.5", &tmp) == -1, "leading plus must fallback");
-        // 5,000 format -> parse exact round-trips!
         char buf[64];
         for (int i = 0; i < 5000; ++i) {
             const int64_t raw = static_cast<int64_t>(rng() % 200000000000ULL) - 100000000000LL;
@@ -1545,7 +1491,6 @@ void TestLiveBinarySigs(const char* exe_path) {
 
     CHECK(s.struct_offsets_resolved == 6u, "Expected 6/6 core struct offsets, got %u", s.struct_offsets_resolved);
 
-    // Extended 6 archive-mined hotspot assertions
     CHECK(s.rva_physfs_open_read != 0u && s.near_physfs_open_read >= 5u &&
           s.rva_physfs_platform_stat != 0u && s.near_physfs_platform_stat >= 5u &&
           s.off_physfs_tls_err != 0u,
@@ -1572,7 +1517,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           "Startup asset spinlock anchors missing (fn=0x%X var=0x%X rd=0x%X wr=0x%X)",
           s.rva_asset_cache_lookup, s.rva_asset_rwlock_var, s.rva_asset_rd_spin_site, s.rva_asset_wr_spin_site);
 
-    // 4-Algorithm + W^X JIT anchors (MTTH S-FOLD v2, CModifier J-ZMC mutators, CHasFlagBaseTrigger K-SWI SSE2)
     CHECK(s.rva_mtth_eval != 0u && s.near_mtth_eval >= 5u &&
           s.rva_mtth_eval_sv != 0u && s.rva_mtth_apply_op != 0u,
           "MTTH S-FOLD v2 anchors missing (eval=0x%X near=%u sv=0x%X op=0x%X)",
@@ -1586,7 +1530,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           "CHasFlagBaseTrigger K-SWI SSE2 anchors missing (eval=0x%X scan=0x%X done=0x%X)",
           s.rva_has_flag_base_eval, s.rva_has_flag_scan_site, s.rva_has_flag_done_tgt);
 
-    // Heavy-mod O(N^2) -> O(1) anchors (ModDef ReadMember Hit+Miss, ReaderVar, DeferredRef)
     CHECK(s.rva_moddef_scan_site != 0u && s.rva_moddef_found_tgt != 0u && s.rva_moddef_miss_tgt != 0u,
           "pdxmodifier.inl hit+miss scan anchors missing (scan=0x%X hit=0x%X miss=0x%X)",
           s.rva_moddef_scan_site, s.rva_moddef_found_tgt, s.rva_moddef_miss_tgt);
@@ -1599,7 +1542,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           "DeferredRef cleanup anchors missing (rem=0x%X/%u ins=0x%X/%u)",
           s.rva_deferred_ref_remove, s.near_deferred_ref_remove, s.rva_deferred_ref_insert, s.near_deferred_ref_insert);
 
-    // Startup 100%, MTTH loop, loading event throttle & Hyperlane A* SSSP anchors
     CHECK(s.rva_mtth_eval_list != 0u && s.near_mtth_eval_list >= 5u,
           "MTTH Evaluate list anchor missing (0x%X/%u)", s.rva_mtth_eval_list, s.near_mtth_eval_list);
     CHECK(s.rva_find_mod_id_by_tok != 0u,
@@ -1623,7 +1565,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           "Hyperlane A* SSSP anchors missing (fn=0x%X/%u db=0x%X inv=0x%X)",
           s.rva_hyperlane_astar, s.near_hyperlane_astar, s.rva_galactic_obj_db, s.rva_invalid_galactic_obj);
 
-    // Late-game & startup-localization anchors (LocAdd/LocDup, 13 ParallelFor waits, 10 inlined isqrt64)
     CHECK(s.rva_loc_add_scan_site != 0u && s.rva_loc_add_hit_tgt != 0u && s.rva_loc_add_miss_tgt != 0u &&
           s.rva_loc_dup_scan_site != 0u && s.rva_loc_dup_done_tgt != 0u && s.rva_loc_string_pool != 0u,
           "Localization O(D*N) anchors missing (add=0x%X->0x%X/0x%X dup=0x%X->0x%X pool=0x%X)",
@@ -1704,7 +1645,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           "S5 StrikeCraft anchors missing (launch=0x%X regen=0x%X near_twin=%u)",
           s.rva_strike_craft_launch, s.rva_combat_regen_def, s.near_econ_mod_twin);
 
-    // Deep gameplay & main-thread acceleration 0-RVA anchors (66 RVAs + 4 EconCaller2 + 15 near lens)
     CHECK(s.rva_rebuild_designs != 0u && s.near_rebuild_designs >= 5u &&
           s.rva_pick_wep_site != 0u && s.rva_pick_wep_skip_tgt != 0u &&
           s.rva_comp_eval_ai_weight != 0u && s.near_comp_eval_ai_weight >= 5u &&
@@ -1785,7 +1725,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           s.rva_e8ed70_cloak_site, s.rva_e8ed70_cloak_skip,
           s.rva_vis_sys_scan_site, s.rva_vis_sys_scan_hit, s.rva_vis_sys_scan_miss);
 
-    // Extended Engine & Parser/IO 0-RVA assertions
     CHECK(s.dead_qpc_count == 28u, "Expected 28 dead-store QPC sites (A7 width fix), got %u", s.dead_qpc_count);
     CHECK(s.rva_fc_cache_skip_site != 0u && s.rva_fc_cache_dtor_tgt != 0u && s.rva_fc_cache_next_tgt != 0u &&
           s.rva_fc_cache_preres_site != 0u && s.rva_ship_upd_miss_site != 0u &&
@@ -1894,7 +1833,6 @@ void TestLiveBinarySigs(const char* exe_path) {
           s.rva_tok_get_fixed_fn, s.near_tok_get_fixed_fn, s.rva_tok_get_bool_fn, s.near_tok_get_bool_fn,
           s.rva_reader_get_tok_fn, s.near_reader_get_tok_fn, s.rva_ctoken_copyctor_fn);
 
-    // Deep Simulation, Script, Distance-Cache, Combat-Mod, Parser & UI 0-RVA Assertions (18 groups)
     CHECK(s.rva_modnode_inval_dep_fn != 0u && s.near_modnode_inval_dep_fn >= 5u &&
           s.rva_modmgr_ptr != 0u && s.rva_modnode_mark_rec_fn != 0u &&
           s.rva_modsys_mark_dirty_fn != 0u && s.near_modsys_mark_dirty_fn >= 5u &&
@@ -2104,7 +2042,6 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_gui_update_loop_site, s.rva_gui_update_loop_done,
                 s.rva_timer_ctor_fn, s.rva_timer_dtor_fn);
 
-    // Late-Game Main & Worker Suite (115 RVAs + 31 near lens)
     CHECK(s.rva_effbtn_loop_site && s.rva_effbtn_loop_done && s.rva_effbtn_arr_ptr &&
           s.rva_effbtn_arr_cnt && s.rva_effbtn_update_fn && s.rva_btneff_potential_fn &&
           s.near_btneff_potential_fn >= 5u &&
@@ -2192,7 +2129,6 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_ship_upd_regen_fn, s.rva_get_spy_network_fn, s.rva_has_valid_starbase_fn,
                 s.rva_modnode_add_dep_fn, s.rva_mapicon_update_fn, s.rva_cloak_det_lookup_fn, s.rva_quat_slerp_fn);
 
-    // Extended Late-Game Cluster (54 RVAs + 33 near lengths)
     CHECK(s.rva_log_error_fn && s.near_log_error_fn >= 5u &&
           s.rva_err_var_not_set_site && s.rva_err_no_mod_scope_site && s.rva_err_var_skip_tgt &&
           s.rva_err_trig_var_site && s.rva_err_trig_var_skip_tgt &&
@@ -2263,7 +2199,6 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_has_trait_a_trig_fn, s.rva_reconstruct_subpaths_fn, s.rva_calc_speed_fn,
                 s.rva_pop_mod_extract_fn);
 
-    // Ultra Late-Game Main & Worker Cluster (32 RVAs + 34 near lengths)
     CHECK(s.near_opmod_eval_val_fn >= 5u && s.near_fc_update_m8_fn >= 5u &&
           s.rva_ai_par_update_fn && s.near_ai_par_update_fn >= 5u &&
           s.rva_arr_clear_zero_fn && s.near_arr_clear_zero_fn >= 5u &&
@@ -2624,7 +2559,6 @@ void TestLiveBinarySigs(const char* exe_path) {
                 s.rva_parfor_grain_ship_div3, s.rva_parfor_grain_ship_mode,
                 s.rva_parfor_grain_faction_mode, s.rva_parfor_grain_planet_mode);
 
-    // Disk-cache round-trip test (cold write -> warm load -> bit-exact comparison)
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
     CHECK(td_len > 0u && td_len < MAX_PATH - 32u, "GetTempPathW failed");
@@ -3107,7 +3041,6 @@ void TestSimDeepAndIoExtKernelsParity() {
     const uint32_t h0 = stellaris_sim_deep::ComputeEventScopeSeedHash(0u);
     CHECK(h0 != 0u && h0 == stellaris_sim_deep::ComputeEventScopeSeedHash(0u), "EventScopeSeedHash mismatch");
 
-    // ParseInt32Fast / ParseUInt32Fast / ParseInt64Fast vs UCRT sscanf_s (10,000 cases)
     int parse_int_cases = 0;
     const char* kIntStrs[] = {
         "0", "-0", "+0", "1", "-1", "42", "  -123456", "\t+987654321", "999999999", "-999999999",
@@ -3150,7 +3083,6 @@ void TestSimDeepAndIoExtKernelsParity() {
         ++parse_int_cases;
     }
 
-    // ParseFloatFast & FormatFloat6Fast vs UCRT sscanf_s("%f") / sprintf_s("%f") (15,000+ cases)
     int float_cases = 0;
     const char* kFltStrs[] = {
         "0", "-0", "0.0", "-0.0", "1", "-1", "0.5", "-0.25", "123.456", "-987.654",
@@ -3195,7 +3127,6 @@ void TestSimDeepAndIoExtKernelsParity() {
         }
         ++float_cases;
     }
-    // FormatFloat6Fast bit-exact parity vs sprintf_s("%f", (double)v)
     const float kFmtEdges[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, 0.0000005f, 0.0000015f, 123456.75f, -987654.125f, 1e-7f};
     for (float v : kFmtEdges) {
         char got[32], ref[32];
@@ -3219,7 +3150,6 @@ void TestSimDeepAndIoExtKernelsParity() {
         ++float_cases;
     }
 
-    // FromStringFixed1e5Fast parity vs vanilla 0x1CE8320 logic (5,000 cases)
     int fstr_cases = 0;
     for (int i = 0; i < 5000; ++i) {
         char buf[32];
@@ -3254,7 +3184,6 @@ void TestSimDeepAndIoExtKernelsParity() {
 void Test2322LateGameKernelsParity() {
     std::mt19937_64 rng(0x2322C0DE2026ULL);
 
-    // AtomicQueueSwizzleIndex bijection + exact SHUFFLE_BITS=3 formula (65,536 indices)
     {
         const uint32_t kN = 1024u;
         std::vector<uint8_t> seen(kN, 0u);
@@ -3268,7 +3197,6 @@ void Test2322LateGameKernelsParity() {
         }
     }
 
-    // GetEntitiesInScenesFastForTest SSE2 count & copy parity vs scalar reference (1,000 random 3-level layouts)
     int m7_cases = 0;
     {
         for (int tc = 0; tc < 1000; ++tc) {
@@ -3326,7 +3254,6 @@ void Test2322LateGameKernelsParity() {
         }
     }
 
-    // ScanIntelGe3Sse2ForTest parity vs scalar reference (all tail lengths + 1,500 random)
     int w3_cases = 0;
     {
         for (int tc = 0; tc < 1500; ++tc) {
@@ -3356,7 +3283,6 @@ void Test2322LateGameKernelsParity() {
     {
         std::vector<int32_t> types;
         std::vector<uint32_t> ids;
-        // Inject intentional upper-8-bit generation collisions on index 42 and type=3 overflow
         types.push_back(0); ids.push_back(0x0100002Au);
         types.push_back(0); ids.push_back(0x0200002Au);
         types.push_back(3); ids.push_back(0x00000007u);
@@ -3423,7 +3349,6 @@ void Test2322LateGameKernelsParity() {
 void TestLateGameExtKernelsParity() {
     std::mt19937_64 rng(0xE716A555ULL);
 
-    // FindPtr64Sse2ForTest parity (all tail lengths + unaligned offsets + 1,000 random)
     int ptr64_cases = 0;
     {
         for (int tc = 0; tc < 1000; ++tc) {
@@ -3445,7 +3370,6 @@ void TestLateGameExtKernelsParity() {
         }
     }
 
-    // ReverseU32InPlaceForTest parity (0..256 lengths)
     int rev_cases = 0;
     {
         for (int32_t len = 0; len <= 256; ++len) {
@@ -3462,7 +3386,6 @@ void TestLateGameExtKernelsParity() {
         }
     }
 
-    // HasMod40BloomCheckForTest (0 false negatives across 1,000 cases, exact parity)
     int mod40_cases = 0;
     {
         constexpr size_t kStride = 40u;
@@ -3488,7 +3411,6 @@ void TestLateGameExtKernelsParity() {
         }
     }
 
-    // PopModExtract9ForTest (1,000 random modifier arrays vs 9-pass reference)
     int pop9_cases = 0;
     {
         for (int tc = 0; tc < 1000; ++tc) {
@@ -3529,7 +3451,6 @@ void TestLateGameExtKernelsParity() {
 void TestUltraKernelsParity() {
     std::mt19937_64 rng(0x017EA2026ULL);
 
-    // CalcFleetOrderProgressExactForTest parity (5,000 random + edge cases)
     int n5_cases = 0;
     {
         for (int i = 0; i < 5000; ++i) {
@@ -3545,7 +3466,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // ApplyHabModsSse2ForTest parity vs scalar reference (1,500 random cases)
     int n15_cases = 0;
     {
         for (int tc = 0; tc < 1500; ++tc) {
@@ -3573,8 +3493,6 @@ void TestUltraKernelsParity() {
                 kcnt ? vals.data() : nullptr, kcnt,
                 min4, cl4, min6, cl6, gfa, gfb, gva, gvb);
 
-            // Exact 4-pass scalar reference matching vanilla 0x00B22E90
-            // (a) 0x1E3 additive to val_a
             for (int32_t i = 0; i < kcnt; ++i) {
                 if (static_cast<uint32_t>(vals[static_cast<size_t>(i) * 2u + 1u]) == 0x1E3u) {
                     rva += vals[static_cast<size_t>(i) * 2u];
@@ -3582,7 +3500,6 @@ void TestUltraKernelsParity() {
                     break;
                 }
             }
-            // (b) 0x1E4 multiplicative to val_a (clamp [0,100000] if cl4), floor at min4, cap at rvb
             {
                 int64_t m4 = 0LL;
                 for (int32_t i = 0; i < kcnt; ++i) {
@@ -3598,7 +3515,6 @@ void TestUltraKernelsParity() {
                 if (mult_a != 100000LL) rfa |= 1u;
                 rva = (new_a < rvb) ? new_a : rvb;
             }
-            // (c) 0x1E5 additive to val_b
             for (int32_t i = 0; i < kcnt; ++i) {
                 if (static_cast<uint32_t>(vals[static_cast<size_t>(i) * 2u + 1u]) == 0x1E5u) {
                     rvb += vals[static_cast<size_t>(i) * 2u];
@@ -3606,7 +3522,6 @@ void TestUltraKernelsParity() {
                     break;
                 }
             }
-            // (d) 0x1E6 multiplicative to val_b (clamp [0,100000] if cl6), floor at min6, floor at rva
             {
                 int64_t m6 = 0LL;
                 for (int32_t i = 0; i < kcnt; ++i) {
@@ -3631,7 +3546,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // TimedFlagsTickSse2ForTest parity vs vanilla descending loop (1,000 random cases)
     int n16_cases = 0;
     {
         for (int tc = 0; tc < 1000; ++tc) {
@@ -3674,7 +3588,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // StarGraphGenResetForTest parity across multi-run O(1) generation resets (200 random graphs)
     int n12b_cases = 0;
     {
         for (int tc = 0; tc < 200; ++tc) {
@@ -3696,7 +3609,6 @@ void TestUltraKernelsParity() {
             const int32_t s_id = 0;
             const int32_t g_id = n - 1;
 
-            // Simple O(V^2) reference Dijkstra with exact (cost, hops) tie-break
             constexpr int64_t kInf = 0x3FFFFFFFFFFFFFFFLL;
             std::vector<int64_t> dist(static_cast<size_t>(n), kInf);
             std::vector<int32_t> hops(static_cast<size_t>(n), 0x7FFFFFFF);
@@ -3741,7 +3653,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // CountResearchableTechsBitsetForTest parity (500 random cases incl. >2048 techs, Tier >16 & duplicates)
     int u7_cases = 0;
     {
         for (int tc = 0; tc < 500; ++tc) {
@@ -3785,7 +3696,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // CountMutualRivalsBitsetForTest parity (500 random cases)
     int u5_cases = 0;
     {
         for (int tc = 0; tc < 500; ++tc) {
@@ -3803,21 +3713,18 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // RHTableU64AssignForTest, CalcHappinessSse2ForTest, CalcMod16ESse2ForTest parity
     int u10_cases = 0;
     {
-        // RHTableU64AssignForTest (matching geometry zero-alloc reuse + fresh alloc)
         uint8_t sentinel[24]{};
         sentinel[4] = 0xFFu;
         auto rh_alloc = [](size_t n) -> void* { return std::malloc(n); };
         auto rh_free  = [](void* p) { std::free(p); };
         for (int tc = 0; tc < 100; ++tc) {
-            const uint32_t p = 3u + (static_cast<uint32_t>(rng()) % 4u); // mask = 7..63 (p=3..6)
+            const uint32_t p = 3u + (static_cast<uint32_t>(rng()) % 4u);
             const uint32_t mask = (1u << p) - 1u;
             const uint8_t  mpsl = static_cast<uint8_t>(p + 2u);
             const size_t   slots = static_cast<size_t>(mask) + 1u + mpsl + 1u;
             const size_t   bytes = slots * 24u;
-            // Choose count such that ceil(log2(max(1.9, 1/0.75)*cnt + 1)) == p (2^(p-1) < floor(1.9*cnt + 1) <= 2^p)
             const int32_t  cnt = static_cast<int32_t>((1u << (p - 1u)) / 2u + 1u);
             std::vector<uint8_t> src_buf(bytes, 0u);
             for (size_t i = 0; i + 1u < slots; ++i) {
@@ -3839,7 +3746,6 @@ void TestUltraKernelsParity() {
             src_tbl[0x18u] = mpsl;
             std::memcpy(src_tbl + 0x1Cu, &mlf, 4u);
 
-            // Fresh dst (sentinel) -> allocates and copies
             const void* sent_p = sentinel;
             std::memcpy(dst_tbl + 0x08u, &sent_p, 8u);
             bool zero_alloc = true;
@@ -3849,7 +3755,6 @@ void TestUltraKernelsParity() {
             CHECK(dst_buf1 && dst_buf1 != sentinel && std::memcmp(dst_buf1, src_buf.data(), bytes) == 0,
                   "U10 RHTableU64Assign fresh copy mismatch tc=%d", tc);
 
-            // Second assign with matching geometry -> zero-alloc memcpy in-place!
             zero_alloc = false;
             stellaris_ultra::RHTableU64AssignForTest(dst_tbl, src_tbl, sentinel, rh_alloc, rh_free, &zero_alloc);
             void* dst_buf2 = nullptr;
@@ -3860,7 +3765,6 @@ void TestUltraKernelsParity() {
             ++u10_cases;
         }
 
-        // CalcHappinessSse2ForTest & CalcMod16ESse2ForTest (500 random cases each)
         auto clamp_b5 = [](int64_t v, bool cl) -> int64_t {
             if (!cl) return v;
             if (v < 0LL) return 0LL;
@@ -3896,7 +3800,6 @@ void TestUltraKernelsParity() {
             if (enslaved) ref_h += clamp_b5(find_first(0x19), (cmask & 4u) != 0u);
             if (has_cat)  ref_h += clamp_b5(find_first(cat_id), (cmask & 8u) != 0u);
             const int64_t floor_v = clamp_b5(find_first(0x24C), (cmask & 16u) != 0u);
-            // Exact vanilla 0x07425D6..0x07425E6: (sum < floor_v) ? floor_v : min(sum, 100000)
             if (ref_h < floor_v) {
                 ref_h = floor_v;
             } else if (ref_h > 100000LL) {
@@ -3922,7 +3825,6 @@ void TestUltraKernelsParity() {
         }
     }
 
-    // StarGraphAltHubForTest (300 graphs w/ gateway cliques) & ReachabilityCompPruneForTest (300 graphs)
     int t23_alt_cases = 0;
     int t23_comp_cases = 0;
     int64_t total_dijk_exp = 0;
@@ -3932,7 +3834,6 @@ void TestUltraKernelsParity() {
             const int32_t n = 16 + static_cast<int32_t>(rng() % 64u);
             std::vector<int32_t> off(static_cast<size_t>(n + 1), 0);
             std::vector<stellaris_ultra::StarGraphTestEdge> edges;
-            // Build connected-ish grid/ring + random cross hyperlanes + equal-cost edges to exercise hop tie-breaks
             for (int32_t u = 0; u < n; ++u) {
                 off[static_cast<size_t>(u)] = static_cast<int32_t>(edges.size());
                 if (u + 1 < n && (rng() % 8u) != 0u) {
@@ -3953,7 +3854,6 @@ void TestUltraKernelsParity() {
             }
             off[static_cast<size_t>(n)] = static_cast<int32_t>(edges.size());
 
-            // 0..2 gateway cliques of 3..6 stars
             const int32_t nhubs = static_cast<int32_t>(rng() % 3u);
             std::vector<std::vector<int32_t>> hmem(static_cast<size_t>(nhubs));
             std::vector<std::vector<uint8_t>> husable(static_cast<size_t>(nhubs));
@@ -3998,7 +3898,6 @@ void TestUltraKernelsParity() {
             total_alt_exp  += alt_r.expanded_nodes;
             ++t23_alt_cases;
 
-            // Reachability component pruning test (zero false negatives, including trapped start!)
             std::vector<int32_t> adj_tgt(edges.size());
             for (size_t e = 0; e < edges.size(); ++e) adj_tgt[e] = edges[e].dst;
             std::vector<uint8_t> passable(static_cast<size_t>(n), 0u);
@@ -4017,7 +3916,6 @@ void TestUltraKernelsParity() {
               static_cast<long long>(total_alt_exp), static_cast<long long>(total_dijk_exp));
     }
 
-    // (CEconResourceTable Reset/Add/UnitNet SSE2), (BorderRasterRowMajor SSE2), A3 (JzmcMayContainAny2/3)
     int c7_cases = 0, c9c_cases = 0, jzmc_batch_cases = 0;
     {
         std::mt19937_64 rng2(0xC7C9A3BEEF55ULL);
@@ -4074,7 +3972,6 @@ void TestUltraKernelsParity() {
             for (int32_t j = 0; j < nsub; ++j) for (int64_t v : bal_s[static_cast<size_t>(j)]) CHECK(v == 0LL, "C7 EconTblReset sub non-zero");
             ++c7_cases;
         }
-        // BorderRasterRowMajorForTest parity vs column-major reference
         for (int tc = 0; tc < 100; ++tc) {
             const int32_t w = 8 + static_cast<int32_t>(rng2() % 57u);
             const int32_t h = 8 + static_cast<int32_t>(rng2() % 41u);
@@ -4102,7 +3999,6 @@ void TestUltraKernelsParity() {
             CHECK(pix_sse == pix_ref, "C9c BorderRasterRowMajor mismatch tc=%d", tc);
             ++c9c_cases;
         }
-        // JzmcMayContainAny2/3 zero-FN check
         std::vector<int32_t> keys(300);
         for (int32_t i = 0; i < 300; ++i) keys[static_cast<size_t>(i)] = (i * 17) + 5;
         int dummy_owner = 0;
@@ -4124,7 +4020,6 @@ void TestUltraKernelsParity() {
 void TestStage3SdkAndCommonParity() {
     std::mt19937_64 rng(0x57A6E35D4ULL);
 
-    // algo_core::RunCsrDijkstraFrom all-pairs lexicographic (dist, hops) parity vs O(V^2) ref
     int csr_pairs = 0;
     {
         constexpr uint32_t kV = 48u;
@@ -4135,7 +4030,7 @@ void TestStage3SdkAndCommonParity() {
             for (uint32_t e = 0u; e < deg; ++e) {
                 const uint32_t v = static_cast<uint32_t>(rng() % (kV - 1u));
                 if (v == u) continue;
-                const int64_t w = static_cast<int64_t>(rng() % 6u); // include 0-weight & equal-dist ties!
+                const int64_t w = static_cast<int64_t>(rng() % 6u);
                 adj[u].push_back({v, w});
                 adj[v].push_back({u, w});
             }
@@ -4154,7 +4049,6 @@ void TestStage3SdkAndCommonParity() {
         active[kV - 1u] = 0u;
 
         for (uint32_t src = 0u; src + 1u < kV; ++src) {
-            // Reference O(V^2) Dijkstra with lexicographic (dist, hops)
             std::vector<int64_t> ref_d(kV, INT64_MAX);
             std::vector<uint32_t> ref_h(kV, 0xFFFFu);
             std::vector<uint8_t> vis(kV, 0u);
@@ -4201,7 +4095,6 @@ void TestStage3SdkAndCommonParity() {
         }
     }
 
-    // algo_core::SdfSweepFull2D sign/boundary contract + SdfRowSweepParabola exact 1D EDT parity
     int sdf_cases = 0;
     {
         constexpr uint32_t W = 12u, H = 12u;
@@ -4234,7 +4127,6 @@ void TestStage3SdkAndCommonParity() {
                     }
                 }
             }
-            // Exact 1D Felzenszwalb-Huttenlocher parabola EDT parity
             constexpr uint32_t N = 32u;
             int32_t f[N], d[N], v_buf[N];
             double z_buf[N + 1u];
@@ -4255,11 +4147,10 @@ void TestStage3SdkAndCommonParity() {
         }
     }
 
-    // algo_core::GenHashSet O(1) clear + generation wraparound
     int ghs_ops = 0;
     {
         algo_core::GenHashSet<uint32_t, 64u> hs;
-        hs.gen = 0xFFFFFFFDu; // force imminent wraparound
+        hs.gen = 0xFFFFFFFDu;
         for (int r = 0; r < 6; ++r) {
             hs.Clear();
             for (uint32_t k = 1u; k <= 20u; ++k) {
@@ -4302,7 +4193,6 @@ void TestStage3SdkAndCommonParity() {
         CHECK(!dq.Push(74u, 3u), "DialBucketQueue should reject cost - cur_cost >= 64");
     }
 
-    // stellaris_common::PopCount64Swar + LightEventScope init/simple check
     int common_ops = 0;
     for (int i = 0; i < 200; ++i) {
         const uint64_t v = rng();
@@ -4327,7 +4217,6 @@ void TestStage3SdkAndCommonParity() {
 void TestSixEnginesV2MathParity() {
     std::mt19937_64 rng(0x51A62026ULL);
 
-    // CCH elimination-tree exact parity vs reference Dijkstra
     int cch_queries = 0;
     {
         constexpr int32_t kN = 36;
@@ -4386,7 +4275,6 @@ void TestSixEnginesV2MathParity() {
         }
     }
 
-    // VerticalBitsetIndex parity (A=1024 > 256)
     int vbs_hits = 0;
     {
         algo_core::VerticalBitsetIndex vbi;
@@ -4417,7 +4305,6 @@ void TestSixEnginesV2MathParity() {
         vbs_hits = static_cast<int>(got.size());
     }
 
-    // TopKBoundPruner + FixedDomain<100000>::Mul 128-bit Magic + SeqlockSet2Way
     int magic_checks = 0;
     {
         algo_core::TopKBoundPruner<int64_t, uint32_t> pruner(4u);
@@ -4455,7 +4342,6 @@ void TestSixEnginesV2MathParity() {
             ++magic_checks;
         }
         eng::algo::SeqlockSet2Way<uint64_t, uint64_t, 64u> sl2;
-        // Verify 2 distinct keys colliding into the SAME set_idx stay simultaneously resident (2-way associativity)
         for (uint32_t s = 0u; s < 64u; ++s) {
             const uint64_t k1 = static_cast<uint64_t>(s) * 2u + 1u;
             const uint64_t k2 = static_cast<uint64_t>(s) * 2u + 2u;
@@ -4468,7 +4354,6 @@ void TestSixEnginesV2MathParity() {
         }
     }
 
-    // Vault Tier-1: J-ZMC, K-SWI v2, RadixHeap32, LoserTree16, Vose Alias, Salsa/DBSP, USL
     {
         eng::algo::JzmcSlab4I64 slab{};
         CHECK(slab.ApplyTerm(0u, +500000LL, true), "JzmcSlab4I64 add1 fail");
@@ -4504,7 +4389,7 @@ void TestSixEnginesV2MathParity() {
                 cch_queries, vbs_hits, magic_checks);
 }
 
-} // namespace
+}
 
 void TestStarGraphBlockCutTreeParity() {
     auto build_undir_csr = [](int32_t n, const std::vector<std::pair<int32_t, int32_t>>& edges,
@@ -4531,7 +4416,6 @@ void TestStarGraphBlockCutTreeParity() {
     int total_queries = 0;
     int total_bct_rejects = 0;
 
-    // 1) Dumbbell clusters + bridge corridor + pendant arm + disconnected L-cluster
     {
         constexpr int32_t kN = 23;
         std::vector<std::pair<int32_t, int32_t>> edges;
@@ -4594,7 +4478,6 @@ void TestStarGraphBlockCutTreeParity() {
               "BCT disconnected L-cluster without bypass must fast-reject");
         ++total_bct_rejects;
 
-        // Wormhole bypass 2 <-> 11 skips choke 7, while pendant choke 20 remains fast-rejectable
         const stellaris_ultra::StarGraphTestBypass wh[2] = { { 2, 11 }, { 11, 2 } };
         passable[7] = 0u;
         CHECK(stellaris_ultra::StarGraphBctFastRejectForTest(
@@ -4609,7 +4492,6 @@ void TestStarGraphBlockCutTreeParity() {
               "BCT pendant choke outside wormhole hull must still fast-reject");
         ++total_bct_rejects;
 
-        // Gateway hub clique {1, 10, 17} links main galaxy & L-cluster
         const int32_t hub_mems[3] = { 1, 10, 17 };
         const uint8_t hub_all_ok[3] = { 1u, 1u, 1u };
         const uint8_t hub_lcluster_locked[3] = { 1u, 1u, 0u };
@@ -4634,7 +4516,6 @@ void TestStarGraphBlockCutTreeParity() {
         total_queries += 10;
     }
 
-    // 2) Cross-cluster round-trip bypass soundness trap (C1: 0-1-2-3-4, C2: 5-6, bypasses 0<->5 and 4<->6)
     {
         constexpr int32_t kN = 7;
         std::vector<std::pair<int32_t, int32_t>> edges = {
@@ -4655,7 +4536,6 @@ void TestStarGraphBlockCutTreeParity() {
         ++total_queries;
     }
 
-    // 3) >512 articulation points overflow test (600-star chain => 598 art points)
     {
         constexpr int32_t kN = 600;
         std::vector<std::pair<int32_t, int32_t>> edges;
@@ -4689,7 +4569,6 @@ void TestStarGraphBlockCutTreeParity() {
         total_queries += 3;
     }
 
-    // 4) Randomized parity fuzz across 400 synthetic star graphs x 8 queries (3200 queries)
     {
         std::mt19937_64 rng(0xBC757A262A9BULL);
         int false_rejects = 0;
@@ -4931,14 +4810,13 @@ int main(int argc, char** argv) {
               "BodyContract auto-sleep unit parity fail");
         std::printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests (incl. 0xCC assert regression)\n");
     }
-    // MapIcon O(N^2)->O(N) Batch Prune Compaction bit-exact parity test (0, 1, partial, dupes, 5000-icon bulk)
     {
         struct FakeMapIcon;
         struct FakeVtbl {
             void* pad0[4];
-            uint8_t(__fastcall* should_remove)(void*); // +0x20
+            uint8_t(__fastcall* should_remove)(void*);
             void* pad1[6];
-            void(__fastcall* hide)(void*);             // +0x58
+            void(__fastcall* hide)(void*);
         };
         struct FakeMapIcon {
             const FakeVtbl* vtbl;
@@ -4947,10 +4825,10 @@ int main(int argc, char** argv) {
             uint32_t hide_seq;
         };
         struct FakePdxArray {
-            void*    vtbl_pad; // +0x00
-            void**   data;     // +0x08
-            int32_t  cap;      // +0x10
-            int32_t  size;     // +0x14
+            void*    vtbl_pad;
+            void**   data;
+            int32_t  cap;
+            int32_t  size;
         };
         static uint32_t s_hide_counter = 0u;
         static auto fn_sr = [](void* p) noexcept -> uint8_t {
@@ -4979,7 +4857,7 @@ int main(int argc, char** argv) {
                 uint8_t r = 0u;
                 if (mode == 1) r = (i == n_icons / 2) ? 1u : 0u;
                 else if (mode == 2) r = (rng() % 3u == 0u) ? 1u : 0u;
-                else if (mode == 3) r = 1u; // 100% solar-system-entry bulk prune
+                else if (mode == 3) r = 1u;
                 icons_a[i] = FakeMapIcon{ &kVt, static_cast<uint32_t>(i), r, 0u };
                 icons_b[i] = FakeMapIcon{ &kVt, static_cast<uint32_t>(i), r, 0u };
                 arr_a[i] = &icons_a[i];
@@ -4987,7 +4865,6 @@ int main(int argc, char** argv) {
                 all_a.push_back(&icons_a[i]);
                 all_b.push_back(&icons_b[i]);
                 if (i % 7 == 0) {
-                    // Add unrelated non-pruned sentinel pointers & duplicate entry stress
                     all_a.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000u + i * 16u)));
                     all_b.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(0x100000u + i * 16u)));
                 }
@@ -5003,7 +4880,6 @@ int main(int argc, char** argv) {
                 reinterpret_cast<uint8_t*>(&aa),
                 fn_ins);
 
-            // Vanilla O(N^2) reference loop
             FakePdxArray ib{ nullptr, arr_b.data(), n_icons, n_icons };
             FakePdxArray pb{ nullptr, pool_b.data(), n_icons + 4, 0 };
             FakePdxArray ab{ nullptr, all_b.data(), static_cast<int32_t>(all_b.size()), static_cast<int32_t>(all_b.size()) };
@@ -5049,15 +4925,13 @@ int main(int argc, char** argv) {
         run_case(64, 0);
         run_case(64, 1);
         run_case(512, 2);
-        run_case(5000, 3); // Full 5,000-star solar-system-entry bulk prune parity!
+        run_case(5000, 3);
         std::printf("[PASS] MapIcon O(N^2)->O(N) batch prune compaction bit-exact parity (incl. 5,000-icon bulk prune)\n");
     }
-    // CasusBelli O(1) dedup ABA heap-address-reuse regression test
     {
         std::vector<stellaris_deep::CbPairKeyTest> buf(64);
         auto mk_ptr = [](uintptr_t v) noexcept -> const void* { return reinterpret_cast<const void*>(v); };
 
-        // Country 1: 32 existing CBs at buffer address `buf.data()`
         stellaris_deep::NotifyCbLoop2EnterForTest();
         for (int32_t i = 0; i < 32; ++i) {
             buf[static_cast<size_t>(i)] = { mk_ptr(0x100000u + static_cast<uintptr_t>(i) * 16u),
@@ -5070,8 +4944,6 @@ int main(int argc, char** argv) {
         CHECK(stellaris_deep::ExistingCbContainsForTest(buf.data(), 32, mk_ptr(0x900000u), mk_ptr(0x900020u)) == 0u,
               "CbDedup Country 1 false positive");
 
-        // Country 2: EXACT SAME buffer pointer `buf.data()` with LARGER count (40 >= 32) and disjoint keys!
-        // Previously triggered ABA cache poisoning (stale Country 1 keys falsely suppressed Country 2 CBs).
         stellaris_deep::NotifyCbLoop2EnterForTest();
         for (int32_t i = 0; i < 40; ++i) {
             buf[static_cast<size_t>(i)] = { mk_ptr(0x300000u + static_cast<uintptr_t>(i) * 16u),
@@ -5089,7 +4961,6 @@ int main(int argc, char** argv) {
                   "CbDedup Country 2 hit missing");
         }
 
-        // Country 3: EXACT SAME buffer pointer & EXACT SAME count (40 == 40) with disjoint keys
         stellaris_deep::NotifyCbLoop2EnterForTest();
         for (int32_t i = 0; i < 40; ++i) {
             buf[static_cast<size_t>(i)] = { mk_ptr(0x500000u + static_cast<uintptr_t>(i) * 16u),
@@ -5172,7 +5043,7 @@ int main(int argc, char** argv) {
     // Vanilla CVariableValue Deferred Modifier Link UAF Guard unit tests
     {
         struct FakeDeferredLink {
-            void*   m_pVarVal; // +0x00
+            void*   m_pVarVal;
             uint64_t pad[12];
         };
         static uint32_t s_dtor_calls  = 0u;
@@ -5199,7 +5070,6 @@ int main(int argc, char** argv) {
 
         stellaris_sim::VarValUafConfigureForTest(&global_slot, orig_dtor_fn, orig_clear_fn);
 
-        // 1. Live object survives untouched; single + multi links on destroyed objects are nulled
         alignas(16) uint8_t obj_live[64]{};
         alignas(16) uint8_t obj_single[64]{};
         alignas(16) uint8_t obj_multi[64]{};
@@ -5227,7 +5097,6 @@ int main(int argc, char** argv) {
         CHECK(lk_live.m_pVarVal == obj_live, "VarValUaf live object must stay untouched");
         CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 3u, "VarValUaf nulled count != 3");
 
-        // 2. ABA address reuse: new obj2 constructed at EXACT same address as destroyed obj_multi
         FakeDeferredLink lk_aba_reused{ obj_multi, {} };
         push_link(lk_aba_reused);
         alignas(16) uint8_t obj_unrelated[64]{};
@@ -5235,26 +5104,23 @@ int main(int argc, char** argv) {
         CHECK(lk_aba_reused.m_pVarVal == obj_multi,
               "VarValUaf ABA regression: fresh link at reused address prematurely nulled");
         CHECK(lk_live.m_pVarVal == obj_live, "VarValUaf live object modified during ABA check");
-        // Now destroy obj2 at reused address -> must null ONLY lk_aba_reused
         stellaris_sim::VarValUafInvokeDtorForTest(obj_multi);
         CHECK(lk_aba_reused.m_pVarVal == nullptr, "VarValUaf reused-address object link not nulled on second dtor");
         CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 4u, "VarValUaf nulled count != 4");
 
-        // 3. External list shrink / clear (cnt < g_indexed_cnt) resets cleanly without OOB read
         link_ptrs.clear();
         alignas(16) uint8_t obj_after_shrink[64]{};
         FakeDeferredLink lk_after_shrink{ obj_after_shrink, {} };
-        push_link(lk_after_shrink); // count == 1 < previous indexed_cnt == 5
+        push_link(lk_after_shrink);
         stellaris_sim::VarValUafInvokeDtorForTest(obj_after_shrink);
         CHECK(lk_after_shrink.m_pVarVal == nullptr, "VarValUaf post-shrink link not nulled");
         CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 1, "VarValUaf indexed_cnt not reset to 1");
         CHECK(stellaris_sim::VarValUafGetNulledCountForTest() == 5u, "VarValUaf nulled count != 5");
 
-        // 4. Unrelated CPdxArray passed to ClearDeferredModifierLinks must NOT wipe our index
         alignas(16) uint8_t obj_keep[64]{};
         FakeDeferredLink lk_keep{ obj_keep, {} };
         push_link(lk_keep);
-        stellaris_sim::VarValUafInvokeDtorForTest(obj_unrelated); // index lk_keep
+        stellaris_sim::VarValUafInvokeDtorForTest(obj_unrelated);
         CHECK(stellaris_sim::VarValUafGetIndexedCountForTest() == 2 &&
               stellaris_sim::VarValUafGetMapSizeForTest() == 1u,
               "VarValUaf expected indexed_cnt==2 map_size==1 before unrelated clear");
@@ -5265,7 +5131,6 @@ int main(int argc, char** argv) {
               stellaris_sim::VarValUafGetMapSizeForTest() == 1u,
               "VarValUaf unrelated Clear call erroneously wiped index");
 
-        // 5. Real ClearDeferredModifierLinks(*g_pDeferredModifierLinks) reclaims map to 0 bytes
         stellaris_sim::VarValUafInvokeClearForTest(&deferred_arr);
         CHECK(s_clear_calls == 2u, "VarValUaf orig_clear not called for target array");
         CHECK(deferred_arr.count == 0, "VarValUaf orig_clear did not clear deferred_arr.count");

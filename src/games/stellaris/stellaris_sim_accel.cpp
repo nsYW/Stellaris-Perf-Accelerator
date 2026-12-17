@@ -73,17 +73,17 @@ uintptr_t g_addr_has_tech_trig       = 0u;
 uintptr_t g_addr_has_flag_base_eval  = 0u;
 uintptr_t g_addr_event_scope_isvalid = 0u;
 uintptr_t g_addr_mtth_eval           = 0u;
-alignas(64) std::atomic<uintptr_t> g_cached_detour_isvalid{0u}; // 0=unprobed, 1=none, >1=DetourEventScopeIsValid VA
+alignas(64) std::atomic<uintptr_t> g_cached_detour_isvalid{0u};
 ckit::jit::TriggerJitRuntimeEnv g_trig_jit_env{};
 
 struct PlanetClassJitEnv {
-    uintptr_t eval_v3_va          = 0u; // CIsPlanetClassTrigger::Evaluate (0x1B0AA60)
-    uintptr_t switch_start_va     = 0u; // First cmp after `mov ecx, [rcx+0xE8]`
-    uintptr_t dynamic_target_va   = 0u; // Dynamic scope-link resolution block
-    uintptr_t static_target_va    = 0u; // `mov rcx, rdi; call GetPlanet`
-    uintptr_t get_planet_fn_va    = 0u; // CEventScope::GetPlanet (0x0B04F50)
-    uintptr_t planet_pool_slot_va = 0u; // &g_PlanetPool
-    uintptr_t null_planet_slot_va = 0u; // &g_NullPlanet
+    uintptr_t eval_v3_va          = 0u;
+    uintptr_t switch_start_va     = 0u;
+    uintptr_t dynamic_target_va   = 0u;
+    uintptr_t static_target_va    = 0u;
+    uintptr_t get_planet_fn_va    = 0u;
+    uintptr_t planet_pool_slot_va = 0u;
+    uintptr_t null_planet_slot_va = 0u;
 };
 PlanetClassJitEnv g_pclass_jit_env{};
 
@@ -174,7 +174,6 @@ FnHyperlaneAStar     g_orig_hyperlane_astar      = nullptr;
 FnHyperlaneRowParFor g_orig_hyperlane_row_parfor = nullptr;
 FnEconCatTrigMod     g_orig_econ_cat_trig_mod    = nullptr;
 
-// Telemetry (cache-line padded + 64-batched TLS updates = zero bus-lock contention!)
 uint32_t g_qpc_sites_patched      = 0u;
 bool     g_mod_getvalue_hooked    = false;
 uint32_t g_jzmc_mutators_hooked   = 0u;
@@ -207,10 +206,6 @@ alignas(64) std::atomic<uint64_t> g_mapicon_prune_calls{0};
 alignas(64) std::atomic<uint64_t> g_mapicon_prune_removed{0};
 
 // Vanilla CVariableValue Deferred Modifier Link UAF Guard (variable_value.cpp)
-// Paradox forgot to unregister `this` from `g_pDeferredModifierLinks` inside
-// `CVariableValue::~CVariableValue`, even though the resolve loop already skips
-// `link->m_pVarVal == nullptr`. Nulling dead pointers on destruction is 100%
-// bit-exact for live objects and 0-byte RAM after `ClearDeferredModifierLinks`.
 using FnVarValDtor  = void(__fastcall*)(void* self);
 using FnVarValClear = void(__fastcall*)(void* arr);
 
@@ -288,7 +283,6 @@ void VarValUafOnDestroy(void* self) noexcept {
             g_varval_to_links.erase(it);
         }
     } catch (...) {
-        // Destructor hook must never throw; preserve safety by failing open on OOM.
     }
 }
 
@@ -361,11 +355,9 @@ alignas(64) std::atomic<uint64_t> g_hyperlane_sssp_runs{0};
 alignas(64) std::atomic<uint64_t> g_hyperlane_cache_hits{0};
 alignas(64) std::atomic<uint64_t> g_trig_purity_reordered{0};
 
-// J-ZMC 65536x128B lock-free odd-seq CAS 768-bit 3-hash Bloom shadow: only rejects misses (always reads
-// live vals on hit); 768-bit Bloom cuts late-game/modded 150-modifier FP rate from 62.5% -> 8.7%.
 constexpr uint32_t kJzmcSlots      = 65536u;
 constexpr uint32_t kJzmcMask       = kJzmcSlots - 1u;
-constexpr uint32_t kJzmcBloomWords = 12u; // 768 bits = 96 B -> 128 B exact 2-cache-line slot
+constexpr uint32_t kJzmcBloomWords = 12u;
 
 struct alignas(64) JzmcShadowSlot {
     std::atomic<uint32_t>  seq{0u};
@@ -412,7 +404,6 @@ __forceinline uint32_t JzmcSlotIndex(const void* owner) noexcept {
     return static_cast<uint32_t>((p >> 5u) ^ (p >> 21u)) & kJzmcMask;
 }
 
-// 768-bit 3-hash Bloom split across 3 x 256-bit sectors (zero modulo, pure bit-shifts)
 __forceinline void JzmcBloomSet(uint64_t bl[kJzmcBloomWords], uint32_t k) noexcept {
     const uint64_t h  = MixKey64(k);
     const uint32_t b0 = static_cast<uint32_t>(h) & 255u;
@@ -463,7 +454,6 @@ __forceinline bool JzmcCheckOrBuild(const void* mod_owner,
         }
     }
 
-    // Lock-free per-slot CAS populate (2 cache lines = 128B)
     uint32_t s = s0;
     if ((s & 1u) == 0u &&
         slot.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -510,7 +500,6 @@ void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
         return;
     }
 
-    // 1. Scope-mask check BEFORE JzmcInvalidateOwner (matches 0x002C8F52..0x002C8F61)
     const uint32_t db_mask = *reinterpret_cast<const uint32_t*>(
         db + static_cast<int64_t>(mod_id) * 0xB0LL + 0x9CLL);
     if ((*reinterpret_cast<const uint32_t*>(mod + 0xACu) & db_mask) == 0u) {
@@ -532,8 +521,6 @@ void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
         }
     }
 
-    // 2. Miss fast-path: inline-append when both m_Keys (+0x18/+0x1C) and m_Vals (+0x40/+0x44)
-    // have spare capacity (skips dead std::rotate in 0x002D3BA0 & 0x002C9010).
     const int32_t k_cap  = *reinterpret_cast<const int32_t*>(mod + 0x18u);
     const int32_t v_cap  = *reinterpret_cast<const int32_t*>(mod + 0x40u);
     const int32_t v_size = *reinterpret_cast<const int32_t*>(mod + 0x44u);
@@ -548,7 +535,6 @@ void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
         *reinterpret_cast<uint32_t*>(v_slot + 0x0Cu) = 0u;
         *reinterpret_cast<int32_t*>(mod + 0x44u)     = v_size + 1;
 
-        // Test-before-set db[mod_id * 0xB0 + 0xA8] |= 0x20000000 (avoids MESI RFO storm)
         auto* flags_ptr = reinterpret_cast<uint32_t*>(
             const_cast<uint8_t*>(db) + static_cast<int64_t>(mod_id) * 0xB0LL + 0xA8LL);
         if ((*flags_ptr & 0x20000000u) == 0u) {
@@ -582,8 +568,6 @@ __forceinline int64_t Div100000Trunc(int64_t x) noexcept {
     return x / 100000LL;
 }
 
-// 1. CModifier::GetValue (0x02D3F00) + CEconomicCategory::TryGetTriggeredModifier (0x0464440)
-// 2nd-Call Generation-Stamped TLS Sparse Index + SSE2 4-Wide SIMD Detour
 struct CModTlsSparseIndex {
     static constexpr uint32_t kMaxId = 16384u;
     uint32_t*      gen          = nullptr;
@@ -784,7 +768,6 @@ uint8_t __fastcall DetourEconCatTrigMod(const uint8_t* econ_cat,
     return g_orig_econ_cat_trig_mod(econ_cat, out_mod_id, modifier, entry_idx, scope, res_obj, cat_type, sub_idx);
 }
 
-// 2. 1e5 Fixed-Point Economic Modifier Calc (0x0BBDF40) — Single-Pass Dual-Key SSE2
 int32_t __fastcall DetourEconMod1e5(int32_t base_int, const uint8_t* modifier) {
     const uint8_t* db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     if (!modifier || !db) {
@@ -798,7 +781,7 @@ int32_t __fastcall DetourEconMod1e5(int32_t base_int, const uint8_t* modifier) {
         !JzmcMayContainAny2(modifier, keys, count,
                             static_cast<int32_t>(g_econ_mod_id_a),
                             static_cast<int32_t>(g_econ_mod_id_b))) {
-        count = 0; // J-ZMC single-probe fast zero-miss reject for both economic modifier keys
+        count = 0;
     }
 
     const int64_t  min_clamp = *reinterpret_cast<const int64_t*>(db + g_off_econ_min);
@@ -816,7 +799,6 @@ int32_t __fastcall DetourEconMod1e5(int32_t base_int, const uint8_t* modifier) {
                               static_cast<int32_t>(g_econ_mod_id_b));
 }
 
-// g_ModDefDB O(1) incremental token->index map (for ReadMember 0x02D3CD0 & RegisterModDef 0x0403370).
 struct ModDefTokenMap {
     SRWLOCK               lock = SRWLOCK_INIT;
     const uint8_t*        snap_data = nullptr;
@@ -831,7 +813,7 @@ struct ModDefTokenMap {
         kswi_bloom.BloomInsert(MixKey64(static_cast<uint32_t>(tok)));
         uint32_t slot = (static_cast<uint32_t>(tok) * 0x9E3779B1u) & mask;
         while (used[slot]) {
-            if (tok_slots[slot] == tok) return; // keep FIRST matching index (matches linear scan!)
+            if (tok_slots[slot] == tok) return;
             slot = (slot + 1u) & mask;
         }
         used[slot]      = 1u;
@@ -869,7 +851,6 @@ struct ModDefTokenMap {
             RebuildLocked(data, cnt);
             return;
         }
-        // Fast O(1) incremental sync when g_ModDefDB appended new entries without reallocating
         if (snap_data == data && cnt > snap_cnt && mask != 0u &&
             static_cast<uint64_t>(cnt) * 10ULL < static_cast<uint64_t>(mask + 1u) * 6ULL) {
             for (int32_t i = snap_cnt; i < cnt; ++i) {
@@ -886,7 +867,6 @@ struct ModDefTokenMap {
         if (!data || cnt <= 0) return -1;
         AcquireSRWLockShared(&lock);
         if (snap_data == data && snap_cnt == cnt && mask != 0u) {
-            // K-SWI L0 32-byte L1 Bloom reject before touching open-addressed hash table
             if (!kswi_bloom.BloomMayContain(MixKey64(static_cast<uint32_t>(tok)))) {
                 ReleaseSRWLockShared(&lock);
                 thread_local uint32_t t_br = 0u;
@@ -937,7 +917,6 @@ struct ModDefTokenMap {
 
 ModDefTokenMap g_moddef_tokens;
 
-// Helper called by W^X mid-function stub inside RegisterModifierDefinition (0x0403370)
 uint8_t* __fastcall HelperRegisterModDefLookup(uint32_t tok, int32_t* out_cnt) {
     thread_local uint32_t t_cnt = 0u;
     BatchInc64(g_reg_moddef_calls, t_cnt);
@@ -949,7 +928,6 @@ uint8_t* __fastcall HelperRegisterModDefLookup(uint32_t tok, int32_t* out_cnt) {
 
     const int32_t idx = g_moddef_tokens.FindIndex(data, cnt, static_cast<int32_t>(tok));
     if (idx < 0 || idx >= cnt) return nullptr;
-    // Paranoid verification against live entry before returning mutable pointer
     uint8_t* entry = const_cast<uint8_t*>(data) + static_cast<size_t>(idx) * 0xB0u;
     if (*reinterpret_cast<const uint32_t*>(entry + 0x90u) == tok) {
         return entry;
@@ -965,8 +943,6 @@ uint8_t* __fastcall HelperRegisterModDefLookup(uint32_t tok, int32_t* out_cnt) {
     return nullptr;
 }
 
-// Helper called by W^X mid-function stub inside pdxmodifier.inl CModifier::ReadMember (0x02D3CFB)
-// Accelerates BOTH hits and misses in O(1) with live token verification!
 int32_t __fastcall HelperModReadFindIndex(int32_t token_id) {
     const uint8_t* data = g_mod_def_db_slot  ? *g_mod_def_db_slot  : nullptr;
     const int32_t  cnt  = g_mod_def_cnt_slot ? *g_mod_def_cnt_slot : 0;
@@ -992,7 +968,6 @@ int32_t __fastcall HelperModReadFindIndex(int32_t token_id) {
     return -1;
 }
 
-// reader.cpp scripted-variable O(1) index (0x1D6BE50, stride 0x158, key @ +0x30) with live verification.
 constexpr uint32_t kReaderVarSlots  = 16u;
 constexpr uint32_t kReaderVarMask   = kReaderVarSlots - 1u;
 constexpr size_t   kReaderVarStride = 0x158u;
@@ -1020,7 +995,7 @@ struct alignas(64) ReaderVarSlot {
         kswi_bloom.BloomInsert(MixKey64(static_cast<uint32_t>(key)));
         uint32_t slot = (static_cast<uint32_t>(key) * 0x9E3779B1u) & mask;
         while (used[slot]) {
-            if (key_slots[slot] == key) return; // keep FIRST matching index (matches linear scan!)
+            if (key_slots[slot] == key) return;
             slot = (slot + 1u) & mask;
         }
         used[slot]      = 1u;
@@ -1086,13 +1061,11 @@ struct alignas(64) ReaderVarSlot {
                 return idx;
             }
             if (idx < 0) return -1;
-            // Live key mismatch -> fall through to exclusive rebuild!
         } else {
             ReleaseSRWLockShared(&lock);
         }
 
         AcquireSRWLockExclusive(&lock);
-        // Fast incremental append if same buffer grew and prefix is intact
         if (snap_owner == owner && snap_data == data && cnt > snap_cnt && snap_cnt > 0 &&
             snap_first == first_k && snap_last == ReadKeyAt(data, snap_cnt - 1) && mask != 0u &&
             static_cast<uint64_t>(cnt) * 10ULL < static_cast<uint64_t>(mask + 1u) * 6ULL) {
@@ -1150,7 +1123,6 @@ int32_t __fastcall HelperReaderVarFindIndex(int32_t var_id, const uint8_t* var_a
     return FindReaderVarIndexedImpl(var_arr, data, cnt, var_id);
 }
 
-// Deferred-Ref O(1) key-count index (0x1D74400 + 0x1D749F0): zero FN via mutator hook + recursion guard.
 constexpr size_t kDefRefStride = 0xA8u;
 constexpr size_t kDefRefKeyOff = 0x60u;
 
@@ -1168,7 +1140,7 @@ struct DeferredRefKeyIndex {
     eng::algo::Bitset256  kswi_bloom{};
     std::vector<uint64_t> keys;
     std::vector<uint32_t> counts;
-    std::vector<uint8_t>  states; // 0=empty, 1=occupied (count may be 0 as tombstone)
+    std::vector<uint8_t>  states;
 
     static __forceinline uint64_t ReadKeyAt(const uint8_t* data, int32_t i) noexcept {
         return *reinterpret_cast<const uint64_t*>(data + static_cast<size_t>(i) * kDefRefStride + kDefRefKeyOff);
@@ -1258,8 +1230,6 @@ struct DeferredRefKeyIndex {
         ReleaseSRWLockExclusive(&lock);
     }
 
-    // Returns 0 if key is provably absent (caller can skip O(N) reverse scan safely!),
-    // otherwise returns expected live count (>0) and writes mut_seq for post-remove O(1) update.
     uint32_t CheckOrRebuildBeforeRemove(const void* arr,
                                         const uint8_t* data,
                                         int32_t cnt,
@@ -1340,7 +1310,6 @@ void __fastcall DetourDeferredRefRemove(uint8_t* arr, uint64_t key) {
     const int32_t cnt = *reinterpret_cast<const int32_t*>(arr + 0x14u);
     if (cnt <= 0) return;
 
-    // Never touch index during nested recursive destructor calls or tiny arrays
     if (cnt < 16 || g_defref_in_orig.load(std::memory_order_acquire) != 0u) {
         g_defref_in_orig.fetch_add(1u, std::memory_order_acq_rel);
         g_orig_deferred_remove(arr, key);
@@ -1370,7 +1339,6 @@ void __fastcall DetourDeferredRefRemove(uint8_t* arr, uint64_t key) {
     g_defref_index.OnAfterRemove(arr, key, cnt, match_cnt, seq0);
 }
 
-// Startup O(1) name/token indexes (FindModIdByToken, StaticModDB, ModContainsName, GlobalRegistry::Remove).
 int32_t __fastcall DetourFindModIdByToken(int32_t tok) {
     const uint8_t* data = g_mod_def_db_slot  ? *g_mod_def_db_slot  : nullptr;
     const int32_t  cnt  = g_mod_def_cnt_slot ? *g_mod_def_cnt_slot : 0;
@@ -1436,7 +1404,7 @@ struct StaticModNameIndex {
                 size_t elen = 0u;
                 ReadMsvcStdString(ex + 0x20u, es, elen);
                 if (elen == slen && (slen == 0u || std::memcmp(es, s, slen) == 0)) {
-                    return; // keep first match
+                    return;
                 }
             }
             slot = (slot + 1u) & mask;
@@ -1603,7 +1571,6 @@ void __fastcall DetourStaticModFindRefB(uint8_t* out_ref, const uint8_t* name_wr
     reinterpret_cast<void(__fastcall*)(void*)>(*reinterpret_cast<const uintptr_t*>(vtbl + 8u))(obj);
 }
 
-// ModContainsName (0x004070C0) O(1) snapshot-verified hash index
 struct ModContainsIndex {
     SRWLOCK                lock       = SRWLOCK_INIT;
     const void*            snap_arr   = nullptr;
@@ -1727,7 +1694,6 @@ uint8_t __fastcall DetourModContainsName(const uint8_t* arr, const uint8_t* name
     return g_mod_contains_idx.Contains(arr, data, cnt, key, klen) ? 1u : 0u;
 }
 
-// GlobalRegistry::Remove (0x0043C010) baseline-SSE2 pointer search + memmove helper
 void __fastcall HelperPtrArrayRemoveFast(uint8_t* reg, const void* target) noexcept {
     if (!reg) return;
     const int32_t cnt = *reinterpret_cast<const int32_t*>(reg + 0x14u);
@@ -1749,7 +1715,6 @@ void __fastcall HelperPtrArrayRemoveFast(uint8_t* reg, const void* target) noexc
     *reinterpret_cast<int32_t*>(reg + 0x14u) = cnt - 1;
 }
 
-// Hyperlane A* (0x00B4BDD0) -> generation-stamped single-source Dijkstra.
 constexpr int64_t kHyperlaneUnreachable = -100000LL;
 
 struct HyperlaneSsspTls {
@@ -1777,7 +1742,7 @@ struct HyperlaneSsspTls {
 };
 
 thread_local HyperlaneSsspTls t_hl_sssp;
-uint64_t g_hl_cache_ttl_tsc = 150000000ULL; // ~50 ms @ 3 GHz
+uint64_t g_hl_cache_ttl_tsc = 150000000ULL;
 
 __forceinline size_t TriMatrixIdx(const uint32_t* row_off, int32_t a, int32_t b) noexcept {
     const uint32_t lo = static_cast<uint32_t>((a < b) ? a : b);
@@ -1876,7 +1841,6 @@ bool RunHyperlaneDijkstra(HyperlaneSsspTls& st,
     return true;
 }
 
-// Single-claim Hyperlane Row ParFor (0x00B4D4E0): first worker claims [start_b..total) and runs Dijkstra once.
 void __fastcall DetourHyperlaneRowParFor(uint8_t* ctx) {
     if (!ctx || !g_galactic_obj_db_slot || !g_invalid_galactic_slot) {
         g_orig_hyperlane_row_parfor(ctx);
@@ -1919,7 +1883,6 @@ void __fastcall DetourHyperlaneRowParFor(uint8_t* ctx) {
         return;
     }
 
-    // Atomically claim the entire remaining row [start_b .. total).
     // Workers #2..#7 see prev >= total and exit immediately (ParallelFor barrier still waits for Worker #1!).
     const int32_t start_b = static_cast<int32_t>(
         _InterlockedExchange(reinterpret_cast<volatile LONG*>(ctx), static_cast<LONG>(total)));
@@ -1928,13 +1891,12 @@ void __fastcall DetourHyperlaneRowParFor(uint8_t* ctx) {
     }
 
     if (*reinterpret_cast<const int32_t*>(start_star + 0x65Cu) <= 0) {
-        return; // isolated start star: all targets remain kHyperlaneUnreachable (-100000)
+        return;
     }
 
     int64_t* const dist_row = dist_data + dist_rows[start_id];
     const int32_t  base_idx = start_id + 1;
 
-    // Quick pre-scan: skip Dijkstra entirely if no goal in [start_b..total) needs computation
     bool any_pending = false;
     for (int32_t b = start_b; b < total; ++b) {
         const uint8_t* goal = stars_data[base_idx + b];
@@ -1952,7 +1914,6 @@ void __fastcall DetourHyperlaneRowParFor(uint8_t* ctx) {
     auto& st = t_hl_sssp;
     uint32_t ep = 0u;
     if (!RunHyperlaneDijkstra(st, db, invalid_obj, start_star, start_id, num_stars, ep)) {
-        // Fallback (e.g. negative edge weight): evaluate remaining claimed items via original A*
         st.cached_start_id = -1;
         for (int32_t b = start_b; b < total; ++b) {
             const uint8_t* goal = stars_data[base_idx + b];
@@ -2051,7 +2012,7 @@ int64_t* __fastcall DetourHyperlaneAStar(int64_t* out_ret,
                         now_tsc >= st.cached_tsc &&
                         (now_tsc - st.cached_tsc) <= g_hl_cache_ttl_tsc);
     if (cache_valid && st.probe_idx != ~0ULL && dist_data[st.probe_idx] != st.probe_val) {
-        cache_valid = false; // matrix was cleared/rebuilt
+        cache_valid = false;
     }
 
     if (!cache_valid) {
@@ -2099,7 +2060,6 @@ int64_t* __fastcall DetourHyperlaneAStar(int64_t* out_ret,
     return out_ret;
 }
 
-// Outer Hyperlane all-pairs matrix (0x00B4FC70): flat CSR + 128-bit snapshot cache + parallel Dijkstra.
 struct HlHash128 {
     uint64_t h0 = 0ULL;
     uint64_t h1 = 0ULL;
@@ -2177,7 +2137,6 @@ public:
         if (pool_inited_) return;
         pool_inited_ = true;
 
-        // Pin DLL module before spawning persistent worker threads so FreeLibrary can never unmap code
         HMODULE self_mod = nullptr;
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -2193,7 +2152,7 @@ public:
         uint32_t started = 0u;
         for (uint32_t i = 0u; i < want; ++i) {
             params_[started].self     = this;
-            params_[started].slot_idx = started + 1u; // slot 0 = Main thread
+            params_[started].slot_idx = started + 1u;
             HANDLE h = CreateThread(nullptr, 0u, &WorkerThreadProc, &params_[started], 0u, nullptr);
             if (h) {
                 threads_[started] = h;
@@ -2320,7 +2279,6 @@ public:
             return 0u;
         }
 
-        // Verify canonical write-disjoint upper-triangular layout for both matrices
         uint32_t acc_off = 0u;
         for (int32_t u = 0; u < num_stars - 1; ++u) {
             if (dist_rows[u] != acc_off || jumps_rows[u] != acc_off) return 0u;
@@ -2384,8 +2342,6 @@ public:
                 suffix_active_[static_cast<size_t>(u) + 1u] + static_cast<int32_t>(active_star_[static_cast<size_t>(u)]);
         }
 
-        // Build flat CSR adjacency list in one fast pass; if any edge references a valid db star
-        // outside stars_data, expand node_ptr_ via BFS closure and rebuild CSR cleanly.
         auto build_csr_pass = [&](bool allow_discover) -> int {
             csr_off_.resize(V + 1u);
             csr_edges_.clear();
@@ -2441,7 +2397,6 @@ public:
         const int pass_rc = build_csr_pass(true);
         if (pass_rc < 0) return 0u;
         if (pass_rc > 0) {
-            // Complete BFS closure of any extra db-only stars before final CSR pass
             size_t q_head = 0u;
             while (q_head < discover_q_.size()) {
                 const uint32_t u = discover_q_[q_head++];
@@ -2481,7 +2436,6 @@ public:
             if (build_csr_pass(false) != 0) return 0u;
         }
 
-        // Compute 128-bit graph hash over (V, tri, E, active_star, csr_off, csr_edges)
         const size_t E = csr_edges_.size();
         HlHash128 h{};
         HlHash128Mix(h, static_cast<uint64_t>(num_stars));
@@ -2520,7 +2474,6 @@ public:
             return 1u;
         }
 
-        // Lazy-init persistent Win7 worker pool and preallocate all worker scratch BEFORE writing matrices
         const int32_t num_sources = static_cast<int32_t>(active_sources_.size());
         if (num_sources >= 32) {
             InitPoolLocked();
@@ -2550,7 +2503,7 @@ public:
             ReleaseSRWLockExclusive(&pool_lock_);
             WakeAllConditionVariable(&cv_work_);
 
-            RunWorkerChunks(0u); // Main thread participates as Worker #0
+            RunWorkerChunks(0u);
 
             AcquireSRWLockExclusive(&pool_lock_);
             while (active_workers_ > 0u) {
@@ -2595,7 +2548,6 @@ public:
 
     void Shutdown(bool process_terminating) noexcept {
         if (process_terminating) return;
-        // Never WaitForMultipleObjects here (may run under DllMain Loader Lock); DLL is pinned
         // via GET_MODULE_HANDLE_EX_FLAG_PIN so waking workers and closing handles is deadlock-free.
         AcquireSRWLockExclusive(&api_lock_);
         if (pool_inited_ && num_bg_workers_ > 0u) {
@@ -2628,8 +2580,6 @@ uint8_t __fastcall HelperHyperlaneAllPairsCsr(uint8_t* dist_mat,
     return g_hl_allpairs_engine.RunAllPairs(dist_mat, jumps_mat, stars_arr);
 }
 
-// Startup Localization O(D*N) -> O(1) Indexes (0x01D559D8 & 0x01D561B4)
-// Eliminates 35.2s of linear scans over 500k+ 24B localization entries!
 constexpr size_t kLocEntryStride = 24u;
 
 struct LocAddDupIndex {
@@ -2658,7 +2608,7 @@ struct LocAddDupIndex {
     void InsertOneLocked(uint64_t kh, int32_t fid, int32_t idx) noexcept {
         uint32_t slot = static_cast<uint32_t>(MixPair(kh, fid)) & mask;
         while (used[slot]) {
-            if (key_hashes[slot] == kh && file_ids[slot] == fid) return; // keep FIRST matching index
+            if (key_hashes[slot] == kh && file_ids[slot] == fid) return;
             slot = (slot + 1u) & mask;
         }
         used[slot]       = 1u;
@@ -2774,15 +2724,14 @@ int32_t __fastcall HelperLocAddFindIndex(const uint8_t* tbl, uint64_t key_hash, 
     return g_loc_add_idx.FindIndex(tbl, data, cnt, key_hash, file_idx);
 }
 
-// CSR Hash Bucket Index for CLocalisationTable::CheckDuplicates (0x01D561B4)
 struct LocDupBucketIndex {
     SRWLOCK               lock       = SRWLOCK_INIT;
     const void*           snap_tbl   = nullptr;
     const uint8_t*        snap_data  = nullptr;
     int32_t               snap_cnt   = 0;
     uint32_t              mask       = 0u;
-    std::vector<int32_t>  head; // head[bucket] = first entry index in chain or -1
-    std::vector<int32_t>  next; // next[entry_idx] = next entry index in bucket chain (preserves reverse->forward order)
+    std::vector<int32_t>  head;
+    std::vector<int32_t>  next;
 
     void EnsureBuilt(const void* tbl, const uint8_t* data, int32_t cnt) {
         if (snap_tbl == tbl && snap_data == data && snap_cnt == cnt && mask != 0u) {
@@ -2803,7 +2752,6 @@ struct LocDupBucketIndex {
         mask = cap - 1u;
         head.assign(cap, -1);
         next.assign(static_cast<size_t>(cnt), -1);
-        // Insert in REVERSE order (cnt-1 down to 0) so chain traversal visits indices in exact ascending order 0..cnt-1!
         for (int32_t i = cnt - 1; i >= 0; --i) {
             const uint64_t kh = LocAddDupIndex::ReadHash(data, i);
             const uint32_t b  = static_cast<uint32_t>(MixKeyU64(kh)) & mask;
@@ -2873,22 +2821,21 @@ int32_t __fastcall HelperLocDupCollect(const uint8_t* tbl,
     return out_n;
 }
 
-// ParallelFor main-thread wait backoff: WAITPKG _umwait/PAUSE + 500 Hz UI/timer pump throttle.
 thread_local uint64_t t_parfor_last_pump_tsc = 0ULL;
 
 uint8_t __fastcall HelperParForWaitOrPump(const uint8_t* const* task_slot) noexcept {
     const uint64_t now0 = __rdtsc();
-    const uint64_t pump_interval = g_parfor_tsc_per_us * 2000ULL; // 2 ms (500 Hz UI/render pump)
+    const uint64_t pump_interval = g_parfor_tsc_per_us * 2000ULL;
     if (now0 - t_parfor_last_pump_tsc >= pump_interval) {
         t_parfor_last_pump_tsc = now0;
-        return 1u; // run UI pump
+        return 1u;
     }
 
     if (task_slot && *task_slot) {
         const uint8_t* impl = *reinterpret_cast<const uint8_t* const*>(*task_slot + g_parfor_off_task_impl);
         if (impl) {
             const auto* state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_parfor_off_task_state);
-            const uint64_t deadline = now0 + g_parfor_tsc_per_us * 250ULL; // bounded 250 us wait
+            const uint64_t deadline = now0 + g_parfor_tsc_per_us * 250ULL;
             uint32_t spins = 0u;
             while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
                 const uint64_t cur = __rdtsc();
@@ -2896,7 +2843,7 @@ uint8_t __fastcall HelperParForWaitOrPump(const uint8_t* const* task_slot) noexc
                 if (g_parfor_has_waitpkg) {
                     _umonitor(const_cast<uint8_t*>(state_ptr));
                     if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
-                    (void)_umwait(0u /* C0.2 power-saving wake */, deadline);
+                    (void)_umwait(0u , deadline);
                 } else {
                     _mm_pause();
                     if (++spins >= 64u) {
@@ -2906,7 +2853,7 @@ uint8_t __fastcall HelperParForWaitOrPump(const uint8_t* const* task_slot) noexc
                 }
             }
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
-                return 0u; // task completed! re-check loop immediately without QPC pump!
+                return 0u;
             }
         }
     }
@@ -2919,7 +2866,6 @@ uint8_t __fastcall HelperParForWaitOrPump(const uint8_t* const* task_slot) noexc
     return 0u;
 }
 
-// Helper called by W^X mid-function stub inside Twin 1e5 EconMod (0x072E280)
 int32_t __fastcall HelperEconTwinFindKey(const uint8_t* modifier) noexcept {
     if (!modifier) return -1;
     const int32_t count = *reinterpret_cast<const int32_t*>(modifier + 0x1Cu);
@@ -2933,7 +2879,6 @@ int32_t __fastcall HelperEconTwinFindKey(const uint8_t* modifier) noexcept {
     return FindInt32KeySimd(keys, count, static_cast<int32_t>(g_econ_twin_mod_id));
 }
 
-// Helper called by W^X mid-function stub inside CHasFlagBaseTrigger::Evaluate (0x1B08450)
 uint8_t __fastcall HelperHasFlagSse2(const uint8_t* flags_obj, uint16_t flag_id) noexcept {
     if (!flags_obj) return 0u;
     const int32_t count = *reinterpret_cast<const int32_t*>(flags_obj + 0x1Cu);
@@ -2961,16 +2906,16 @@ bool InstallHasFlagSse2Stub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u; // mov rcx, rax (CFlags*)
-    *p++ = 0x0Fu; *p++ = 0xB7u; *p++ = 0x13u; // movzx edx, word ptr [rbx] (saved bx = flag_id)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperHasFlagSse2
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x0Fu; *p++ = 0xB7u; *p++ = 0x13u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperHasFlagSse2);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns uint8_t in al)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -2983,7 +2928,6 @@ bool InstallHasFlagSse2Stub(uintptr_t site_addr, uintptr_t done_tgt) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_HasFlag_SSE2", site_addr, orig, sizeof(orig), stub);
 }
 
-// Helper called by W^X mid-function stub inside CLog::Write (0x1CFA690)
 struct PdxCString {
     int32_t flags;
     int32_t pad0;
@@ -3022,7 +2966,7 @@ void __fastcall HelperCLogExpandNewlines(PdxCString* s) {
             g_fn_cstring_append(s, kPadSpaces, chunk);
             rem -= chunk;
         }
-        if (s->len != new_len) return; // fail-safe guard
+        if (s->len != new_len) return;
     } else {
         s->len = new_len;
     }
@@ -3054,30 +2998,29 @@ bool InstallRegisterModDefStub(uintptr_t site_addr, uintptr_t found_tgt, uintptr
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u; // sub rsp, 0x30 (shadow + [rsp+0x20]=local_cnt)
-    *p++ = 0x8Bu; *p++ = 0x0Bu; // mov ecx, dword ptr [rbx] (saved ebx = tok)
-    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x20u; // lea rdx, [rsp + 0x20]
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperRegisterModDefLookup
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u;
+    *p++ = 0x8Bu; *p++ = 0x0Bu;
+    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperRegisterModDefLookup);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u; // movsxd rcx, dword ptr [rsp + 0x20]
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
     *p++ = 0x41u; *p++ = 0x59u;
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
-    // rcx still on stack at [rsp]; rax = entry ptr or nullptr, rcx = sign-extended db_cnt
     *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xC0u;
-    *p++ = 0x74u; *p++ = 0x09u; // jz +9 (3B mov r8,rax + 1B pop rcx + 5B jmp found_tgt)
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u; // mov r8, rax
+    *p++ = 0x74u; *p++ = 0x09u;
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u;
     *p++ = 0x59u;
     if (!EmitRel32Jmp(p, found_tgt)) return false;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC8u; // mov rax, rcx
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC8u;
     *p++ = 0x59u;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
 
@@ -3100,15 +3043,15 @@ bool InstallModReadMemberStub(uintptr_t site_addr, uintptr_t found_tgt, uintptr_
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xC1u; // mov ecx, r8d (token_id)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperModReadFindIndex
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperModReadFindIndex);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns int32_t idx or -1)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3116,9 +3059,9 @@ bool InstallModReadMemberStub(uintptr_t site_addr, uintptr_t found_tgt, uintptr_
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x85u; *p++ = 0xC0u; // test eax, eax
-    *p++ = 0x78u; *p++ = 0x07u; // js +7 (2B mov edi,eax + 5B jmp found_tgt)
-    *p++ = 0x89u; *p++ = 0xC7u; // mov edi, eax
+    *p++ = 0x85u; *p++ = 0xC0u;
+    *p++ = 0x78u; *p++ = 0x07u;
+    *p++ = 0x89u; *p++ = 0xC7u;
     if (!EmitRel32Jmp(p, found_tgt)) return false;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
 
@@ -3142,15 +3085,14 @@ bool InstallReaderVarLookupStub(uintptr_t site_addr, uintptr_t found_tgt, uintpt
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    // ecx = var_id, rdx = var_arr are already in place!
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperReaderVarFindIndex
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperReaderVarFindIndex);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns int32_t idx or -1)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3158,10 +3100,10 @@ bool InstallReaderVarLookupStub(uintptr_t site_addr, uintptr_t found_tgt, uintpt
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x85u; *p++ = 0xC0u; // test eax, eax
-    *p++ = 0x78u; *p++ = 0x0Cu; // js +12 (4B mov r8,[rdx+8] + 3B mov r9d,eax + 5B jmp found_tgt)
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x42u; *p++ = 0x08u; // mov r8, qword ptr [rdx + 8]
-    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u; // mov r9d, eax
+    *p++ = 0x85u; *p++ = 0xC0u;
+    *p++ = 0x78u; *p++ = 0x0Cu;
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x42u; *p++ = 0x08u;
+    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u;
     if (!EmitRel32Jmp(p, found_tgt)) return false;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
 
@@ -3184,15 +3126,15 @@ bool InstallEconTwinStub(uintptr_t site_addr, uintptr_t found_tgt, uintptr_t mis
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u; // mov rcx, rbp (CModifier*)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperEconTwinFindKey
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE9u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperEconTwinFindKey);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3200,9 +3142,9 @@ bool InstallEconTwinStub(uintptr_t site_addr, uintptr_t found_tgt, uintptr_t mis
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x85u; *p++ = 0xC0u; // test eax, eax
-    *p++ = 0x78u; *p++ = 0x08u; // js +8 (3B mov r9d,eax + 5B jmp found_tgt)
-    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u; // mov r9d, eax
+    *p++ = 0x85u; *p++ = 0xC0u;
+    *p++ = 0x78u; *p++ = 0x08u;
+    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u;
     if (!EmitRel32Jmp(p, found_tgt)) return false;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
 
@@ -3266,15 +3208,15 @@ bool InstallCLogFastNewlineStub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u; // mov rcx, rax
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperCLogExpandNewlines
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperCLogExpandNewlines);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3306,16 +3248,16 @@ bool InstallPtrArrayRemoveStub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x0Bu; // mov rcx, qword ptr [rbx] (saved rbx = registry*)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu; // mov rdx, rdi (target elem*)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperPtrArrayRemoveFast
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x0Bu;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperPtrArrayRemoveFast);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3337,10 +3279,10 @@ bool InstallFindModIdByTokStub(uintptr_t site_addr) {
     if (orig[0] != 0x48u || orig[1] != 0x8Bu || orig[2] != 0x05u) return false;
 
     uint8_t* p = stub;
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, &DetourFindModIdByToken
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&DetourFindModIdByToken);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xE0u; // jmp rax (leaf tail-call, zero trampoline!)
+    *p++ = 0xFFu; *p++ = 0xE0u;
     return perf_hook::InstallRawNear5Jump("STELLARIS_FindModIdByTok", site_addr, orig, sizeof(orig), stub);
 }
 
@@ -3361,17 +3303,17 @@ bool InstallLocAddStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_t miss_tg
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u; // mov rcx, rdi (table*)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u; // mov rdx, rsi (key_hash)
-    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xE8u; // mov r8d, ebp (file_idx)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperLocAddFindIndex
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u;
+    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xE8u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperLocAddFindIndex);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns idx or -1)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3379,14 +3321,13 @@ bool InstallLocAddStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_t miss_tg
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x85u; *p++ = 0xC0u; // test eax, eax
-    *p++ = 0x78u; *p++ = 0x0Eu; // js +14 (2B mov ecx,eax + 3B movsxd rdx,eax + 4B mov r9,[rdi+0x50] + 5B jmp hit_tgt)
-    *p++ = 0x89u; *p++ = 0xC1u; // mov ecx, eax
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u; // movsxd rdx, eax
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x50u; // mov r9, [rdi + 0x50]
+    *p++ = 0x85u; *p++ = 0xC0u;
+    *p++ = 0x78u; *p++ = 0x0Eu;
+    *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u;
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x50u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
-    // miss: set ecx = [rdi + 0x5c] so `cmp ecx, [rdi + 0x5c]` takes equal (append) branch!
-    *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x5Cu; // mov ecx, dword ptr [rdi + 0x5c]
+    *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x5Cu;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
     return perf_hook::InstallRawNear5Jump("STELLARIS_LocAdd_O1", site_addr, orig, sizeof(orig), stub);
 }
@@ -3408,20 +3349,20 @@ bool InstallLocDupStub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u; // sub rsp, 0x30 (shadow + arg5 + arg6)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u; // mov rcx, rdi (table*)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u; // mov rdx, rsi (key_hash)
-    *p++ = 0x45u; *p++ = 0x89u; *p++ = 0xF0u; // mov r8d, r14d (max_out)
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x4Du; *p++ = 0x40u; // mov r9, [rbp + 0x40] (out_keys)
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x20u; // mov [rsp + 0x20], r13 (out_vals)
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x28u; // mov [rsp + 0x28], r12 (out_files)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperLocDupCollect
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u;
+    *p++ = 0x45u; *p++ = 0x89u; *p++ = 0xF0u;
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x4Du; *p++ = 0x40u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x28u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperLocDupCollect);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns match count in eax)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3429,7 +3370,7 @@ bool InstallLocDupStub(uintptr_t site_addr, uintptr_t done_tgt) {
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u; // mov r9d, eax (4th arg to 0x1d4faf0!)
+    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC1u;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
     return perf_hook::InstallRawNear5Jump("STELLARIS_LocDup_O1", site_addr, orig, sizeof(orig), stub);
 }
@@ -3444,12 +3385,10 @@ bool InstallParForWaitStub(uintptr_t site_addr, uintptr_t loop_tgt, uintptr_t pu
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Fast path: if rcx != rdx (more tasks to steal!), jump straight back to site_addr + 5!
     *p++ = 0x48u; *p++ = 0x3Bu; *p++ = 0xCAu;
-    *p++ = 0x74u; *p++ = 0x05u; // je +5 (fall through to slow wait)
+    *p++ = 0x74u; *p++ = 0x05u;
     if (!EmitRel32Jmp(p, site_addr + 5u)) return false;
 
-    // Slow path (all tasks running on workers): wait on [rdi]->impl->state via WAITPKG / PAUSE
     *p++ = 0x51u;
     *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x50u;
@@ -3457,15 +3396,15 @@ bool InstallParForWaitStub(uintptr_t site_addr, uintptr_t loop_tgt, uintptr_t pu
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u; // mov rcx, rdi (CTask** slot)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperParForWaitOrPump
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperParForWaitOrPump);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (1 = run UI pump, 0 = recheck loop)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3473,15 +3412,14 @@ bool InstallParForWaitStub(uintptr_t site_addr, uintptr_t loop_tgt, uintptr_t pu
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x84u; *p++ = 0xC0u; // test al, al
-    *p++ = 0x75u; *p++ = 0x05u; // jnz +5 -> pump_tgt
+    *p++ = 0x84u; *p++ = 0xC0u;
+    *p++ = 0x75u; *p++ = 0x05u;
     if (!EmitRel32Jmp(p, loop_tgt)) return false;
     if (!EmitRel32Jmp(p, pump_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_ParFor_WaitBackoff", site_addr, orig, sizeof(orig), stub);
 }
 
-// Emits hardware `sqrtsd` + exact +-1 verify (reg_kind 0: r8, 1: rcx); preserves xmm0 on stack.
 size_t EmitIsqrt64Body(uint8_t* buf, size_t cap, uint8_t reg_kind) noexcept {
     if (!buf || cap < 112u) return 0u;
     uint8_t* p = buf;
@@ -3500,7 +3438,6 @@ size_t EmitIsqrt64Body(uint8_t* buf, size_t cap, uint8_t reg_kind) noexcept {
         *p++ = 0xB8u; *p++ = 0x33u; *p++ = 0xF3u; *p++ = 0x04u; *p++ = 0xB5u;
         *p++ = 0x48u; *p++ = 0x39u; *p++ = 0xC1u;
         *p++ = 0x48u; *p++ = 0x0Fu; *p++ = 0x47u; *p++ = 0xC8u;
-        // lbl_down: mov r9, rcx; imul r9, rcx; cmp r9, r8; jle lbl_up; dec rcx; jmp lbl_down
         uint8_t* lbl_down = p;
         *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC9u;
         *p++ = 0x4Cu; *p++ = 0x0Fu; *p++ = 0xAFu; *p++ = 0xC9u;
@@ -3518,7 +3455,6 @@ size_t EmitIsqrt64Body(uint8_t* buf, size_t cap, uint8_t reg_kind) noexcept {
         *p++ = 0x7Fu; uint8_t* patch_jg_st = p++;
         *p++ = 0x48u; *p++ = 0xFFu; *p++ = 0xC1u;
         *p++ = 0xEBu; *p++ = static_cast<uint8_t>(static_cast<int8_t>(lbl_up - (p + 1)));
-        // lbl_store: mov r8, rcx
         uint8_t* lbl_store = p;
         *patch_jae_st = static_cast<uint8_t>(static_cast<int8_t>(lbl_store - (patch_jae_st + 1)));
         *patch_jg_st  = static_cast<uint8_t>(static_cast<int8_t>(lbl_store - (patch_jg_st + 1)));
@@ -3536,7 +3472,6 @@ size_t EmitIsqrt64Body(uint8_t* buf, size_t cap, uint8_t reg_kind) noexcept {
         *p++ = 0xB8u; *p++ = 0x33u; *p++ = 0xF3u; *p++ = 0x04u; *p++ = 0xB5u;
         *p++ = 0x49u; *p++ = 0x39u; *p++ = 0xC0u;
         *p++ = 0x4Cu; *p++ = 0x0Fu; *p++ = 0x47u; *p++ = 0xC0u;
-        // lbl_down: mov r9, r8; imul r9, r8; cmp r9, rcx; jle lbl_up; dec r8; jmp lbl_down
         uint8_t* lbl_down = p;
         *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xC1u;
         *p++ = 0x4Du; *p++ = 0x0Fu; *p++ = 0xAFu; *p++ = 0xC8u;
@@ -3554,7 +3489,6 @@ size_t EmitIsqrt64Body(uint8_t* buf, size_t cap, uint8_t reg_kind) noexcept {
         *p++ = 0x7Fu; uint8_t* patch_jg_st = p++;
         *p++ = 0x49u; *p++ = 0xFFu; *p++ = 0xC0u;
         *p++ = 0xEBu; *p++ = static_cast<uint8_t>(static_cast<int8_t>(lbl_up - (p + 1)));
-        // lbl_store: mov rcx, r8
         uint8_t* lbl_store = p;
         *patch_jae_st = static_cast<uint8_t>(static_cast<int8_t>(lbl_store - (patch_jae_st + 1)));
         *patch_jg_st  = static_cast<uint8_t>(static_cast<int8_t>(lbl_store - (patch_jg_st + 1)));
@@ -3585,7 +3519,6 @@ bool InstallIsqrt64Stub(uintptr_t site_addr, uintptr_t resume_addr, uint8_t reg_
 }
 
 bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
-    // Scan [fn_base..+0x350] for outer row-loop header (`mov eax,[rbp+0x14]; dec eax; ...; jle`).
     uint8_t fn_buf[0x350]{};
     if (!perf_hook::SafeReadBytes(fn_base, fn_buf, sizeof(fn_buf))) return false;
 
@@ -3618,8 +3551,6 @@ bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
         const size_t exit_off = body_off + static_cast<size_t>(rel);
         if (exit_off >= sizeof(fn_buf)) continue;
 
-        // Verify loop body starts with `mov rax, [rbp + 8]` (stars_arr.data) and references
-        // star hyperlane count (+0x65C), r12 (dist_mat), and r13 (jumps_mat).
         if (fn_buf[body_off] != 0x48u || fn_buf[body_off + 1u] != 0x8Bu ||
             fn_buf[body_off + 2u] != 0x45u || fn_buf[body_off + 3u] != 0x08u) {
             continue;
@@ -3633,8 +3564,8 @@ bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
                 has_edge_cnt = true;
             }
             if (fn_buf[k] == 0x4Cu && fn_buf[k + 1u] == 0x89u) {
-                if (fn_buf[k + 2u] == 0x65u) has_r12_store = true; // mov [rbp+disp8], r12
-                if (fn_buf[k + 2u] == 0x6Du) has_r13_store = true; // mov [rbp+disp8], r13
+                if (fn_buf[k + 2u] == 0x65u) has_r12_store = true;
+                if (fn_buf[k + 2u] == 0x6Du) has_r13_store = true;
             }
         }
         if (!has_edge_cnt || !has_r12_store || !has_r13_store) continue;
@@ -3658,17 +3589,17 @@ bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
     *p++ = 0x41u; *p++ = 0x52u;
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE1u; // mov rcx, r12 (dist_mat*)
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu; // mov rdx, r13 (jumps_mat*)
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xE8u; // mov r8, rbp (stars_arr*)
-    *p++ = 0x48u; *p++ = 0xB8u; // mov rax, HelperHyperlaneAllPairsCsr
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE1u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xEAu;
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xE8u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperHyperlaneAllPairsCsr);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax (returns 1=done, 0=fallback)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
@@ -3676,8 +3607,8 @@ bool InstallHyperlaneAllPairsCsrStub(uintptr_t fn_base) {
     *p++ = 0x41u; *p++ = 0x58u;
     *p++ = 0x5Au;
     *p++ = 0x59u;
-    *p++ = 0x84u; *p++ = 0xC0u; // test al, al
-    *p++ = 0x75u; *p++ = 0x0Au; // jnz +10 (skip 5B displaced orig + 5B fallback jmp)
+    *p++ = 0x84u; *p++ = 0xC0u;
+    *p++ = 0x75u; *p++ = 0x0Au;
     std::memcpy(p, orig, sizeof(orig)); p += sizeof(orig);
     if (!EmitRel32Jmp(p, loop_entry + sizeof(orig))) return false;
     if (!EmitRel32Jmp(p, loop_exit)) return false;
@@ -3739,7 +3670,6 @@ uint8_t __fastcall DetourModReadMember(void* self, void* reader, int32_t token_i
     return g_orig_mod_read_member(self, reader, token_id);
 }
 
-// 4. RobinHood192::Find (0x03516C0) — Fast Unrolled FNV-1a + Prefetch
 const uint8_t** __fastcall DetourRh192Find(const uint8_t* table,
                                           const uint8_t** out_it,
                                           const uint32_t* key_ptr) {
@@ -3750,8 +3680,7 @@ const uint8_t** __fastcall DetourRh192Find(const uint8_t* table,
     return out_it;
 }
 
-// /GR- Trigger devirtualized dispatch + 32KB L1D vtable cache (active when g_script_profiler == 0).
-constexpr uint32_t kVtblCacheSize  = 2048u; // 2048 * 16B = 32 KB (fits in L1D!)
+constexpr uint32_t kVtblCacheSize  = 2048u;
 constexpr uint32_t kVtblCacheMask  = kVtblCacheSize - 1u;
 constexpr uint32_t kVtblMaxProbe   = 24u;
 
@@ -3765,9 +3694,7 @@ enum class TriggerKind : uint8_t {
 };
 
 struct TriggerVtableEntry {
-    // vtbl_rva: 0 = empty, 1 = claiming, >= 2 = (vtbl - g_sim_host_base)
     std::atomic<uint32_t> vtbl_rva{0u};
-    // [25:0]=fn_eval_rva (0=>vtbl[3]), [26]=const_mask, [27]=base_check, [28]=base_wrap, [31:29]=TriggerKind
     uint32_t              eval_rva_flags = 0u;
     uint64_t              const_mask     = 0ULL;
 
@@ -3786,7 +3713,6 @@ static_assert(sizeof(TriggerVtableEntry) == 16u, "TriggerVtableEntry must be 16 
 
 alignas(64) TriggerVtableEntry g_vtbl_cache[kVtblCacheSize];
 
-// Fast 5-pointer inline cache for canonical composite & scope-change vtables
 uintptr_t g_fast_vtbl_and          = 0u;
 uintptr_t g_fast_vtbl_or           = 0u;
 uintptr_t g_fast_vtbl_nor          = 0u;
@@ -3815,10 +3741,10 @@ __forceinline uintptr_t ResolveVtblEvalImpl(uintptr_t vtbl, const TriggerVtableE
 
 __declspec(noinline) const TriggerVtableEntry* AnalyzeVtableSlow(uintptr_t vtbl, uint32_t vtbl_rva, uint32_t base_idx) noexcept {
     const auto* vslots = reinterpret_cast<const uintptr_t*>(vtbl);
-    const uintptr_t fn_v2  = vslots[2];  // EvaluateProfiled
-    const uintptr_t fn_v3  = vslots[3];  // EvaluateImpl
-    const uintptr_t fn_v14 = vslots[14]; // GetSupportedScopesMask (+0x70)
-    const uintptr_t fn_v23 = vslots[23]; // CheckScope (+0xB8)
+    const uintptr_t fn_v2  = vslots[2];
+    const uintptr_t fn_v3  = vslots[3];
+    const uintptr_t fn_v14 = vslots[14];
+    const uintptr_t fn_v23 = vslots[23];
 
     uint64_t mask = 0ULL;
     const bool has_const = (fn_v14 >= 0x10000ULL) &&
@@ -3834,7 +3760,6 @@ __declspec(noinline) const TriggerVtableEntry* AnalyzeVtableSlow(uintptr_t vtbl,
     const bool uses_base_check = (fn_v23 == g_addr_trig_check_scp);
     const bool uses_base_wrap  = (fn_v2 == g_addr_trig_eval_prof);
 
-    // Record canonical scope-agnostic composite & scope-change vtables for zero-hash fast check
     if (uses_base_wrap && uses_base_check && has_const && mask == 0ULL) {
         if (kind == TriggerKind::AndTrig && g_fast_vtbl_and == 0u)                g_fast_vtbl_and      = vtbl;
         else if (kind == TriggerKind::OrTrig && g_fast_vtbl_or == 0u)             g_fast_vtbl_or       = vtbl;
@@ -3919,7 +3844,6 @@ uint8_t FastEvalBaseWithMeta(void* self,
                              uint32_t depth,
                              bool& scope_valid_known) noexcept;
 
-// W^X dual-mapped x86-64 Trigger Micro-JIT: AST flattening, hot leaf inlines, init_svk
 // propagation (r8d: -1 unknown, 1 valid), 2048x4 TLS L1 + 65536x4 global L2 seqlock cache.
 using JitBoolTriggerFn = uint8_t(__fastcall*)(const void* self, const void* scope, int32_t init_svk);
 
@@ -3928,7 +3852,7 @@ constexpr uint32_t kTrigJitSetMask    = kTrigJitSets - 1u;
 constexpr uint32_t kTrigJitWays       = 4u;
 constexpr uint32_t kTrigJitThreshold  = 32u;
 constexpr uint32_t kTrigJitMaxCompile = 131072u;
-constexpr uint8_t  kTrigModeIf        = 3u; // And=0, Nor=1, Or=2, If=3 (fits in 2-bit cnt_mode)
+constexpr uint8_t  kTrigModeIf        = 3u;
 
 __forceinline JitBoolTriggerFn TrigJitNonCompilableSentinel() noexcept {
     return reinterpret_cast<JitBoolTriggerFn>(static_cast<uintptr_t>(1u));
@@ -3970,7 +3894,7 @@ struct StUnwindInfoTrigR15 {
     uint8_t  prolog_sz;
     uint8_t  code_cnt;
     uint8_t  frame_reg;
-    uint16_t codes[6]; // 5 active codes + 1 alignment pad
+    uint16_t codes[6];
 };
 struct StUnwindInfoLeaf {
     uint8_t ver_flags;
@@ -3994,7 +3918,7 @@ FnStRtlDelGft               g_st_rtl_del_gft  = nullptr;
 bool                        g_st_rtl_probed   = false;
 
 constexpr size_t kStJitSlabBytes    = 2u * 1024u * 1024u;
-constexpr size_t kStJitMaxSlabs     = 32u; // Hard 64 MB cap across process lifetime
+constexpr size_t kStJitMaxSlabs     = 32u;
 constexpr DWORD  kStJitMaxFuncsSlab = 16384u;
 
 __forceinline uint16_t MakeStUnwindCode(uint8_t prolog_off, uint8_t op, uint8_t info) noexcept {
@@ -4020,8 +3944,6 @@ StTrigJitSlab* CreateStJitSlabLocked(size_t min_bytes) noexcept {
     }
     const size_t sz = (min_bytes > kStJitSlabBytes) ? ((min_bytes + 65535u) & ~size_t(65535u)) : kStJitSlabBytes;
 
-    // Strictly require true W^X dual mapping (separate RW write view + permanent RX execute view).
-    // Never fall back to VirtualProtect(PAGE_READWRITE) toggling on pages containing live executable triggers!
     eng::mem::WxDualMap reg{};
     if (!eng::mem::AllocWxDualMap(sz, true, reg, true) || !reg.wx_dual || !reg.rx_base || !reg.rw_base) {
         return nullptr;
@@ -4034,7 +3956,6 @@ StTrigJitSlab* CreateStJitSlabLocked(size_t min_bytes) noexcept {
     slab->cap     = reg.size;
     slab->wx_dual = reg.wx_dual;
 
-    // 13-byte prologue matching ENDBR64 (4) + push rbx (1) + push r13 (2) + push r14 (2) + sub rsp, 0x20 (4)
     StUnwindInfoTrig uit{};
     uit.ver_flags = 1u;
     uit.prolog_sz = 13u;
@@ -4051,7 +3972,6 @@ StTrigJitSlab* CreateStJitSlabLocked(size_t min_bytes) noexcept {
     uil.code_cnt  = 0u;
     uil.frame_reg = 0u;
 
-    // 15-byte prologue: ENDBR64 (4) + push rbx (5) + push r13 (7) + push r14 (9) + push r15 (11) + sub rsp, 0x28 (15)
     StUnwindInfoTrigR15 uir{};
     uir.ver_flags = 1u;
     uir.prolog_sz = 15u;
@@ -4135,12 +4055,12 @@ void* CommitStTrigJitCode(const uint8_t* code_bytes, size_t len, bool is_leaf) n
 
 enum class StInlineKind : uint8_t {
     None             = 0,
-    IsCountryType    = 1, // CIsCountryTypeTrigger (0x1B37A60): GetCountry->+0x2EE8 == imm64
-    IsAi             = 2, // CIsAiTrigger (0x1B69960): ((GetCountry->+0x2EF0 >> 11) & 1) == (u8)imm64
-    HasTechnology    = 3, // CHasTechnologyTrigger (0x1B06480): GetCountry tech_idx -> level >= min_level
-    StaticGlobalFlag = 4, // CHasFlagBaseTrigger global (0x1B08450): HelperHasFlagSse2(*slot + off, flag_id)
-    StaticObjFlag    = 5, // CHasFlagBaseTrigger object (0x1B08450): HelperHasFlagSse2(get_flags(scope), flag_id)
-    IsPlanetClass    = 6  // CIsPlanetClassTrigger (0x1B0AA60): static Planet pool +0x148 == expected_pclass
+    IsCountryType    = 1,
+    IsAi             = 2,
+    HasTechnology    = 3,
+    StaticGlobalFlag = 4,
+    StaticObjFlag    = 5,
+    IsPlanetClass    = 6
 };
 
 bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept {
@@ -4149,7 +4069,6 @@ bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept
     uint8_t b[0x500u]{};
     if (!perf_hook::SafeReadBytes(eval_va, b, sizeof(b))) return false;
 
-    // 1. Verify PopGroup scope check (`cmp qword ptr [rdx+8], 0x8000000`) near entry
     bool has_popgrp_cmp = false;
     for (size_t i = 0u; i + 8u <= 0x28u; ++i) {
         if (b[i] == 0x48u && b[i + 1u] == 0x81u && b[i + 2u] == 0x7Au && b[i + 3u] == 0x08u &&
@@ -4160,7 +4079,6 @@ bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept
     }
     if (!has_popgrp_cmp) return false;
 
-    // 2. Locate `cmp byte ptr [rcx+0x218], 0; mov rbx, [rcx+0x220]; jne dyn; cmp dword ptr [rcx+0x214], 0; jne dyn; mov ecx, [rcx+0xE8]`
     uintptr_t dyn_va = 0u;
     uintptr_t sw_va  = 0u;
     for (size_t i = 0x30u; i + 40u <= 0x90u; ++i) {
@@ -4188,8 +4106,6 @@ bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept
     }
     if (!dyn_va || !sw_va) return false;
 
-    // 3. Locate static comparison block after dyn_va:
-    // `mov rcx, rdi; call GetPlanet; test rax, rax; je ...; cmp rbx, [rax+0x128]; sete al`
     uintptr_t sta_va = 0u;
     uintptr_t gp_va  = 0u;
     const size_t dyn_off = static_cast<size_t>(dyn_va - eval_va);
@@ -4210,7 +4126,6 @@ bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept
     }
     if (!sta_va || gp_va < 0x10000ULL) return false;
 
-    // 4. Verify CEventScope::GetPlanet (0x0B04F50) Planet (stype == 2) pool lookup & extract global slots
     uint8_t gp[0x60u]{};
     if (!perf_hook::SafeReadBytes(gp_va, gp, sizeof(gp))) return false;
     if (gp[0x04u] != 0x48u || gp[0x05u] != 0x8Bu || gp[0x06u] != 0x41u || gp[0x07u] != 0x08u ||
@@ -4239,8 +4154,6 @@ bool DecodePlanetClassJitEnv(uintptr_t eval_va, PlanetClassJitEnv& out) noexcept
     return true;
 }
 
-// Evaluates CIsPlanetClassTrigger::Evaluate's token switch; returns true only if `tok`
-// routes straight to `static_target_va`.
 bool IsPlanetClassStaticToken(uint32_t tok) noexcept {
     const auto& env = g_pclass_jit_env;
     if (!env.switch_start_va || !env.dynamic_target_va || !env.static_target_va) return false;
@@ -4250,16 +4163,16 @@ bool IsPlanetClassStaticToken(uint32_t tok) noexcept {
 
     auto eval_jcc = [&](uint8_t cc) noexcept -> bool {
         switch (cc & 0x0Fu) {
-            case 0x2u: return cf;                  // jb
-            case 0x3u: return !cf;                 // jae
-            case 0x4u: return zf;                  // je
-            case 0x5u: return !zf;                 // jne
-            case 0x6u: return cf || zf;            // jbe
-            case 0x7u: return !cf && !zf;          // ja
-            case 0xCu: return sf != of;            // jl
-            case 0xDu: return sf == of;            // jge
-            case 0xEu: return zf || (sf != of);    // jle
-            case 0xFu: return !zf && (sf == of);   // jg
+            case 0x2u: return cf;
+            case 0x3u: return !cf;
+            case 0x4u: return zf;
+            case 0x5u: return !zf;
+            case 0x6u: return cf || zf;
+            case 0x7u: return !cf && !zf;
+            case 0xCu: return sf != of;
+            case 0xDu: return sf == of;
+            case 0xEu: return zf || (sf != of);
+            case 0xFu: return !zf && (sf == of);
             default:   return false;
         }
     };
@@ -4335,8 +4248,8 @@ struct StTrigChildDesc {
     uintptr_t    eval_fn      = 0u;
     uint64_t     scope_mask   = 0ULL;
     uintptr_t    v23_fallback = 0u;
-    uint64_t     imm64_a      = 0ULL; // expected_type / expected_ai / (tech_idx<<32 | min_level) / global_slot_va / get_flags_va
-    uint64_t     imm64_b      = 0ULL; // flag_id / (add_off<<32 | flag_id)
+    uint64_t     imm64_a      = 0ULL;
+    uint64_t     imm64_b      = 0ULL;
     StInlineKind inline_kind  = StInlineKind::None;
     bool         invert       = false;
 };
@@ -4344,47 +4257,44 @@ struct StTrigChildDesc {
 using StX64Buf = ckit::jit::X64Buf;
 
 void EmitInlineGetCountry(StX64Buf& a, const ckit::jit::TriggerJitRuntimeEnv& env) {
-    // Cold 1: slow_get_country (scope_bits != 4)
     const size_t cold_slow_get = a.cold.size();
-    a.CB(0x48u, 0x89u, 0xD9u);                           // mov rcx, rbx
-    a.CB(0x48u, 0xB8u); a.CU64(env.get_country_fn_va);   // mov rax, get_country_fn_va
-    a.CB(0xFFu, 0xD0u);                                  // call rax
+    a.CB(0x48u, 0x89u, 0xD9u);
+    a.CB(0x48u, 0xB8u); a.CU64(env.get_country_fn_va);
+    a.CB(0xFFu, 0xD0u);
     const size_t fix_slow = a.hc_fixups.size();
     a.EmitColdJmpToHot(0u);
 
-    // Cold 2: null_country (pool lookup miss)
     const size_t cold_null_ctry = a.cold.size();
     a.CB(0x48u, 0xB8u); a.CU64(env.null_country_slot_va);
-    a.CB(0x48u, 0x8Bu, 0x00u);                           // mov rax, [rax]
+    a.CB(0x48u, 0x8Bu, 0x00u);
     const size_t fix_null = a.hc_fixups.size();
     a.EmitColdJmpToHot(0u);
 
-    // Hot: verify scope_bits == 4, check cached ptr [rbx+0x1C], then inline CountryPool lookup
-    a.B(0x48u, 0x83u, 0x7Bu, 0x08u, 0x04u);              // cmp qword ptr [rbx + 0x08], 4
-    a.EmitHotJccToCold(0x85u, cold_slow_get);            // jne cold_slow_get
-    a.B(0x48u, 0x8Bu, 0x43u, 0x1Cu);                     // mov rax, [rbx + 0x1C]
+    a.B(0x48u, 0x83u, 0x7Bu, 0x08u, 0x04u);
+    a.EmitHotJccToCold(0x85u, cold_slow_get);
+    a.B(0x48u, 0x8Bu, 0x43u, 0x1Cu);
     a.B(0x48u, 0x85u, 0xC0u);
     a.GuardJccBoundary(6u);
-    a.B(0x0Fu, 0x85u);                                   // jnz rel32 hot_have_country
+    a.B(0x0Fu, 0x85u);
     const size_t jnz_have = a.code.size();
     a.I32(0);
 
     a.B(0x48u, 0xB8u); a.U64(env.country_pool_slot_va);
-    a.B(0x48u, 0x8Bu, 0x00u);                            // mov rax, [rax]
+    a.B(0x48u, 0x8Bu, 0x00u);
     a.B(0x48u, 0x85u, 0xC0u);
-    a.EmitHotJccToCold(0x84u, cold_null_ctry);           // jz cold_null_ctry
-    a.B(0x8Bu, 0x53u, 0x10u);                            // mov edx, [rbx + 0x10]
-    a.B(0x8Bu, 0xCAu);                                   // mov ecx, edx
-    a.B(0x81u, 0xE1u); a.I32(0x00FFFFFF);                // and ecx, 0x00FFFFFF
-    a.B(0x3Bu, 0x48u, 0x20u);                            // cmp ecx, [rax + 0x20]
-    a.EmitHotJccToCold(0x83u, cold_null_ctry);           // jae cold_null_ctry
-    a.B(0x48u, 0x8Bu, 0x40u, 0x18u);                     // mov rax, [rax + 0x18]
-    a.B(0x48u, 0x03u, 0xC9u);                            // add rcx, rcx
-    a.B(0x48u, 0x8Bu, 0x44u, 0xC8u, 0x08u);              // mov rax, [rax + rcx*8 + 8]
+    a.EmitHotJccToCold(0x84u, cold_null_ctry);
+    a.B(0x8Bu, 0x53u, 0x10u);
+    a.B(0x8Bu, 0xCAu);
+    a.B(0x81u, 0xE1u); a.I32(0x00FFFFFF);
+    a.B(0x3Bu, 0x48u, 0x20u);
+    a.EmitHotJccToCold(0x83u, cold_null_ctry);
+    a.B(0x48u, 0x8Bu, 0x40u, 0x18u);
+    a.B(0x48u, 0x03u, 0xC9u);
+    a.B(0x48u, 0x8Bu, 0x44u, 0xC8u, 0x08u);
     a.B(0x48u, 0x85u, 0xC0u);
-    a.EmitHotJccToCold(0x84u, cold_null_ctry);           // jz cold_null_ctry
-    a.B(0x39u, 0x50u, 0x20u);                            // cmp [rax + 0x20], edx
-    a.EmitHotJccToCold(0x85u, cold_null_ctry);           // jne cold_null_ctry
+    a.EmitHotJccToCold(0x84u, cold_null_ctry);
+    a.B(0x39u, 0x50u, 0x20u);
+    a.EmitHotJccToCold(0x85u, cold_null_ctry);
 
     const size_t hot_have = a.code.size();
     a.hc_fixups[fix_slow].target_off = hot_have;
@@ -4405,7 +4315,7 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
 
     StX64Buf a(ckit::jit::NeedsIntelJccErratumPad());
     if (count == 0u) {
-        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // ENDBR64
+        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
         if (default_true) { a.B(0xB8u); a.I32(1); }
         else              { a.B(0x31u, 0xC0u); }
         a.B(0xC3u);
@@ -4420,7 +4330,6 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
                                  g_pclass_jit_env.planet_pool_slot_va != 0u &&
                                  g_pclass_jit_env.null_planet_slot_va != 0u);
 
-    // Resolve accelerated DetourEventScopeIsValid directly (cached once, fallback to host IsValid)
     const uintptr_t detour_iv = GetCachedDetourIsValid();
     const uintptr_t direct_iv = detour_iv ? detour_iv : g_addr_event_scope_isvalid;
 
@@ -4448,39 +4357,36 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
     if (any_cold) a.cold.reserve(static_cast<size_t>(count) * 80u);
 
     if (use_r15_ctry_cse) {
-        // 15-byte prologue matching StUnwindInfoTrigR15 (16-byte stack aligned)
-        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // ENDBR64 (4)
-        a.B(0x53u);                      // push rbx (5)
-        a.B(0x41u, 0x55u);               // push r13 (7)
-        a.B(0x41u, 0x56u);               // push r14 (9)
-        a.B(0x41u, 0x57u);               // push r15 (11)
-        a.B(0x48u, 0x83u, 0xECu, 0x28u); // sub rsp, 0x28 (15)
-        a.B(0x45u, 0x31u, 0xFFu);        // xor r15d, r15d (lazy cached Country* = nullptr)
+        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
+        a.B(0x53u);
+        a.B(0x41u, 0x55u);
+        a.B(0x41u, 0x56u);
+        a.B(0x41u, 0x57u);
+        a.B(0x48u, 0x83u, 0xECu, 0x28u);
+        a.B(0x45u, 0x31u, 0xFFu);
     } else {
-        // 13-byte prologue matching StUnwindInfoTrig (16-byte stack aligned)
-        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // ENDBR64 (4)
-        a.B(0x53u);                      // push rbx (5)
-        a.B(0x41u, 0x55u);               // push r13 (7)
-        a.B(0x41u, 0x56u);               // push r14 (9)
-        a.B(0x48u, 0x83u, 0xECu, 0x20u); // sub rsp, 0x20 (13)
+        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
+        a.B(0x53u);
+        a.B(0x41u, 0x55u);
+        a.B(0x41u, 0x56u);
+        a.B(0x48u, 0x83u, 0xECu, 0x20u);
     }
-    a.B(0x48u, 0x89u, 0xD3u);            // mov rbx, rdx (scope_ctx)
+    a.B(0x48u, 0x89u, 0xD3u);
 
     if (any_scope_mask) {
         a.B(0x45u, 0x31u, 0xEDu);
-        a.B(0x45u, 0x31u, 0xF6u);             // xor r14d, r14d
-        a.B(0x48u, 0x85u, 0xDBu);             // test rbx, rbx
-        a.B(0x74u, 0x07u);                    // jz +7
-        a.B(0x4Cu, 0x8Bu, 0x6Bu, 0x08u);      // mov r13, [rbx + 0x08]
-        a.B(0x45u, 0x89u, 0xC6u);             // mov r14d, r8d (init_svk: -1 unknown, 1 valid)
+        a.B(0x45u, 0x31u, 0xF6u);
+        a.B(0x48u, 0x85u, 0xDBu);
+        a.B(0x74u, 0x07u);
+        a.B(0x4Cu, 0x8Bu, 0x6Bu, 0x08u);
+        a.B(0x45u, 0x89u, 0xC6u);
     } else {
-        a.B(0x45u, 0x89u, 0xC6u);             // mov r14d, r8d (propagate init_svk to nested JIT callees)
+        a.B(0x45u, 0x89u, 0xC6u);
     }
 
     std::vector<size_t> early_disp32s;
     early_disp32s.reserve(count);
 
-    // Lazy r15 Country CSE state: avoids repeating ~70B GetCountry lookup on sibling country leaves!
     bool ctry_guaranteed_cached = false;
     bool ctry_maybe_cached      = false;
     auto emit_get_country_hoisted = [&](const StTrigChildDesc& ch) {
@@ -4489,25 +4395,24 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
             return;
         }
         if (ctry_guaranteed_cached) {
-            a.B(0x4Cu, 0x89u, 0xF8u); // mov rax, r15 (3 bytes, zero branches!)
+            a.B(0x4Cu, 0x89u, 0xF8u);
             return;
         }
         if (!ctry_maybe_cached) {
             EmitInlineGetCountry(a, g_trig_jit_env);
-            a.B(0x49u, 0x89u, 0xC7u); // mov r15, rax
+            a.B(0x49u, 0x89u, 0xC7u);
             if (ch.scope_mask == 0ULL) ctry_guaranteed_cached = true;
             else                       ctry_maybe_cached      = true;
             return;
         }
-        // Earlier country leaf was guarded by scope_mask: check r15 lazily before re-resolving.
-        a.B(0x4Cu, 0x89u, 0xF8u);             // mov rax, r15
-        a.B(0x48u, 0x85u, 0xC0u);             // test rax, rax
+        a.B(0x4Cu, 0x89u, 0xF8u);
+        a.B(0x48u, 0x85u, 0xC0u);
         a.GuardJccBoundary(6u);
-        a.B(0x0Fu, 0x85u);                    // jnz rel32 have_r15
+        a.B(0x0Fu, 0x85u);
         const size_t jnz_r15 = a.code.size();
         a.I32(0);
         EmitInlineGetCountry(a, g_trig_jit_env);
-        a.B(0x49u, 0x89u, 0xC7u);             // mov r15, rax
+        a.B(0x49u, 0x89u, 0xC7u);
         const size_t have_r15 = a.code.size();
         const int32_t rel_r15 = static_cast<int32_t>(
             static_cast<intptr_t>(have_r15) - static_cast<intptr_t>(jnz_r15 + 4u));
@@ -4522,16 +4427,16 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
                 const uint32_t ct_off = g_trig_jit_env.country_type_off
                                             ? g_trig_jit_env.country_type_off
                                             : (0x2EE8u + g_country_hi_delta);
-                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);              // mov rcx, expected_type
-                a.B(0x48u, 0x39u, 0x88u); a.I32(static_cast<int32_t>(ct_off)); // cmp [rax + ct_off], rcx
-                a.B(0x0Fu, 0x94u, 0xC0u);                         // sete al
+                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);
+                a.B(0x48u, 0x39u, 0x88u); a.I32(static_cast<int32_t>(ct_off));
+                a.B(0x0Fu, 0x94u, 0xC0u);
                 break;
             }
             case StInlineKind::IsAi: {
                 emit_get_country_hoisted(c);
                 if (c.imm64_a <= 1ULL) {
-                    a.B(0xF7u, 0x80u); a.I32(static_cast<int32_t>(0x2EF0u + g_country_hi_delta)); a.I32(0x800); // test dword ptr [rax + 0x2EF0 + delta], 0x800
-                    a.B(0x0Fu, (c.imm64_a == 0ULL) ? 0x94u : 0x95u, 0xC0u); // sete/setne al
+                    a.B(0xF7u, 0x80u); a.I32(static_cast<int32_t>(0x2EF0u + g_country_hi_delta)); a.I32(0x800);
+                    a.B(0x0Fu, (c.imm64_a == 0ULL) ? 0x94u : 0x95u, 0xC0u);
                 } else {
                     a.B(0x31u, 0xC0u);
                 }
@@ -4541,90 +4446,87 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
                 emit_get_country_hoisted(c);
                 const int32_t tech_idx  = static_cast<int32_t>(c.imm64_a >> 32u);
                 const int32_t min_level = static_cast<int32_t>(c.imm64_a & 0xFFFFFFFFULL);
-                a.B(0x31u, 0xC9u);                                // xor ecx, ecx
-                a.B(0x81u, 0xB8u); a.I32(0x1AE4); a.I32(tech_idx); // cmp dword ptr [rax+0x1AE4], tech_idx
-                const size_t jle_done = a.EmitJcc8(0x7Eu);        // jle done
-                a.B(0x48u, 0x8Bu, 0x90u); a.I32(0x1AD8);          // mov rdx, [rax+0x1AD8]
-                a.B(0x48u, 0x63u, 0x92u); a.I32(tech_idx * 4);    // movsxd rdx, dword ptr [rdx + tech_idx*4]
-                a.B(0x85u, 0xD2u);                                // test edx, edx
-                const size_t js_done = a.EmitJcc8(0x78u);         // js done
-                a.B(0x48u, 0x8Bu, 0x80u); a.I32(0x1AC0);          // mov rax, [rax+0x1AC0]
-                a.B(0x48u, 0x8Du, 0x14u, 0x92u);                  // lea rdx, [rdx + rdx*4]
-                a.B(0x81u, 0x7Cu, 0xD0u, 0x08u); a.I32(min_level); // cmp dword ptr [rax + rdx*8 + 8], min_level
-                a.B(0x0Fu, 0x9Du, 0xC1u);                         // setge cl
+                a.B(0x31u, 0xC9u);
+                a.B(0x81u, 0xB8u); a.I32(0x1AE4); a.I32(tech_idx);
+                const size_t jle_done = a.EmitJcc8(0x7Eu);
+                a.B(0x48u, 0x8Bu, 0x90u); a.I32(0x1AD8);
+                a.B(0x48u, 0x63u, 0x92u); a.I32(tech_idx * 4);
+                a.B(0x85u, 0xD2u);
+                const size_t js_done = a.EmitJcc8(0x78u);
+                a.B(0x48u, 0x8Bu, 0x80u); a.I32(0x1AC0);
+                a.B(0x48u, 0x8Du, 0x14u, 0x92u);
+                a.B(0x81u, 0x7Cu, 0xD0u, 0x08u); a.I32(min_level);
+                a.B(0x0Fu, 0x9Du, 0xC1u);
                 a.Patch8(jle_done);
                 a.Patch8(js_done);
-                a.B(0x89u, 0xC8u);                                // mov eax, ecx
+                a.B(0x89u, 0xC8u);
                 break;
             }
             case StInlineKind::StaticGlobalFlag: {
                 const uint32_t add_off = static_cast<uint32_t>(c.imm64_b >> 32u);
                 const uint32_t flag_id = static_cast<uint32_t>(c.imm64_b & 0xFFFFULL);
-                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);              // mov rcx, global_slot_va
-                a.B(0x48u, 0x8Bu, 0x09u);                         // mov rcx, [rcx]
-                a.B(0x48u, 0x81u, 0xC1u); a.I32(static_cast<int32_t>(add_off)); // add rcx, add_off
-                a.B(0xBAu); a.I32(static_cast<int32_t>(flag_id)); // mov edx, flag_id
+                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);
+                a.B(0x48u, 0x8Bu, 0x09u);
+                a.B(0x48u, 0x81u, 0xC1u); a.I32(static_cast<int32_t>(add_off));
+                a.B(0xBAu); a.I32(static_cast<int32_t>(flag_id));
                 a.B(0x48u, 0xB8u); a.U64(reinterpret_cast<uintptr_t>(&HelperHasFlagSse2));
-                a.B(0xFFu, 0xD0u);                                // call rax
+                a.B(0xFFu, 0xD0u);
                 break;
             }
             case StInlineKind::StaticObjFlag: {
                 const uint32_t flag_id = static_cast<uint32_t>(c.imm64_b & 0xFFFFULL);
-                a.B(0x48u, 0x89u, 0xD9u);                         // mov rcx, rbx (scope)
-                a.B(0x48u, 0xB8u); a.U64(c.imm64_a);              // mov rax, get_flags_va
-                a.B(0xFFu, 0xD0u);                                // call rax
-                a.B(0x48u, 0x89u, 0xC1u);                         // mov rcx, rax
-                a.B(0xBAu); a.I32(static_cast<int32_t>(flag_id)); // mov edx, flag_id
+                a.B(0x48u, 0x89u, 0xD9u);
+                a.B(0x48u, 0xB8u); a.U64(c.imm64_a);
+                a.B(0xFFu, 0xD0u);
+                a.B(0x48u, 0x89u, 0xC1u);
+                a.B(0xBAu); a.I32(static_cast<int32_t>(flag_id));
                 a.B(0x48u, 0xB8u); a.U64(reinterpret_cast<uintptr_t>(&HelperHasFlagSse2));
-                a.B(0xFFu, 0xD0u);                                // call rax
+                a.B(0xFFu, 0xD0u);
                 break;
             }
             case StInlineKind::IsPlanetClass: {
-                // Cold 1: stype != 2 (PopGroup 0x8000000 / Deposit / etc.) -> call exact v[3] fallback
                 const size_t cold_slow_pc = a.cold.size();
-                a.CB(0x48u, 0xB9u); a.CU64(c.child_ptr);              // mov rcx, child_ptr
-                a.CB(0x48u, 0x89u, 0xDAu);                            // mov rdx, rbx
-                a.CB(0x48u, 0xB8u); a.CU64(c.eval_fn);                // mov rax, eval_fn
-                a.CB(0xFFu, 0xD0u);                                   // call rax
+                a.CB(0x48u, 0xB9u); a.CU64(c.child_ptr);
+                a.CB(0x48u, 0x89u, 0xDAu);
+                a.CB(0x48u, 0xB8u); a.CU64(c.eval_fn);
+                a.CB(0xFFu, 0xD0u);
                 const size_t fix_slow_pc = a.hc_fixups.size();
-                a.EmitColdJmpToHot(0u);                               // jmp hot_pc_done
+                a.EmitColdJmpToHot(0u);
 
-                // Cold 2: pool lookup miss -> load *g_NullPlanet; if null -> 0, else compare [rax+0x148]
                 const size_t cold_null_pl = a.cold.size();
                 a.CB(0x48u, 0xB8u); a.CU64(g_pclass_jit_env.null_planet_slot_va);
-                a.CB(0x48u, 0x8Bu, 0x00u);                            // mov rax, [rax]
+                a.CB(0x48u, 0x8Bu, 0x00u);
                 a.CB(0x48u, 0x85u, 0xC0u);
                 const size_t fix_null_cmp = a.hc_fixups.size();
-                a.EmitColdJccToHot(0x85u, 0u);                        // jnz hot_pc_cmp
+                a.EmitColdJccToHot(0x85u, 0u);
                 a.CB(0x31u, 0xC0u);
                 const size_t fix_null_zero = a.hc_fixups.size();
-                a.EmitColdJmpToHot(0u);                               // jmp hot_pc_done
+                a.EmitColdJmpToHot(0u);
 
-                // Hot: direct Planet (stype == 2) pool lookup + [planet + 0x148] == expected_pclass
-                a.B(0x48u, 0x83u, 0x7Bu, 0x08u, 0x02u);               // cmp qword ptr [rbx + 0x08], 2
-                a.EmitHotJccToCold(0x85u, cold_slow_pc);              // jne cold_slow_pc
+                a.B(0x48u, 0x83u, 0x7Bu, 0x08u, 0x02u);
+                a.EmitHotJccToCold(0x85u, cold_slow_pc);
                 a.B(0x48u, 0xB8u); a.U64(g_pclass_jit_env.planet_pool_slot_va);
-                a.B(0x48u, 0x8Bu, 0x00u);                             // mov rax, [rax]
+                a.B(0x48u, 0x8Bu, 0x00u);
                 a.B(0x48u, 0x85u, 0xC0u);
-                a.EmitHotJccToCold(0x84u, cold_null_pl);              // jz cold_null_pl
-                a.B(0x8Bu, 0x53u, 0x10u);                             // mov edx, [rbx + 0x10]
-                a.B(0x8Bu, 0xCAu);                                    // mov ecx, edx
-                a.B(0x81u, 0xE1u); a.I32(0x00FFFFFF);                 // and ecx, 0x00FFFFFF
-                a.B(0x3Bu, 0x48u, 0x20u);                             // cmp ecx, [rax + 0x20]
-                a.EmitHotJccToCold(0x83u, cold_null_pl);              // jae cold_null_pl
-                a.B(0x48u, 0x8Bu, 0x40u, 0x18u);                      // mov rax, [rax + 0x18]
-                a.B(0x48u, 0x03u, 0xC9u);                             // add rcx, rcx
-                a.B(0x48u, 0x8Bu, 0x44u, 0xC8u, 0x08u);               // mov rax, [rax + rcx*8 + 8]
+                a.EmitHotJccToCold(0x84u, cold_null_pl);
+                a.B(0x8Bu, 0x53u, 0x10u);
+                a.B(0x8Bu, 0xCAu);
+                a.B(0x81u, 0xE1u); a.I32(0x00FFFFFF);
+                a.B(0x3Bu, 0x48u, 0x20u);
+                a.EmitHotJccToCold(0x83u, cold_null_pl);
+                a.B(0x48u, 0x8Bu, 0x40u, 0x18u);
+                a.B(0x48u, 0x03u, 0xC9u);
+                a.B(0x48u, 0x8Bu, 0x44u, 0xC8u, 0x08u);
                 a.B(0x48u, 0x85u, 0xC0u);
-                a.EmitHotJccToCold(0x84u, cold_null_pl);              // jz cold_null_pl
-                a.B(0x39u, 0x50u, 0x18u);                             // cmp [rax + 0x18], edx
-                a.EmitHotJccToCold(0x85u, cold_null_pl);              // jne cold_null_pl
+                a.EmitHotJccToCold(0x84u, cold_null_pl);
+                a.B(0x39u, 0x50u, 0x18u);
+                a.EmitHotJccToCold(0x85u, cold_null_pl);
 
                 const size_t hot_pc_cmp = a.code.size();
                 a.hc_fixups[fix_null_cmp].target_off = hot_pc_cmp;
-                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);                  // mov rcx, expected_pclass
-                a.B(0x48u, 0x39u, 0x88u); a.I32(0x148);               // cmp [rax + 0x148], rcx
-                a.B(0x0Fu, 0x94u, 0xC0u);                             // sete al
+                a.B(0x48u, 0xB9u); a.U64(c.imm64_a);
+                a.B(0x48u, 0x39u, 0x88u); a.I32(0x148);
+                a.B(0x0Fu, 0x94u, 0xC0u);
 
                 const size_t hot_pc_done = a.code.size();
                 a.hc_fixups[fix_slow_pc].target_off   = hot_pc_done;
@@ -4633,11 +4535,11 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
             }
             case StInlineKind::None:
             default: {
-                a.B(0x48u, 0xB9u); a.U64(c.child_ptr);            // mov rcx, child_ptr
-                a.B(0x48u, 0x89u, 0xDAu);                         // mov rdx, rbx
-                a.B(0x45u, 0x89u, 0xF0u);                         // mov r8d, r14d (live svk for nested JIT/bridge)
-                a.B(0x48u, 0xB8u); a.U64(c.eval_fn);              // mov rax, eval_fn
-                a.B(0xFFu, 0xD0u);                                // call rax
+                a.B(0x48u, 0xB9u); a.U64(c.child_ptr);
+                a.B(0x48u, 0x89u, 0xDAu);
+                a.B(0x45u, 0x89u, 0xF0u);
+                a.B(0x48u, 0xB8u); a.U64(c.eval_fn);
+                a.B(0xFFu, 0xD0u);
                 break;
             }
         }
@@ -4649,28 +4551,27 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
 
         if (c.scope_mask != 0ULL) {
             const size_t cold_call_iv = a.cold.size();
-            a.CB(0x48u, 0x89u, 0xD9u);             // mov rcx, rbx
+            a.CB(0x48u, 0x89u, 0xD9u);
             if (direct_iv != 0u) {
-                // Direct call to DetourEventScopeIsValid (or host IsValid fallback), skipping vtable + hook thunk!
                 a.CB(0x48u, 0xB8u); a.CU64(direct_iv);
-                a.CB(0xFFu, 0xD0u);                // call rax
+                a.CB(0xFFu, 0xD0u);
             } else {
-                a.CB(0x48u, 0x8Bu, 0x03u);         // mov rax, [rbx]
-                a.CB(0xFFu, 0x50u, 0x38u);         // call [rax + 0x38]
+                a.CB(0x48u, 0x8Bu, 0x03u);
+                a.CB(0xFFu, 0x50u, 0x38u);
             }
-            a.CB(0x44u, 0x0Fu, 0xB6u, 0xF0u);      // movzx r14d, al
-            a.CB(0x45u, 0x85u, 0xF6u);             // test r14d, r14d
+            a.CB(0x44u, 0x0Fu, 0xB6u, 0xF0u);
+            a.CB(0x45u, 0x85u, 0xF6u);
             const size_t fix_iv_ok = a.hc_fixups.size();
-            a.EmitColdJccToHot(0x85u, 0u);         // jnz hot_scope_ok
+            a.EmitColdJccToHot(0x85u, 0u);
 
             const size_t cold_scope_fail = a.cold.size();
             size_t fix_v23_ok    = SIZE_MAX;
             size_t fix_null_done = SIZE_MAX;
             if (c.v23_fallback != 0u) {
                 a.CB(0x31u, 0xC0u);
-                a.CB(0x48u, 0x85u, 0xDBu);         // test rbx, rbx
+                a.CB(0x48u, 0x85u, 0xDBu);
                 fix_null_done = a.hc_fixups.size();
-                a.EmitColdJccToHot(0x84u, 0u);     // jz hot_eval_done
+                a.EmitColdJccToHot(0x84u, 0u);
                 a.CB(0x48u, 0xB9u); a.CU64(c.child_ptr);
                 a.CB(0x48u, 0x89u, 0xDAu);
                 a.CB(0x48u, 0xB8u); a.CU64(c.v23_fallback);
@@ -4686,10 +4587,10 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
 
             if (c.scope_mask <= 0x7FFFFFFFULL) {
                 a.B(0x49u, 0xF7u, 0xC5u);
-                a.I32(static_cast<int32_t>(c.scope_mask)); // test r13, imm32
+                a.I32(static_cast<int32_t>(c.scope_mask));
             } else {
-                a.B(0x48u, 0xB8u); a.U64(c.scope_mask);    // mov rax, imm64
-                a.B(0x4Cu, 0x85u, 0xE8u);                  // test rax, r13
+                a.B(0x48u, 0xB8u); a.U64(c.scope_mask);
+                a.B(0x4Cu, 0x85u, 0xE8u);
             }
             a.EmitHotJccToCold(0x84u, cold_scope_fail);
             a.B(0x45u, 0x85u, 0xF6u);
@@ -4709,19 +4610,19 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
             emit_child_eval(c);
         }
 
-        a.B(0x84u, 0xC0u);                         // test al, al
+        a.B(0x84u, 0xC0u);
         a.GuardJccBoundary(6u);
-        a.B(0x0Fu, child_skip_nz ? 0x84u : 0x85u); // jz / jnz early_ret
+        a.B(0x0Fu, child_skip_nz ? 0x84u : 0x85u);
         early_disp32s.push_back(a.code.size());
         a.I32(0);
     }
 
     if (default_true) {
-        a.B(0xB8u); a.I32(1);   // mov eax, 1
-        a.B(0xEBu, 0x02u);      // jmp epi
+        a.B(0xB8u); a.I32(1);
+        a.B(0xEBu, 0x02u);
     } else {
         a.B(0x31u, 0xC0u);
-        a.B(0xEBu, 0x05u);      // jmp epi
+        a.B(0xEBu, 0x05u);
     }
 
     const size_t early_off = a.code.size();
@@ -4734,16 +4635,16 @@ JitBoolTriggerFn CompileStellarisBoolTriggerToX64(const StTrigChildDesc* childre
     else              { a.B(0xB8u); a.I32(1); }
 
     if (use_r15_ctry_cse) {
-        a.B(0x48u, 0x83u, 0xC4u, 0x28u); // add rsp, 0x28
-        a.B(0x41u, 0x5Fu);               // pop r15
-        a.B(0x41u, 0x5Eu);               // pop r14
-        a.B(0x41u, 0x5Du);               // pop r13
-        a.B(0x5Bu);                      // pop rbx
+        a.B(0x48u, 0x83u, 0xC4u, 0x28u);
+        a.B(0x41u, 0x5Fu);
+        a.B(0x41u, 0x5Eu);
+        a.B(0x41u, 0x5Du);
+        a.B(0x5Bu);
         a.B(0xC3u);
     } else {
-        a.B(0x48u, 0x83u, 0xC4u, 0x20u); // add rsp, 0x20
-        a.B(0x41u, 0x5Eu);               // pop r14
-        a.B(0x41u, 0x5Du);               // pop r13
+        a.B(0x48u, 0x83u, 0xC4u, 0x20u);
+        a.B(0x41u, 0x5Eu);
+        a.B(0x41u, 0x5Du);
         a.B(0x5Bu);
         a.B(0xC3u);
     }
@@ -4767,24 +4668,22 @@ JitBoolTriggerFn CompileStellarisIfBranchToX64(uintptr_t limit_ptr,
 
     StX64Buf a(ckit::jit::NeedsIntelJccErratumPad());
     a.code.reserve(144u);
-    // 13-byte prologue matching StUnwindInfoTrig
-    a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // ENDBR64 (4)
-    a.B(0x53u);                      // push rbx (5)
-    a.B(0x41u, 0x55u);               // push r13 (7)
-    a.B(0x41u, 0x56u);               // push r14 (9)
-    a.B(0x48u, 0x83u, 0xECu, 0x20u); // sub rsp, 0x20 (13)
-    a.B(0x48u, 0x89u, 0xD3u);        // mov rbx, rdx (scope)
-    a.B(0x45u, 0x89u, 0xC6u);        // mov r14d, r8d (init_svk)
+    a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
+    a.B(0x53u);
+    a.B(0x41u, 0x55u);
+    a.B(0x41u, 0x56u);
+    a.B(0x48u, 0x83u, 0xECu, 0x20u);
+    a.B(0x48u, 0x89u, 0xD3u);
+    a.B(0x45u, 0x89u, 0xC6u);
 
-    // Evaluate limit(limit_ptr, rbx, r14d)
     a.B(0x48u, 0xB9u); a.U64(limit_ptr);
     a.B(0x48u, 0x89u, 0xDAu);
-    a.B(0x45u, 0x89u, 0xF0u);        // mov r8d, r14d
+    a.B(0x45u, 0x89u, 0xF0u);
     a.B(0x48u, 0xB8u); a.U64(limit_fn);
     a.B(0xFFu, 0xD0u);
-    a.B(0x84u, 0xC0u);               // test al, al
+    a.B(0x84u, 0xC0u);
     a.GuardJccBoundary(6u);
-    a.B(0x0Fu, 0x84u);               // jz rel32 do_else
+    a.B(0x0Fu, 0x84u);
     const size_t jz_else = a.code.size();
     a.I32(0);
 
@@ -4793,12 +4692,12 @@ JitBoolTriggerFn CompileStellarisIfBranchToX64(uintptr_t limit_ptr,
     } else {
         a.B(0x48u, 0xB9u); a.U64(then_ptr);
         a.B(0x48u, 0x89u, 0xDAu);
-        a.B(0x45u, 0x89u, 0xF0u);    // mov r8d, r14d
+        a.B(0x45u, 0x89u, 0xF0u);
         a.B(0x48u, 0xB8u); a.U64(then_fn);
         a.B(0xFFu, 0xD0u);
     }
     a.GuardJccBoundary(5u);
-    a.B(0xE9u);                      // jmp rel32 epi
+    a.B(0xE9u);
     const size_t jmp_epi = a.code.size();
     a.I32(0);
 
@@ -4808,11 +4707,11 @@ JitBoolTriggerFn CompileStellarisIfBranchToX64(uintptr_t limit_ptr,
     std::memcpy(a.code.data() + jz_else, &rel_else, 4u);
 
     if (!else_ptr) {
-        a.B(0xB8u); a.I32(1);        // no else -> return true (exact CIfTrigger parity!)
+        a.B(0xB8u); a.I32(1);
     } else {
         a.B(0x48u, 0xB9u); a.U64(else_ptr);
         a.B(0x48u, 0x89u, 0xDAu);
-        a.B(0x45u, 0x89u, 0xF0u);    // mov r8d, r14d
+        a.B(0x45u, 0x89u, 0xF0u);
         a.B(0x48u, 0xB8u); a.U64(else_fn);
         a.B(0xFFu, 0xD0u);
     }
@@ -4834,7 +4733,6 @@ JitBoolTriggerFn CompileStellarisIfBranchToX64(uintptr_t limit_ptr,
 }
 
 // L2 Seqlock Cache (65536 x 4 = 262,144 slots, VirtualAlloc-backed) &
-// 2048 x 4 (8,192 slots, 128KB) Read-Only-Hit TLS L1 + 4096 x 4 Warmup Table
 struct TriggerJitSlot {
     std::atomic<uint32_t>            seq{0u};
     uint32_t                         epoch        = 0u;
@@ -4939,7 +4837,7 @@ struct alignas(64) TriggerJitSet {
 
 // Compact 16B L1 way: 4 ways = 64B (1 cache line per set), NO alignas(64) on TLS/value struct!
 struct TrigJitL1Way {
-    uintptr_t        key_with_mode = 0u; // (trig_ptr & ~3) | (mode & 3)
+    uintptr_t        key_with_mode = 0u;
     JitBoolTriggerFn fn            = nullptr;
 };
 static_assert(sizeof(TrigJitL1Way) == 16u, "TrigJitL1Way must be 16 bytes");
@@ -4950,14 +4848,14 @@ struct TrigJitL1Set {
 static_assert(sizeof(TrigJitL1Set) == 64u, "TrigJitL1Set must be 64 bytes");
 
 struct TrigJitWarmupSet {
-    uint64_t ways[4]{}; // packed (tag56 << 8) | count
+    uint64_t ways[4]{};
 };
 static_assert(sizeof(TrigJitWarmupSet) == 32u, "TrigJitWarmupSet must be 32 bytes");
 
 struct TrigJitL1Tls {
-    static constexpr uint32_t kSets       = 2048u; // 2048 sets x 4 ways = 8,192 entries (128 KB per thread)
+    static constexpr uint32_t kSets       = 2048u;
     static constexpr uint32_t kMask       = kSets - 1u;
-    static constexpr uint32_t kWarmupSets = 4096u; // 4096 sets x 4 ways = 16,384 warmup slots (128 KB)
+    static constexpr uint32_t kWarmupSets = 4096u;
     static constexpr uint32_t kWarmupMask = kWarmupSets - 1u;
     TrigJitL1Set*     sets      = nullptr;
     TrigJitWarmupSet* warmup    = nullptr;
@@ -4996,7 +4894,6 @@ alignas(64) SRWLOCK                     g_trig_jit_lock = SRWLOCK_INIT;
 alignas(64) std::atomic<TriggerJitSet*> g_trig_jit_cache{nullptr};
 thread_local TrigJitL1Tls               t_trig_jit_l1;
 
-// Active compilation stack (guarded exclusively by g_trig_jit_lock) keyed by (ptr, mode_u8)
 struct TrigCompileFrame {
     uintptr_t ptr;
     uint8_t   mode_u8;
@@ -5051,8 +4948,6 @@ void ShutdownStellarisTrigJit(bool process_terminating) noexcept {
     }
 }
 
-// Revalidate L2 JIT entries on session reset: keep immutable startup CTrigger* code,
-// clear freed/mutated entries and NonCompilable sentinels without leaking 2MB slabs.
 void ResetTrigJitForSession() noexcept {
     uint32_t new_ep = g_trig_jit_epoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     if (new_ep == 0u) {
@@ -5109,11 +5004,11 @@ void ResetTrigJitForSession() noexcept {
 }
 
 __forceinline uint32_t TrigJitSetIndex(uintptr_t t_ptr) noexcept {
-    return static_cast<uint32_t>(((static_cast<uint64_t>(t_ptr) >> 4u) * 11400714819323198485ULL) >> 48u); // 65536 sets
+    return static_cast<uint32_t>(((static_cast<uint64_t>(t_ptr) >> 4u) * 11400714819323198485ULL) >> 48u);
 }
 
 __forceinline uint32_t TrigJitL1SetIndex(uintptr_t t_ptr) noexcept {
-    return static_cast<uint32_t>(((static_cast<uint64_t>(t_ptr) >> 4u) * 11400714819323198485ULL) >> 53u); // 2048 sets
+    return static_cast<uint32_t>(((static_cast<uint64_t>(t_ptr) >> 4u) * 11400714819323198485ULL) >> 53u);
 }
 
 __forceinline void StoreTrigJitL1(TrigJitL1Set& set,
@@ -5134,14 +5029,12 @@ __forceinline void StoreTrigJitL1(TrigJitL1Set& set,
         set.ways[0] = {packed_key, fn};
         return;
     }
-    // Move-to-front LRU insert: shift 0..2 -> 1..3 (evicts way 3 or updates matching way 3)
     set.ways[3] = set.ways[2];
     set.ways[2] = set.ways[1];
     set.ways[1] = set.ways[0];
     set.ways[0] = {packed_key, fn};
 }
 
-// Called only while holding g_trig_jit_lock exclusively!
 JitBoolTriggerFn FindInCacheLocked(TriggerJitSet* sets,
                                    uintptr_t t_ptr,
                                    uintptr_t ch_ptr,
@@ -5160,7 +5053,6 @@ JitBoolTriggerFn FindInCacheLocked(TriggerJitSet* sets,
     return nullptr;
 }
 
-// Called only while holding g_trig_jit_lock exclusively!
 void PublishCompiledToCacheLocked(TriggerJitSet* sets,
                                   uintptr_t t_ptr,
                                   uintptr_t ch_ptr,
@@ -5188,7 +5080,6 @@ void PublishCompiledToCacheLocked(TriggerJitSet* sets,
         }
     }
     if (target_w < 0) {
-        // Evict way 3 instead of dropping/poisoning hot triggers
         target_w = static_cast<int32_t>(kTrigJitWays - 1u);
     }
 
@@ -5210,9 +5101,6 @@ uint8_t __fastcall StellarisJitChildEvalBridge(void* child, void* scope, int32_t
     return FastEvalChildVirtual(child, scope, 0u, svk);
 }
 
-// Per-thread lazily allocated CorrelatedProfileRing table (64 slots) used ONLY during
-// pre-JIT warm-up calls (w_cnt < kTrigJitThreshold) to capture real joint condition masks
-// for pure inline predicates, then fed into ScheduleConjunctionWithPurityLattice (SOS DP).
 struct TrigCorrProfSlot {
     uintptr_t                        root_ptr = 0u;
     uint32_t                         epoch    = 0u;
@@ -5240,16 +5128,34 @@ struct TrigCorrProfTls {
 
 thread_local TrigCorrProfTls t_trig_corr_prof;
 
-__forceinline bool IsPureLeafTriggerObj(void* ch) noexcept {
-    if (!ch) return false;
+__forceinline bool IsPureLeafTriggerObj(void* ch, void* scope, bool scope_valid_known) noexcept {
+    if (!ch || !scope) return false;
+    const auto* cb = reinterpret_cast<const uint8_t*>(ch);
+    if (cb[0x08u] != 0u || *reinterpret_cast<const uintptr_t*>(cb + 0x30u) != 0u) return false;
     const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(ch);
     if (vtbl < 0x10000ULL) return false;
+    const TriggerVtableEntry* meta = LookupOrAnalyzeVtable(vtbl);
+    if (!meta || !meta->UsesBaseWrap() || !meta->UsesBaseCheck() || !meta->HasConstMask()) return false;
+    if (meta->const_mask != 0ULL) {
+        if (!scope_valid_known) return false;
+        const uint64_t scope_bits = *reinterpret_cast<const uint64_t*>(
+            reinterpret_cast<const uint8_t*>(scope) + 0x08u);
+        if ((scope_bits & meta->const_mask) == 0ULL) return false;
+    }
     const uintptr_t eval_fn = *reinterpret_cast<const uintptr_t*>(vtbl + 0x18u);
-    return (g_trig_jit_env.is_country_type_v3_va != 0u && eval_fn == g_trig_jit_env.is_country_type_v3_va) ||
-           (g_addr_is_ai_trig != 0u && eval_fn == g_addr_is_ai_trig) ||
-           (g_addr_has_tech_trig != 0u && eval_fn == g_addr_has_tech_trig) ||
-           (g_addr_has_flag_base_eval != 0u && eval_fn == g_addr_has_flag_base_eval) ||
-           (g_pclass_jit_env.eval_v3_va != 0u && eval_fn == g_pclass_jit_env.eval_v3_va);
+    if ((g_trig_jit_env.is_country_type_v3_va != 0u && eval_fn == g_trig_jit_env.is_country_type_v3_va) ||
+        (g_addr_is_ai_trig != 0u && eval_fn == g_addr_is_ai_trig) ||
+        (g_addr_has_tech_trig != 0u && eval_fn == g_addr_has_tech_trig)) {
+        return true;
+    }
+    if (g_addr_has_flag_base_eval != 0u && eval_fn == g_addr_has_flag_base_eval) {
+        return *reinterpret_cast<const uint64_t*>(cb + 0x248u) == 0ULL;
+    }
+    if (g_pclass_jit_env.eval_v3_va != 0u && eval_fn == g_pclass_jit_env.eval_v3_va) {
+        return cb[0x218u] == 0u && *reinterpret_cast<const int32_t*>(cb + 0x214u) == 0 &&
+               IsPlanetClassStaticToken(*reinterpret_cast<const uint32_t*>(cb + 0xE8u));
+    }
+    return false;
 }
 
 __forceinline uint32_t TrigCorrSlotIndex(uintptr_t root_ptr, uint8_t mode_u8) noexcept {
@@ -5268,7 +5174,7 @@ __declspec(noinline) uint8_t FastEvalWarmupProfiled(uint8_t* self,
     const bool is_and = (mode_u8 == static_cast<uint8_t>(ckit::jit::TrigBoolMode::And));
     const bool is_or  = (mode_u8 == static_cast<uint8_t>(ckit::jit::TrigBoolMode::Or));
 
-    uint64_t cont_mask = 0ULL; // bit i = 1 iff child i did NOT short-circuit
+    uint64_t cont_mask = 0ULL;
     bool short_circuited = false;
     uint8_t final_res = is_or ? 0u : 1u;
 
@@ -5282,8 +5188,7 @@ __declspec(noinline) uint8_t FastEvalWarmupProfiled(uint8_t* self,
                 short_circuited = true;
                 final_res = is_or ? 1u : 0u;
             }
-        } else if (IsPureLeafTriggerObj(children[i])) {
-            // Unbiased shadow probe on proven-pure read-only leaf ONLY (zero side effects, zero OOS risk)
+        } else if (IsPureLeafTriggerObj(children[i], scope, scope_valid_known)) {
             const uint8_t ev = FastEvalChildVirtual(children[i], scope, depth + 1u, scope_valid_known);
             const bool cont = is_and ? (ev != 0u) : (ev == 0u);
             if (cont) cont_mask |= (1ULL << static_cast<uint32_t>(i));
@@ -5345,12 +5250,10 @@ void ClassifyLeafInlineDesc(void* cur, uintptr_t vtbl, StTrigChildDesc& desc) no
     }
     if (g_addr_has_flag_base_eval != 0u && desc.eval_fn == g_addr_has_flag_base_eval &&
         *reinterpret_cast<const uint64_t*>(cb + 0x248u) == 0ULL) {
-        // Static flag trigger (no dynamic @root interpolation): decode v[31] (+0xF8)
         const uintptr_t v31 = *reinterpret_cast<const uintptr_t*>(vtbl + 0xF8u);
         uint8_t fbytes[16]{};
         if (v31 >= 0x10000ULL && perf_hook::SafeReadBytes(v31, fbytes, sizeof(fbytes))) {
             const uint16_t flag_id = *reinterpret_cast<const uint16_t*>(cb + 0x220u);
-            // Global flag: 48 8B 05 <disp32> 48 05 <imm32> C3 (mov rax,[rip+d]; add rax,imm32; ret)
             if (fbytes[0] == 0x48u && fbytes[1] == 0x8Bu && fbytes[2] == 0x05u &&
                 fbytes[7] == 0x48u && fbytes[8] == 0x05u && fbytes[13] == 0xC3u) {
                 int32_t disp32 = 0;
@@ -5362,7 +5265,6 @@ void ClassifyLeafInlineDesc(void* cur, uintptr_t vtbl, StTrigChildDesc& desc) no
                 desc.imm64_b     = (static_cast<uint64_t>(add_off) << 32u) | static_cast<uint64_t>(flag_id);
                 return;
             }
-            // Object flag: 48 8B CA E9 <rel32> (mov rcx, rdx; jmp CEventScope::GetFlags)
             if (fbytes[0] == 0x48u && fbytes[1] == 0x8Bu && fbytes[2] == 0xCAu && fbytes[3] == 0xE9u) {
                 int32_t rel32 = 0;
                 std::memcpy(&rel32, fbytes + 4u, 4u);
@@ -5404,7 +5306,6 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
         uintptr_t vtbl = 0u;
         const TriggerVtableEntry* meta = nullptr;
 
-        // S-FOLD v1: unwrap scope-agnostic CScriptedTrigger (=yes/=no) & 1-child composite chains!
         for (uint32_t hop = 0u; hop < 8u; ++hop) {
             vtbl = *reinterpret_cast<const uintptr_t*>(cur);
             meta = LookupOrAnalyzeVtable(vtbl);
@@ -5441,7 +5342,6 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
             break;
         }
 
-        // S-FOLD v1 + De Morgan: recursively flatten nested AND/NOR/OR trees (including multi-child NOR inside AND!)
         if (meta && meta->UsesBaseWrap() && meta->UsesBaseCheck() &&
             meta->HasConstMask() && meta->const_mask == 0ULL && recurse_depth < 6u) {
             auto* cb = reinterpret_cast<uint8_t*>(cur);
@@ -5456,28 +5356,24 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
                     do_flatten       = true;
                     sub_flatten_mode = ckit::jit::TrigBoolMode::And;
                 } else if (!cur_invert && mk == TriggerKind::NorTrig) {
-                    // De Morgan: AND(..., NOR(c0, c1, ...)) == AND(..., !c0, !c1, ...)
                     do_flatten       = true;
                     flip_sub         = true;
                     sub_flatten_mode = ckit::jit::TrigBoolMode::Nor;
                 } else if (cur_invert && mk == TriggerKind::OrTrig) {
-                    // De Morgan: AND(..., !OR(c0, c1, ...)) == AND(..., !c0, !c1, ...)
                     do_flatten       = true;
                     flip_sub         = true;
                     sub_flatten_mode = ckit::jit::TrigBoolMode::Or;
                 }
-            } else { // Or or Nor
+            } else {
                 if (!cur_invert && mk == TriggerKind::OrTrig) {
                     do_flatten       = true;
                     sub_flatten_mode = parent_mode;
                 } else if (cur_invert && mk == TriggerKind::AndTrig &&
                            cb[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(cb + 0x30u) == 0u) {
-                    // De Morgan: OR/NOR(..., !AND(c0, c1, ...)) == OR/NOR(..., !c0, !c1, ...)
                     do_flatten       = true;
                     flip_sub         = true;
                     sub_flatten_mode = ckit::jit::TrigBoolMode::And;
                 } else if (cur_invert && mk == TriggerKind::NorTrig) {
-                    // De Morgan: OR/NOR(..., !NOR(c0, c1, ...)) == OR/NOR(..., c0, c1, ...)
                     do_flatten       = true;
                     sub_flatten_mode = ckit::jit::TrigBoolMode::Or;
                 }
@@ -5538,7 +5434,6 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
                             sub_jit = cached;
                         } else if (cached == nullptr && sub_fp != 0ULL && recurse_depth < 4u &&
                                    g_trig_jit_count.load(std::memory_order_relaxed) < kTrigJitMaxCompile) {
-                            // Eagerly compile sub-composite under a hot parent (eliminates permanent bridge!)
                             sub_jit = CompileCompositeTriggerJit(sets, cb, sub_mode, recurse_depth + 1u);
                         }
                     }
@@ -5585,7 +5480,6 @@ bool CollectFlattenedChildren(TriggerJitSet* sets,
         } else if (meta && meta->UsesBaseWrap()) {
             desc.eval_fn = reinterpret_cast<uintptr_t>(&StellarisJitChildEvalBridge);
         } else {
-            // Direct dispatch for custom v[2] triggers (e.g. CScopeChangeTrigger -> DetourScopeChangeEval)
             desc.eval_fn = *reinterpret_cast<const uintptr_t*>(vtbl + 0x10u);
         }
 
@@ -5684,12 +5578,14 @@ JitBoolTriggerFn CompileIfTriggerJit(TriggerJitSet* sets,
         }
     }
     if (!then_always_true && !then_fn) {
-        then_fn = reinterpret_cast<JitBoolTriggerFn>(g_orig_and_trig_eval);
+        const FnTrigEval fallback_and = g_orig_and_trig_eval
+            ? g_orig_and_trig_eval
+            : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+        then_fn = reinterpret_cast<JitBoolTriggerFn>(fallback_and);
     }
 
     JitBoolTriggerFn fn = nullptr;
     if (limit_always_true) {
-        // Empty limit CAndTrigger is unconditionally true -> CIfTrigger simplifies directly to `then`!
         if (then_always_true) {
             fn = CompileStellarisBoolTriggerToX64(nullptr, 0u, ckit::jit::TrigBoolMode::And);
         } else {
@@ -5760,15 +5656,11 @@ JitBoolTriggerFn CompileCompositeTriggerJit(TriggerJitSet* sets,
     if (!collected) {
         return nullptr;
     }
-    // For 1-child composites, only compile if the single child is directly compilable (not a bridge bounce)
     if (count == 1 && descs.size() == 1u &&
         descs[0].inline_kind == StInlineKind::None &&
         descs[0].eval_fn == reinterpret_cast<uintptr_t>(&StellarisJitChildEvalBridge)) {
         return nullptr;
     }
-    // Purity-Lattice Partial-Order Reordering (Book 23 Sec 3.2):
-    // All 6 inline read-only leaf kinds are statically P0_StrictPure; any opaque virtual call (None)
-    // is a hard P2_TempWriteBarrier so side-effecting / temp-scope-writing triggers are NEVER crossed.
     if (descs.size() >= 2u && descs.size() <= 64u) {
         const uint32_t n = static_cast<uint32_t>(descs.size());
         algo_core::PredicatePurity purity[64]{};
@@ -5790,7 +5682,6 @@ JitBoolTriggerFn CompileCompositeTriggerJit(TriggerJitSet* sets,
         if (has_pure_pair) {
             uint64_t prof_samples[algo_core::CorrelatedProfileRing::kRingSize]{};
             uint32_t prof_count = 0u;
-            // Use real warm-up joint probability samples when child indices match 1:1 (no nested flattening)
             if (recurse_depth == 0u && n == static_cast<uint32_t>(count) && n <= 12u) {
                 if (TrigCorrProfSlot* tbl = t_trig_corr_prof.slots) {
                     const TrigCorrProfSlot& sl = tbl[TrigCorrSlotIndex(t_ptr, mode_u8)];
@@ -5800,9 +5691,20 @@ JitBoolTriggerFn CompileCompositeTriggerJit(TriggerJitSet* sets,
                     }
                 }
             }
+            uint64_t prereq_masks[64]{};
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint64_t sm_i = descs[i].scope_mask;
+                if (sm_i == 0ULL) continue;
+                for (uint32_t j = 0u; j < i; ++j) {
+                    const uint64_t sm_j = descs[j].scope_mask;
+                    if (sm_j == 0ULL || (sm_j & ~sm_i) != 0ULL) {
+                        prereq_masks[i] |= (1ULL << j);
+                    }
+                }
+            }
             uint32_t order[64]{};
             if (algo_core::ScheduleConjunctionWithPurityLattice(
-                    n, purity, nullptr,
+                    n, purity, prereq_masks,
                     prof_count > 0u ? prof_samples : nullptr,
                     prof_count, weights, order, 4u)) {
                 bool changed = false;
@@ -5857,7 +5759,6 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     const uint32_t  l1_idx     = TrigJitL1SetIndex(t_ptr);
     auto& l1_set = l1.sets[l1_idx];
 
-    // 1. Global 65536x4 (262,144-slot) Fibonacci L2 seqlock cache (acquire fences on BOTH sides!)
     auto& set = l2_sets[l2_idx];
     for (uint32_t w = 0u; w < kTrigJitWays; ++w) {
         const auto& slot = set.ways[w];
@@ -5890,14 +5791,11 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
         }
     }
 
-    // 2. Lock-free fast-reject ONLY when global compile cap is reached (never poison on full L2 set!)
     if (g_trig_jit_count.load(std::memory_order_relaxed) >= kTrigJitMaxCompile) {
         StoreTrigJitL1(l1_set, packed_key, TrigJitNonCompilableSentinel());
         return nullptr;
     }
 
-    // 3. 4-way (4096 x 4 = 16,384 slots) lock-free TLS warmup table (kills 1-way eviction starvation!)
-    // Packed 64-bit entry: (tag56 << 8) | count
     const uint64_t tag56 = ((static_cast<uint64_t>(t_ptr) >> 3u) & 0x003FFFFFFFFFFFFFULL) |
                            (static_cast<uint64_t>(mode_u8 & 3u) << 54u);
     auto& wset = l1.warmup[l2_idx & TrigJitL1Tls::kWarmupMask];
@@ -5933,7 +5831,6 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
         return nullptr;
     }
 
-    // 4. Compile under TryAcquireSRWLockExclusive (zero worker spin!)
     if (!TryAcquireSRWLockExclusive(&g_trig_jit_lock)) {
         const uint32_t backoff = (kTrigJitThreshold > 2u) ? (kTrigJitThreshold - 2u) : 1u;
         wset.ways[hit_w] = (tag56 << 8u) | static_cast<uint64_t>(backoff);
@@ -5971,7 +5868,6 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
             }
         }
         if (l2_victim < 0) {
-            // Evict way 3 instead of poisoning hot triggers on a full L2 set!
             l2_victim = static_cast<int32_t>(kTrigJitWays - 1u);
         }
         compiled = (mode_u8 == kTrigModeIf)
@@ -5993,7 +5889,6 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     }
     ReleaseSRWLockExclusive(&g_trig_jit_lock);
 
-    // Clear warmup slot once compiled or marked non-compilable so other triggers can use it
     wset.ways[hit_w] = 0ULL;
 
     if (compiled) {
@@ -6006,7 +5901,6 @@ __declspec(noinline) JitBoolTriggerFn ResolveCompositeJitMissCold(uint8_t* self,
     return nullptr;
 }
 
-// Pure-leaf read-only L1 lookup (zero writes on hit keeps cache lines clean & enables tail-jump!)
 __forceinline JitBoolTriggerFn LookupCompositeJitL1Only(uint8_t* self, uint8_t mode_u8) noexcept {
     const uint32_t epoch = g_trig_jit_epoch.load(std::memory_order_relaxed);
     const auto& l1 = t_trig_jit_l1;
@@ -6156,7 +6050,10 @@ __declspec(noinline) uint8_t FastEvalIfSlow(uint8_t* self, void* scope, int32_t 
         if (self[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(self + 0x30u) == 0u) {
             return FastEvalAnd(self, scope, depth + 1u, scope_valid_known);
         }
-        return g_orig_and_trig_eval(self, scope);
+        const FnTrigEval fn_and = g_orig_and_trig_eval
+            ? g_orig_and_trig_eval
+            : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+        return fn_and ? fn_and(self, scope) : 0u;
     }
     void* else_ptr = *reinterpret_cast<void* const*>(self + 0x180u);
     if (!else_ptr) return 1u;
@@ -6215,8 +6112,6 @@ __declspec(noinline) uint8_t FastEvalNorDirectSlow(uint8_t* sb, void* scope, int
     return FastEvalNorBody(sb, scope, count, 0u, svk);
 }
 
-// CMeanTimeToHappen::EvaluateModifierNode (0x03D6CF0) & Evaluate (0x003D7FC0):
-// CAndTrigger fast-path + per-MTTH last_non_mul_idx zero short-circuit.
 constexpr uint32_t kMtthTailSlots = 2048u;
 constexpr uint32_t kMtthTailMask  = kMtthTailSlots - 1u;
 
@@ -6256,8 +6151,6 @@ __declspec(noinline) int32_t LookupOrComputeMtthLastNonMul(const uint8_t* self,
         }
     }
 
-    // Compute exact smallest index k in [0, cnt] such that every node j in [k, cnt-1]
-    // is either disabled (node[0x4E4] == 2) or standard multiply (op == 3, 0 * x == 0).
     int32_t last_non_mul = cnt;
     for (int32_t j = cnt - 1; j >= 0; --j) {
         const uint8_t* node = cur[j];
@@ -6293,7 +6186,6 @@ __forceinline uint8_t EvalMtthNodeInline(uint8_t* self, int64_t* acc, void* scop
     uint8_t* trig = self + 0x38u;
     const uintptr_t tvtbl = *reinterpret_cast<const uintptr_t*>(trig);
     if (g_fast_vtbl_and != 0u && tvtbl == g_fast_vtbl_and) [[likely]] {
-        // Single-pointer fast path for embedded CAndTrigger (~99% of MTTH nodes!)
         if (trig[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(trig + 0x30u) == 0u) {
             if (*reinterpret_cast<const int32_t*>(trig + 0x8Cu) > 0) {
                 if (!FastEvalAnd(trig, scope, 0u, scope_valid_known)) {
@@ -6301,7 +6193,10 @@ __forceinline uint8_t EvalMtthNodeInline(uint8_t* self, int64_t* acc, void* scop
                 }
             }
         } else {
-            if (!g_orig_and_trig_eval(trig, scope)) {
+            const FnTrigEval fn_and = g_orig_and_trig_eval
+                ? g_orig_and_trig_eval
+                : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+            if (!fn_and || !fn_and(trig, scope)) {
                 return 0u;
             }
         }
@@ -6312,7 +6207,6 @@ __forceinline uint8_t EvalMtthNodeInline(uint8_t* self, int64_t* acc, void* scop
                 tmeta->Kind() == TriggerKind::AndTrig &&
                 trig[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(trig + 0x30u) == 0u &&
                 *reinterpret_cast<const int32_t*>(trig + 0x8Cu) <= 0) {
-                // S-FOLD v2: unconditionally true empty CAndTrigger -> elide entire call!
             } else {
                 if (!FastEvalBaseWithMeta(trig, scope, tvtbl, tmeta, 0u, scope_valid_known)) {
                     return 0u;
@@ -6329,7 +6223,6 @@ __forceinline uint8_t EvalMtthNodeInline(uint8_t* self, int64_t* acc, void* scop
     const uint8_t* sv = self + 0x110u;
     int64_t val = 0LL;
     if (*reinterpret_cast<const uint64_t*>(sv + 0x3B8u) == 0ULL) {
-        // S-FOLD v2: constant CScriptValue -> skip 2,221B EvalScriptValue call frame!
         val = *reinterpret_cast<const int64_t*>(sv + 0x3C8u);
     } else {
         g_fn_mtth_eval_sv(sv, &val, scope);
@@ -6366,7 +6259,7 @@ int64_t* __fastcall DetourMtthEvalList(const uint8_t* self, int64_t* out_val, vo
         return g_orig_mtth_eval_list(self, out_val, scope);
     }
     bool svk = false;
-    int32_t last_non_mul = -1; // lazily resolved only if *out_val == 0LL
+    int32_t last_non_mul = -1;
     uint8_t* const* cur = *reinterpret_cast<uint8_t* const* const*>(self + 0x20u);
     for (int32_t i = 0; i < cnt; ++i) {
         if (*out_val == 0LL) {
@@ -6374,7 +6267,7 @@ int64_t* __fastcall DetourMtthEvalList(const uint8_t* self, int64_t* out_val, vo
                 last_non_mul = LookupOrComputeMtthLastNonMul(self, cur, cnt);
             }
             if (i >= last_non_mul) {
-                break; // All remaining nodes are pure multiply (op == 3) or disabled: 0 * x == 0!
+                break;
             }
         }
         if (i + 2 < cnt) {
@@ -6394,14 +6287,12 @@ int64_t* __fastcall DetourMtthEvalList(const uint8_t* self, int64_t* out_val, vo
     return out_val;
 }
 
-// Base CTrigger::EvaluateProfiled (0x03DBBC0) with resolved metadata; never dispatches back to v[2].
 uint8_t FastEvalBaseWithMeta(void* self,
                              void* scope,
                              uintptr_t vtbl,
                              const TriggerVtableEntry* meta,
                              uint32_t depth,
                              bool& scope_valid_known) noexcept {
-    // Inline CTrigger::CheckScope (0x03DC300) when v[14] is a compile-time constant mask!
     if (meta->UsesBaseCheck() && meta->HasConstMask()) {
         if (meta->const_mask != 0ULL) {
             const uint64_t scope_bits = *reinterpret_cast<const uint64_t*>(
@@ -6437,7 +6328,12 @@ uint8_t FastEvalBaseWithMeta(void* self,
             if (sb[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(sb + 0x30u) == 0u) {
                 return FastEvalAnd(sb, scope, depth, scope_valid_known);
             }
-            return g_orig_and_trig_eval(self, scope);
+            {
+                const FnTrigEval fn_and = g_orig_and_trig_eval
+                    ? g_orig_and_trig_eval
+                    : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+                return fn_and ? fn_and(self, scope) : 0u;
+            }
         case TriggerKind::OrTrig:
             return FastEvalOr(sb, scope, depth, scope_valid_known);
         case TriggerKind::NorTrig:
@@ -6462,7 +6358,6 @@ uint8_t FastEvalBaseWithMeta(void* self,
     }
 }
 
-// Executes virtual child->v[2](child, scope): 5-pointer composite/scope-change fast check before vtable cache hash!
 uint8_t FastEvalChildVirtual(void* self, void* scope, uint32_t depth, bool& scope_valid_known) noexcept {
     if (!self || !scope) return 0u;
     const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(self);
@@ -6472,7 +6367,10 @@ uint8_t FastEvalChildVirtual(void* self, void* scope, uint32_t depth, bool& scop
             if (sb[0x08u] == 0u && *reinterpret_cast<const uintptr_t*>(sb + 0x30u) == 0u) {
                 return FastEvalAnd(sb, scope, depth, scope_valid_known);
             }
-            return g_orig_and_trig_eval(self, scope);
+            const FnTrigEval fn_and = g_orig_and_trig_eval
+                ? g_orig_and_trig_eval
+                : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+            return fn_and ? fn_and(self, scope) : 0u;
         }
         if (vtbl == g_fast_vtbl_scope_change && g_fast_vtbl_scope_change != 0u) {
             return reinterpret_cast<FnTrigEval>(g_addr_scope_change_eval)(self, scope);
@@ -6524,7 +6422,10 @@ uint8_t __fastcall DetourTrigEvalProfiled(void* self, void* scope) {
             }
             return FastEvalAndDirectSlow(sb, scope, count, false);
         }
-        return g_orig_and_trig_eval(self, scope);
+        const FnTrigEval fn_and = g_orig_and_trig_eval
+            ? g_orig_and_trig_eval
+            : reinterpret_cast<FnTrigEval>(g_addr_and_trig_eval);
+        return fn_and ? fn_and(self, scope) : 0u;
     }
     const TriggerVtableEntry* meta = LookupOrAnalyzeVtable(vtbl);
     if (!meta) {
@@ -6628,7 +6529,7 @@ __declspec(noinline) int32_t FindInt32KeySimdAvx2(const int32_t* keys, int32_t c
     return -1;
 }
 
-} // namespace
+}
 
 int32_t FindInt32KeySimd(const int32_t* keys, int32_t count, int32_t target) noexcept {
     if (!keys || count <= 0) return -1;
@@ -6826,7 +6727,7 @@ int32_t EconMod1e5CalcSimd(int32_t base_int,
     const int64_t sum = prod + val_b;
     int64_t q = Div100000Trunc(sum);
     if (sum - q * 100000LL != 0LL && sum < 0LL) {
-        --q; // exact match to `shr r8, 0x3f; sub rdx, r8` (floor toward -inf!)
+        --q;
     }
     return static_cast<int32_t>(q);
 }
@@ -6896,7 +6797,6 @@ const uint8_t* RobinHood192FindFast(const uint8_t* buckets,
         return buckets + end_idx * 0xC0LL;
     }
 
-    // Exact 4-byte FNV-1a (little-endian bytes of uint32_t key)
     uint32_t h = (0x811C9DC5u ^ (key & 0xFFu)) * 0x01000193u;
     h = (h ^ ((key >> 8u)  & 0xFFu)) * 0x01000193u;
     h = (h ^ ((key >> 16u) & 0xFFu)) * 0x01000193u;
@@ -6921,33 +6821,28 @@ const uint8_t* RobinHood192FindFast(const uint8_t* buckets,
 
 bool TryDecodeConstMaskLeaf(const uint8_t* code, size_t max_len, uint64_t& out_mask) noexcept {
     if (!code || max_len < 3u) return false;
-    // Pattern 1: `xor eax, eax; ret` (33 C0 C3 or 31 C0 C3)
     if ((code[0] == 0x33u || code[0] == 0x31u) && code[1] == 0xC0u && code[2] == 0xC3u) {
         out_mask = 0ULL;
         return true;
     }
-    // Pattern 2: `mov eax, imm32; ret` (B8 <imm32> C3)
     if (max_len >= 6u && code[0] == 0xB8u && code[5] == 0xC3u) {
         uint32_t v = 0u;
         std::memcpy(&v, code + 1u, 4u);
         out_mask = static_cast<uint64_t>(v);
         return true;
     }
-    // Pattern 3: `mov rax, imm64; ret` (48 B8 <imm64> C3)
     if (max_len >= 11u && code[0] == 0x48u && code[1] == 0xB8u && code[10] == 0xC3u) {
         uint64_t v = 0ULL;
         std::memcpy(&v, code + 2u, 8u);
         out_mask = v;
         return true;
     }
-    // Pattern 4: `mov rax, signext imm32; ret` (48 C7 C0 <imm32> C3)
     if (max_len >= 8u && code[0] == 0x48u && code[1] == 0xC7u && code[2] == 0xC0u && code[7] == 0xC3u) {
         int32_t v = 0;
         std::memcpy(&v, code + 3u, 4u);
         out_mask = static_cast<uint64_t>(static_cast<int64_t>(v));
         return true;
     }
-    // Pattern 5: `or rax, -1; ret` (48 83 C8 FF C3)
     if (max_len >= 5u && code[0] == 0x48u && code[1] == 0x83u && code[2] == 0xC8u && code[3] == 0xFFu && code[4] == 0xC3u) {
         out_mask = ~0ULL;
         return true;
@@ -6983,7 +6878,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             if (us > 10.0 && t1 > t0) {
                 const uint64_t pu = static_cast<uint64_t>(static_cast<double>(t1 - t0) / us);
                 g_parfor_tsc_per_us = std::clamp<uint64_t>(pu, 1000ULL, 10000ULL);
-                g_hl_cache_ttl_tsc  = g_parfor_tsc_per_us * 50000ULL; // 50 ms
+                g_hl_cache_ttl_tsc  = g_parfor_tsc_per_us * 50000ULL;
             }
         }
     }
@@ -7010,7 +6905,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
 
     bool any_ok = false;
 
-    // 1. Dead-store QPC bypass: replace verified 6B `FF 15 <disp32>` with `mov eax, 1; nop` (returns BOOL TRUE)
     if (cfg.qpc_dead_store_bypass && s.dead_qpc_count > 0u) {
         static constexpr uint8_t kMovEax1Nop[6] = {0xB8u, 0x01u, 0x00u, 0x00u, 0x00u, 0x90u};
         uint32_t patched = 0u;
@@ -7031,7 +6925,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (patched > 0u) any_ok = true;
     }
 
-    // 2. CModifier::GetValue (0x02D3F00) + CEconomicCategory::TryGetTriggeredModifier (0x0464440)
     if (cfg.modifier_getvalue_simd && s.rva_modifier_get_value && s.near_modifier_get_value >= 5u && g_mod_def_db_slot) {
         const uintptr_t addr = host_base + s.rva_modifier_get_value;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
@@ -7056,7 +6949,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 3. 1e5 Fixed-Point Economic Modifier Calc Single-Pass Dual-Key SSE2
     if (cfg.econ_mod_1e5_simd && s.rva_econ_mod_1e5 && s.near_econ_mod_1e5 >= 5u &&
         g_mod_def_db_slot && s.off_econ_min_val && s.off_econ_flag_a && s.off_econ_flag_b) {
         const uintptr_t addr = host_base + s.rva_econ_mod_1e5;
@@ -7071,7 +6963,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 4. pdxmodifier.inl O(1) ModDefDB Hit+Miss Hash Index (mid-function W^X stub; prologue fallback)
     if (cfg.moddef_lookup_index && g_mod_def_db_slot && g_mod_def_cnt_slot) {
         if (s.rva_moddef_scan_site && s.rva_moddef_found_tgt && s.rva_moddef_miss_tgt &&
             InstallModReadMemberStub(host_base + s.rva_moddef_scan_site,
@@ -7093,7 +6984,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 5. RobinHood192::Find Unrolled FNV-1a + Prefetch
     if (cfg.robin_hood_192_accel && s.rva_robin_hood_192_find && s.near_robin_hood_192_find >= 5u) {
         const uintptr_t addr = host_base + s.rva_robin_hood_192_find;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24u, 14u);
@@ -7107,7 +6997,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 6. /GR- Trigger Cluster Devirtualized Direct-Dispatch
     if (cfg.trigger_jit_accel && g_script_prof_slot &&
         s.rva_trigger_eval_profiled && s.near_trigger_eval_profiled >= 5u &&
         s.rva_trigger_check_scope) {
@@ -7120,10 +7009,8 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (s.rva_scripted_trigger_eval) g_addr_scripted_trig     = host_base + s.rva_scripted_trigger_eval;
         if (s.rva_scope_change_eval_fn)  g_addr_scope_change_eval = host_base + s.rva_scope_change_eval_fn;
 
-        // Pre-allocate 65536x4 (262,144-slot) VirtualAlloc-backed trigger JIT L2 cache
         EnsureTrigJitCacheAllocated();
 
-        // Decode CIsCountryTypeTrigger::Evaluate + CEventScope::GetCountry + CountryPool/NullCountry
         g_trig_jit_env        = {};
         g_pclass_jit_env      = {};
         g_addr_is_ai_trig     = 0u;
@@ -7173,7 +7060,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 }
             }
         }
-        // Verify CIsAiTrigger::v[3] (0x1B69960) exact machine logic before enabling inline JIT
         if (s.rva_is_ai_trig_fn && g_trig_jit_env.get_country_fn_va != 0u) {
             const uintptr_t va = host_base + s.rva_is_ai_trig_fn;
             uint8_t b[0x2Cu]{};
@@ -7194,7 +7080,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 }
             }
         }
-        // Verify CHasTechnologyTrigger::v[3] (0x1B06480) exact machine logic before enabling inline JIT
         if (s.rva_has_tech_trig_fn && g_trig_jit_env.get_country_fn_va != 0u) {
             const uintptr_t va = host_base + s.rva_has_tech_trig_fn;
             uint8_t b[0x60u]{};
@@ -7215,7 +7100,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 }
             }
         }
-        // Verify CIfTrigger::v[3] (0x1B45590) exact machine logic before enabling fast eval & JIT
         if (s.rva_if_trig_fn && g_addr_and_trig_eval != 0u) {
             const uintptr_t va = host_base + s.rva_if_trig_fn;
             uint8_t b[0x64u]{};
@@ -7232,7 +7116,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 }
             }
         }
-        // Verify CHasFlagBaseTrigger::v[3] (0x1B08450) exact offsets for static flag JIT inlining
         if (s.rva_has_flag_base_eval) {
             const uintptr_t va = host_base + s.rva_has_flag_base_eval;
             uint8_t b[0x68u]{};
@@ -7243,7 +7126,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 g_addr_has_flag_base_eval = va;
             }
         }
-        // Verify CIsPlanetClassTrigger::v[3] (0x1B0AA60) + CEventScope::GetPlanet (0x0B04F50) for static JIT inlining
         if (s.rva_is_planet_class_trig_fn) {
             DecodePlanetClassJitEnv(host_base + s.rva_is_planet_class_trig_fn, g_pclass_jit_env);
         }
@@ -7297,7 +7179,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (th > 0u) any_ok = true;
     }
 
-    // 7. RegisterModifierDefinition O(N^2) -> O(1) incremental hash map (0x0403370)
     if (cfg.register_moddef_index && g_mod_def_db_slot && g_mod_def_cnt_slot &&
         s.rva_reg_mod_scan_site && s.rva_reg_mod_found_tgt && s.rva_reg_mod_miss_tgt) {
         if (InstallRegisterModDefStub(host_base + s.rva_reg_mod_scan_site,
@@ -7308,7 +7189,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 8. Twin 1e5 Economic Modifier SSE2 key scan (0x072E280)
     if (cfg.econ_mod_twin_simd && s.econ_twin_mod_id &&
         s.rva_econ_twin_scan_site && s.rva_econ_twin_found_tgt && s.rva_econ_twin_miss_tgt) {
         if (InstallEconTwinStub(host_base + s.rva_econ_twin_scan_site,
@@ -7319,7 +7199,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 9. Zero-skip atomic reduce (eliminates cross-core MESI RFO storms on zero deltas)
     if (cfg.atomic_zero_skip) {
         uint32_t ac = 0u;
         if (s.rva_atomic_xadd_site_a &&
@@ -7338,7 +7217,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (ac > 0u) any_ok = true;
     }
 
-    // 10. CLog::Write O(N^2) -> O(N) single-pass '\n' -> "\r\n" expansion (0x1CFA690)
     if (cfg.clog_fast_newline && g_fn_cstring_append &&
         s.rva_clog_nl_loop_site && s.rva_clog_nl_done_tgt) {
         if (InstallCLogFastNewlineStub(host_base + s.rva_clog_nl_loop_site,
@@ -7348,7 +7226,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 11. J-ZMC CModifier write-path invalidation hooks (KeysPushBack / AddSingle / AddScaled)
     if (cfg.jzmc_modifier_shadow && s.rva_cmod_keys_push && s.near_cmod_keys_push >= 5u) {
         uint32_t mh = 0u;
         {
@@ -7391,7 +7268,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 12. S-FOLD v2 on CMeanTimeToHappen::EvaluateModifierNode (0x03D6CF0) & Evaluate (0x003D7FC0)
     if (cfg.mtth_sfold_accel && g_script_prof_slot &&
         s.rva_mtth_eval && s.near_mtth_eval >= 5u &&
         s.rva_mtth_eval_sv && s.rva_mtth_apply_op) {
@@ -7421,7 +7297,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 13. CHasFlagBaseTrigger::Evaluate 8-wide unaligned SSE2 (0x1B08450)
     if (cfg.kswi_flag_sse2 && s.rva_has_flag_scan_site && s.rva_has_flag_done_tgt) {
         if (InstallHasFlagSse2Stub(host_base + s.rva_has_flag_scan_site,
                                    host_base + s.rva_has_flag_done_tgt)) {
@@ -7430,7 +7305,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 14. reader.cpp Scripted-Variable O(1) Index (0x1D6BE50)
     if (cfg.reader_var_index &&
         s.rva_reader_var_scan_site && s.rva_reader_var_found_tgt && s.rva_reader_var_miss_tgt) {
         if (InstallReaderVarLookupStub(host_base + s.rva_reader_var_scan_site,
@@ -7441,7 +7315,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 15. Deferred-Ref Reverse-Scan Cleanup O(1) Key-Count Index (0x1D74400 + 0x1D749F0)
     if (cfg.deferred_ref_index &&
         s.rva_deferred_ref_remove && s.near_deferred_ref_remove >= 5u &&
         s.rva_deferred_ref_insert && s.near_deferred_ref_insert >= 5u) {
@@ -7465,7 +7338,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 16. Startup 100% O(N^2) -> O(1) Name & Token Indexes
     if (cfg.startup_name_indexes) {
         if (g_mod_def_db_slot && g_mod_def_cnt_slot && s.rva_find_mod_id_by_tok) {
             if (InstallFindModIdByTokStub(host_base + s.rva_find_mod_id_by_tok)) {
@@ -7525,7 +7397,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 17. GlobalRegistry::Remove baseline-SSE2 pointer search + memmove (0x0043C010)
     if (cfg.ptr_array_remove_sse2 && s.rva_ptr_array_remove_site && s.rva_ptr_array_remove_done) {
         if (InstallPtrArrayRemoveStub(host_base + s.rva_ptr_array_remove_site,
                                       host_base + s.rva_ptr_array_remove_done)) {
@@ -7534,8 +7405,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 18. All-Pairs Hyperlane A* -> Generation-Stamped Single-Source Dijkstra (0x00B4BDD0)
-    // + Single-Claim Row ParFor (0x00B4D4E0) eliminating 7x duplicate per-row Dijkstra!
     if (cfg.hyperlane_sssp_accel && g_galactic_obj_db_slot && g_invalid_galactic_slot &&
         s.rva_hyperlane_astar && s.near_hyperlane_astar >= 5u) {
         const uintptr_t addr = host_base + s.rva_hyperlane_astar;
@@ -7568,7 +7437,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // 19. Startup Localization O(D*N) -> O(1) Duplicate/Override Indexes (0x01D559D8 & 0x01D561B4)
     if (cfg.loc_dup_index) {
         uint32_t lc = 0u;
         if (s.rva_loc_add_scan_site && s.rva_loc_add_hit_tgt && s.rva_loc_add_miss_tgt &&
@@ -7586,7 +7454,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (lc > 0u) any_ok = true;
     }
 
-    // 20. ParallelFor Main-Thread Busy-Spin + QPC Storm Eliminator + Launcher Barrier Scope Wrappers
     if (cfg.parfor_wait_backoff && s.parfor_count > 0u) {
         uint32_t pc = 0u;
         uint32_t seen_rvas[kMaxParForLaunchers]{};
@@ -7634,7 +7501,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (pc > 0u || lh > 0u) any_ok = true;
     }
 
-    // 21. Inlined 64-bit idiv Newton-Raphson Integer-Sqrt -> Hardware sqrtsd + Exact +-1 Verification
     if (cfg.fast_isqrt64_accel && s.isqrt_count > 0u) {
         uint32_t sc = 0u;
         for (uint32_t i = 0u; i < s.isqrt_count; ++i) {
@@ -7665,7 +7531,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (mc > 0u) any_ok = true;
     }
 
-    // 23. Vanilla CVariableValue Deferred Modifier Link UAF Guard (0-RVA, Body-Contract gated)
     if (cfg.varval_uaf_guard &&
         s.rva_varval_dtor && s.near_varval_dtor >= 5u &&
         s.rva_deferred_varval_mod_links_slot &&
@@ -7749,7 +7614,6 @@ void JzmcInvalidateOwner(const void* mod_owner) noexcept {
     if (slot.owner.load(std::memory_order_relaxed) != owner_u) {
         return;
     }
-    // Bounded spin-retry on single-slot CAS before falling back to global g_jzmc_epoch wipe
     for (uint32_t tries = 0u; tries < 64u; ++tries) {
         uint32_t s = slot.seq.load(std::memory_order_relaxed);
         if ((s & 1u) == 0u) {
@@ -7767,7 +7631,6 @@ void JzmcInvalidateOwner(const void* mod_owner) noexcept {
         }
         _mm_pause();
     }
-    // Extreme contention fallback: bump global epoch (lock-free, 100% safe!)
     g_jzmc_epoch.fetch_add(1u, std::memory_order_release);
 }
 
@@ -7968,8 +7831,6 @@ void NotifyModifierBarrier() noexcept {
 }
 
 void NotifyDailyTick() noexcept {
-    // All 4 modifier mutators (KeysPush/AddSingle/AddScaled/AddModifier) already call JzmcInvalidateOwner;
-    // do not wipe the entire J-ZMC shadow table on every daily tick!
     NotifyModifierBarrier();
 }
 
@@ -8210,4 +8071,4 @@ bool TryGetLeafTriggerJitInfo(void* child,
     return true;
 }
 
-} // namespace stellaris_sim
+}

@@ -15,7 +15,7 @@ inline char ToLowerAscii(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
 }
 
-} // namespace
+}
 
 bool IsLocalSavPathAscii(const char* fname) noexcept {
     if (!fname || !fname[0]) return false;
@@ -77,4 +77,4 @@ SaveAccelStats GetSaveAccelStats() noexcept {
     return st;
 }
 
-} // namespace stellaris_save
+}

@@ -1,11 +1,6 @@
 #pragma once
 #include <cstdint>
 
-// Auto-generated Normalized Body & Struct-Displacement Contracts for Stellaris.
-// Source PE: ts=0x6B12A621 img=0x3A68000
-// Refresh after any Stellaris game update via:
-//   test_stellaris_offline.exe --dump-contracts <path/to/stellaris.exe> <out_header.h>
-// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define STELLARIS_BODY_CONTRACT_SLOTS(X) \
     X("daily_update", rva_daily_update, near_daily_update, 0x35950FBA08348922ULL, 0x56ECEBFBDA1A3295ULL, 0xE1597E12F9A6EAB5ULL, 0x0000000000000000ULL) \
     X("task_wait", rva_task_wait, near_task_wait, 0x18203444291BBE80ULL, 0x01A26117BDF1C933ULL, 0xD089FA46851B8A2FULL, 0x0000000000000000ULL) \

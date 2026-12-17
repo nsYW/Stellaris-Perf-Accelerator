@@ -47,8 +47,6 @@ __forceinline const uint8_t* ResolvePoolObjSlot(const uint8_t* const* pool_slot,
                                             reinterpret_cast<uintptr_t>(null_slot));
 }
 
-// CGuiObject::IsParentVisible (0x01DFE100) + CGui::RenderNode (0x01DC2DA0)
-// + EffectButton Loop (0x003CF656) + CButtonEffect::Potential (0x00930DF0)
 uintptr_t g_gui_is_vis_va   = 0u;
 uintptr_t g_gui_shd_rnd_va  = 0u;
 uintptr_t g_icf_ret_true_va = 0u;
@@ -89,7 +87,6 @@ __declspec(noinline) static uint8_t IsParentVisibleLoopSlow(const uint8_t* cur, 
 uint8_t __fastcall DetourIsParentVisible(const uint8_t* obj) {
     const uint8_t* par = *reinterpret_cast<const uint8_t* const*>(obj + 0x90u);
     if (!par) return 1u;
-    // Shrink-wrapped hop 0: zero-frame leaf check on immediate parent before entering loop
     const uintptr_t pvt = *reinterpret_cast<const uintptr_t*>(par);
     const uintptr_t pfn = *reinterpret_cast<const uintptr_t*>(pvt + 0x2B8u);
     if (pfn == g_gui_is_vis_va) {
@@ -106,8 +103,6 @@ uint8_t __fastcall DetourIsParentVisible(const uint8_t* obj) {
     return IsParentVisibleLoopSlow(par, 0);
 }
 
-// CGui::RenderNode loop-head check (called from tiny stub at 0x01DC2DA0)
-// Returns (r13b << 8) | self_vis
 uint32_t __fastcall HelperRenderNodeFlags(const uint8_t* node) noexcept {
     const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(node + 0x78u);
     if (next) {
@@ -141,7 +136,6 @@ bool InstallRenderNodeDevirtStub(uintptr_t site_addr, uintptr_t draw_tgt, uintpt
 
     uint8_t* p = stub;
     // ABI at site_addr (0x1DCBD00): all volatile GPRs dead, rbx = node (preserved).
-    // Output at draw_tgt: [rsp+0x40] = self_vis, cl = self_vis, r13b = has_vis_child.
 
     *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x13u;
     *p++ = 0x48u; *p++ = 0xB8u;
@@ -218,7 +212,6 @@ bool InstallRenderNodeDevirtStub(uintptr_t site_addr, uintptr_t draw_tgt, uintpt
     return perf_hook::InstallRawNear5Jump("STELLARIS_M4_RenderNodeDevirt", site_addr, orig, sizeof(orig), stub);
 }
 
-// EffectButton loop (0x003CF656..0x003CF695)
 struct FalseParentSlot {
     const uint8_t* ptr = nullptr;
     uint32_t       gen = 0u;
@@ -230,7 +223,7 @@ uint32_t        g_false_par_seen_sess = 1u;
 
 void __fastcall HelperRunEffectButtonsLoop() noexcept {
     if (stellaris_frame::IsSkippingVisualFrame()) {
-        return; // Pure UI presentation: zero sim side effects on decoupled Speed-5 frames!
+        return;
     }
     if (!g_effbtn_cnt_slot || !g_effbtn_arr_slot || !g_fn_effbtn_update) return;
     const int64_t cnt = static_cast<int64_t>(*g_effbtn_cnt_slot);
@@ -264,7 +257,6 @@ void __fastcall HelperRunEffectButtonsLoop() noexcept {
             sl.gen = g_false_par_gen;
             continue;
         }
-        // Any visible button update could toggle UI visibility -> invalidate false-parent memo immediately!
         if (++g_false_par_gen == 0u) {
             std::memset(g_false_par_cache, 0, sizeof(g_false_par_cache));
             g_false_par_gen = 1u;
@@ -303,8 +295,6 @@ uint8_t __fastcall DetourButtonEffectPotential(const uint8_t* self, void* scope)
     return stellaris_sim::FastEvalChildDirect(const_cast<uint8_t*>(self + 0x80u), scope);
 }
 
-// CGuiObject::UpdatePosition (0x01DE8840)
-// 100% IEEE-754 bit-exact baseline-SSE2 STLF-free update + iterative DFS
 using FnGuiUpdatePos = void(__fastcall*)(uint8_t* obj, uint64_t parent_pos_packed, uint32_t stamp);
 FnGuiUpdatePos g_orig_gui_update_pos = nullptr;
 
@@ -367,7 +357,6 @@ __declspec(noinline) static void GuiUpdatePositionSubtree(uint8_t* cur,
                         // Depth >= 64 overflow: recurse safely on first_child's sibling chain
                         GuiUpdatePositionSubtree(first_child, new_bits, stamp);
                     } else {
-                        // Tail-call descent: zero stack push when no sibling remains
                         cur         = first_child;
                         parent_bits = new_bits;
                         parent_v    = new_v;
@@ -426,8 +415,6 @@ void __fastcall DetourGuiUpdatePosition(uint8_t* obj, uint64_t parent_pos_packed
     GuiUpdatePositionSubtree(first_child, new_bits, stamp);
 }
 
-// LTCG ABI (0x01DE8840): callers keep rcx, rdx, r8..r11 & xmm3..xmm5 live across the call;
-// unchanged-node fast-path clobbers only {rax, xmm0, xmm1} before saving them on the slow path.
 void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
     if (!anchor_addr) return nullptr;
     bool is_near = false;
@@ -436,31 +423,30 @@ void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
 
     uint8_t* p = stub;
     static constexpr uint8_t kFastAndProlog[] = {
-        // Inline zero-frame unchanged-node fast-path (clobbers only rax, xmm0, xmm1)
-        0x48u, 0x85u, 0xC9u,                                     // test rcx, rcx
-        0x74u, 0x20u,                                            // je ret_fast (+0x25)
-        0x80u, 0xB9u, 0xBAu, 0x00u, 0x00u, 0x00u, 0x00u,         // cmp byte ptr [rcx+0xBA], 0
-        0x75u, 0x18u,                                            // jne slow_update (+0x26)
-        0x66u, 0x48u, 0x0Fu, 0x6Eu, 0xC2u,                       // movq xmm0, rdx
-        0xF3u, 0x0Fu, 0x7Eu, 0x49u, 0x58u,                       // movq xmm1, qword ptr [rcx+0x58]
-        0x0Fu, 0xC2u, 0xC1u, 0x00u,                              // cmpeqps xmm0, xmm1
-        0x0Fu, 0x50u, 0xC0u,                                     // movmskps eax, xmm0
-        0x24u, 0x03u,                                            // and al, 3
-        0x3Cu, 0x03u,                                            // cmp al, 3
-        0x75u, 0x01u,                                            // jne slow_update (+0x26)
-        0xC3u,                                                   // ret_fast: ret
+        0x48u, 0x85u, 0xC9u,
+        0x74u, 0x20u,
+        0x80u, 0xB9u, 0xBAu, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x75u, 0x18u,
+        0x66u, 0x48u, 0x0Fu, 0x6Eu, 0xC2u,
+        0xF3u, 0x0Fu, 0x7Eu, 0x49u, 0x58u,
+        0x0Fu, 0xC2u, 0xC1u, 0x00u,
+        0x0Fu, 0x50u, 0xC0u,
+        0x24u, 0x03u,
+        0x3Cu, 0x03u,
+        0x75u, 0x01u,
+        0xC3u,
         // slow_update (+0x26): preserve LTCG-live volatile regs (rcx, rdx, r8..r11, xmm3..xmm5)
-        0x51u,                                                   // push rcx
-        0x52u,                                                   // push rdx
-        0x41u, 0x50u,                                            // push r8
-        0x41u, 0x51u,                                            // push r9
-        0x41u, 0x52u,                                            // push r10
-        0x41u, 0x53u,                                            // push r11
-        0x48u, 0x83u, 0xECu, 0x58u,                              // sub rsp, 0x58 (6 pushes + ret = 56B; +88B = 144B -> 16B aligned + 0x20 shadow)
-        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x20u,                       // movups [rsp+0x20], xmm3
-        0x0Fu, 0x11u, 0x64u, 0x24u, 0x30u,                       // movups [rsp+0x30], xmm4
-        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x40u,                       // movups [rsp+0x40], xmm5
-        0x48u, 0xB8u                                             // mov rax, imm64
+        0x51u,
+        0x52u,
+        0x41u, 0x50u,
+        0x41u, 0x51u,
+        0x41u, 0x52u,
+        0x41u, 0x53u,
+        0x48u, 0x83u, 0xECu, 0x58u,
+        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x20u,
+        0x0Fu, 0x11u, 0x64u, 0x24u, 0x30u,
+        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x40u,
+        0x48u, 0xB8u
     };
     std::memcpy(p, kFastAndProlog, sizeof(kFastAndProlog));
     p += sizeof(kFastAndProlog);
@@ -470,17 +456,17 @@ void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
     p += 8u;
 
     static constexpr uint8_t kEpilog[] = {
-        0xFFu, 0xD0u,                                            // call rax
-        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x40u,                       // movups xmm5, [rsp+0x40]
-        0x0Fu, 0x10u, 0x64u, 0x24u, 0x30u,                       // movups xmm4, [rsp+0x30]
-        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x20u,                       // movups xmm3, [rsp+0x20]
-        0x48u, 0x83u, 0xC4u, 0x58u,                              // add rsp, 0x58
-        0x41u, 0x5Bu,                                            // pop r11
-        0x41u, 0x5Au,                                            // pop r10
-        0x41u, 0x59u,                                            // pop r9
-        0x41u, 0x58u,                                            // pop r8
-        0x5Au,                                                   // pop rdx
-        0x59u,                                                   // pop rcx
+        0xFFu, 0xD0u,
+        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x40u,
+        0x0Fu, 0x10u, 0x64u, 0x24u, 0x30u,
+        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x20u,
+        0x48u, 0x83u, 0xC4u, 0x58u,
+        0x41u, 0x5Bu,
+        0x41u, 0x5Au,
+        0x41u, 0x59u,
+        0x41u, 0x58u,
+        0x5Au,
+        0x59u,
         0xC3u
     };
     std::memcpy(p, kEpilog, sizeof(kEpilog));
@@ -490,15 +476,11 @@ void* EmitGuiUpdatePosLtcgStub(uintptr_t anchor_addr) noexcept {
 bool VerifyGuiUpdatePosPrologue(uintptr_t fn_addr) noexcept {
     uint8_t buf[17]{};
     if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
-    // 0x1DE8840: 48 89 54 24 10 (mov [rsp+0x10], rdx) 56 (push rsi) 48 83 EC 30 (sub rsp,0x30)
-    // 80 B9 BA 00 00 00 00 (cmp byte ptr [rcx+0xBA], 0)
     return buf[0] == 0x48u && buf[1] == 0x89u && buf[2] == 0x54u && buf[3] == 0x24u && buf[4] == 0x10u &&
            buf[10] == 0x80u && buf[11] == 0xB9u && buf[12] == 0xBAu &&
            buf[13] == 0x00u && buf[14] == 0x00u && buf[15] == 0x00u && buf[16] == 0x00u;
 }
 
-// s_AuraScratch High-Water Reuse (0x00EADF90 / 0x00EAE430)
-// + CollectFleetAuraSources Full Detour (0x00EAD670) + Epoch (0x00EAEA00)
 using FnAuraClear     = void(__fastcall*)(uint8_t* arr);
 using FnAuraResize    = void(__fastcall*)(uint8_t* arr, int32_t new_sz);
 using FnAuraParFor    = void(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
@@ -531,10 +513,9 @@ alignas(64) std::atomic<uint32_t> g_aura_pass_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_aura_last_pass_ep{0u};
 alignas(64) std::atomic<bool>     g_aura_pass_active{false};
 
-// Shared per-pass system aura index (replaces per-thread TLS sys_cache -> eliminates 7x duplicate scans!)
 constexpr uint32_t kAuraSysCap        = 8192u;
 constexpr uint32_t kAuraArenaCap      = 65536u;
-constexpr uint32_t kAuraFleetBitWords = 2048u; // Covers 131,072 fleet pool indices
+constexpr uint32_t kAuraFleetBitWords = 2048u;
 
 struct CachedSysAuraShip {
     uint32_t       ship_id;
@@ -544,13 +525,13 @@ struct CachedSysAuraShip {
 };
 
 struct alignas(64) SharedSysAuraEntry {
-    std::atomic<uint32_t> tag{0u};             // (ep << 1) = building, (ep << 1) | 1 = ready
+    std::atomic<uint32_t> tag{0u};
     uint32_t              start{0u};
-    uint32_t              count{0u};           // ships with (fr_cnt | ho_cnt) != 0
-    int32_t               scnt{0};             // sys->ships.size()
-    uint64_t              aura_fleet_bloom{0ULL}; // bit (fleet_id & 63) for ships with (self|fr) != 0
-    uint8_t               any_aura{0u};        // 1 if ANY valid ship in sys->ships has (self|fr|ho) != 0
-    uint8_t               overflow{0u};        // 1 if shared arena overflowed -> fall back to TLS
+    uint32_t              count{0u};
+    int32_t               scnt{0};
+    uint64_t              aura_fleet_bloom{0ULL};
+    uint8_t               any_aura{0u};
+    uint8_t               overflow{0u};
     uint8_t               pad[6]{};
 };
 static_assert(sizeof(SharedSysAuraEntry) == 64u, "SharedSysAuraEntry must occupy 1 cache line to avoid false sharing");
@@ -566,7 +547,6 @@ alignas(64) std::atomic<uint32_t>  g_aura_active_overflow{0u};
 void __fastcall DetourAuraScratchClear(uint8_t* arr) {
     if (reinterpret_cast<uintptr_t>(arr) == g_aura_scratch_va &&
         !g_shutting_down.load(std::memory_order_relaxed)) {
-        // High-water reuse: keep allocated array and reset only active fleet slots inside CollectFleetAuraSources!
         return;
     }
     g_orig_aura_clear(arr);
@@ -578,7 +558,7 @@ void __fastcall DetourAuraScratchResize(uint8_t* arr, int32_t new_sz) {
         !g_shutting_down.load(std::memory_order_relaxed)) {
         const int32_t cur_sz = *reinterpret_cast<const int32_t*>(g_aura_scratch_va + 0x14u);
         if (new_sz <= cur_sz) {
-            return; // Already >= required high-water mark!
+            return;
         }
     }
     g_orig_aura_resize(arr, new_sz);
@@ -618,7 +598,6 @@ void __fastcall DetourAuraParFor(void* a1, void* a2, void* a3, void* a4) {
     g_aura_last_pass_ep.store(ep, std::memory_order_release);
 }
 
-// Out-of-line growth slow path for CPdxArray<uint32_t> append (keeps DetourCollectFleetAuraSources compact!)
 __declspec(noinline) static void AuraArrPushU32Slow(uint8_t* arr, uint32_t val) noexcept {
     const int32_t sz    = *reinterpret_cast<const int32_t*>(arr + 0x14u);
     const int32_t cap   = *reinterpret_cast<const int32_t*>(arr + 0x10u);
@@ -638,7 +617,6 @@ __declspec(noinline) static void AuraArrPushU32Slow(uint8_t* arr, uint32_t val) 
     *reinterpret_cast<int32_t*>(arr + 0x14u)   = sz + 1;
 }
 
-// Inline-5 CPdxArray<uint32_t> append without dead std::rotate (exact layout: +0 vtbl, +8 data, +0x10 cap, +0x14 size)
 __forceinline void AuraArrPushU32(uint8_t* arr, uint32_t val) noexcept {
     const int32_t sz  = *reinterpret_cast<const int32_t*>(arr + 0x14u);
     const int32_t cap = *reinterpret_cast<const int32_t*>(arr + 0x10u);
@@ -712,7 +690,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
         return;
     }
 
-    // Reset slot in place (required by high-water s_AuraScratch reuse!)
     uint8_t* const arr00 = out + 0x00u;
     uint8_t* const arr30 = out + 0x30u;
     uint8_t* const arr60 = out + 0x60u;
@@ -737,7 +714,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
         return null_ship;
     };
 
-    // Resolve system FIRST via [fleet+0x38]->vtable[+0x08]() (+0x20 = sys_id) to enable O(1) zero-aura-system fast-skip!
     const uint8_t* coord_iface = fleet + 0x38u;
     const uintptr_t cvt = *reinterpret_cast<const uintptr_t*>(coord_iface);
     const uint8_t* coord = (*reinterpret_cast<const FnFleetGetCoord*>(cvt + 0x08u))(coord_iface);
@@ -749,7 +725,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
     const bool     in_aura_pass = g_aura_pass_active.load(std::memory_order_acquire);
     const uint32_t ep           = g_aura_pass_epoch.load(std::memory_order_acquire);
 
-    // Shared per-pass system aura lookup/build (scanned ONCE per system across all workers!)
     const CachedSysAuraShip* sys_ships_ptr        = nullptr;
     uint32_t                 sys_ships_cnt        = 0u;
     bool                     sys_zero_aura        = false;
@@ -803,7 +778,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
                             if ((self_cnt | fr_cnt | ho_cnt) == 0) continue;
                             any_a = 1u;
                             if ((self_cnt | fr_cnt) != 0) {
-                                // Verified CShip::fleet_id at +0xA58 (0xDC426C in 0x6B12A621)
                                 const uint32_t sh_fid = *reinterpret_cast<const uint32_t*>(sh + 0xA58u);
                                 if (sh_fid == 0xFFFFFFFFu) {
                                     bloom = ~0ULL;
@@ -901,22 +875,18 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
         }
     }
 
-    // Confirmed-in-system invariant: fleet is not MIA, not in hyperlane transit, fleet->sys == sys, fcnt <= sys->ships.size()
-    // -> every valid ship in fleet->ships is guaranteed present in sys->ships.
     const bool fleet_in_sys_exact =
         (sys && sys != null_gal && fcnt <= sys_total_scnt &&
          *reinterpret_cast<const uint32_t*>(fleet + 0x5A8u) == sys_id &&
          (*reinterpret_cast<const uint32_t*>(fleet + 0x1268u) & 0x20u) == 0u &&
          *reinterpret_cast<const int32_t*>(fleet + 0x690u) != 4);
 
-    // O(1) zero-aura-system fast-skip:
     if (fleet_in_sys_exact && sys_zero_aura) {
         *reinterpret_cast<int32_t*>(out + 0x90u) = 0;
         RecordAuraActiveFleet(fleet, arr00, arr30, arr60, 0);
         return;
     }
 
-    // Loop 2: Direct scan of fleet->ships (skipped in O(1) when aura_fleet_bloom proves fleet has 0 self/fr aura ships!)
     const uint32_t fleet_id = *reinterpret_cast<const uint32_t*>(fleet + 0x30u);
     const bool skip_loop2 = fleet_in_sys_exact &&
                             ((sys_aura_fleet_bloom & (1ULL << (fleet_id & 63u))) == 0ULL);
@@ -946,12 +916,10 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
         }
     }
 
-    // Loop 3: Scan ONLY pre-filtered aura-bearing system ships from shared per-pass index!
     if (sys_ships_cnt > 0u && sys_ships_ptr != nullptr) {
         const uint32_t owner_id = *reinterpret_cast<const uint32_t*>(fleet + 0x448u);
         const uint8_t* fleet_owner = ResolvePoolObjSlot(g_m5_cty_pool, g_m5_null_cty, owner_id, 0x20u);
 
-        // Build fast arr30 dedup lookup ONLY for Loop 2 elements (0..a30_init_cnt-1); sys->ships IDs are unique!
         const int32_t a30_init_cnt = *reinterpret_cast<const int32_t*>(arr30 + 0x14u);
         const bool use_hash = (a30_init_cnt > 8 && a30_init_cnt < 512);
         uint32_t dgen = 0u;
@@ -993,7 +961,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
                 if (dup) continue;
             }
 
-            // Per-pass TLS diplomacy memo (strictly gated on active aura pass to prevent stale/dangling CCountry*)
             uint8_t is_hostile  = 0u;
             uint8_t is_friendly = 0u;
             if (in_aura_pass) {
@@ -1045,7 +1012,6 @@ void __fastcall DetourCollectFleetAuraSources(const uint8_t* fleet, uint8_t* out
     RecordAuraActiveFleet(fleet, arr00, arr30, arr60, total_auras);
 }
 
-// Serial Aura-Diff Loop Prefetch + Zero-Aura Inline Skip (0x00EAC866)
 using FnCheckAuraChanges = void(__fastcall*)(uint8_t* fleet, const uint8_t* snap);
 
 const int32_t*         g_b4_aura_fleets_cnt_ptr   = nullptr;
@@ -1061,7 +1027,6 @@ int32_t __fastcall HelperAuraDiffLoopFast() noexcept {
         const bool bitset_ok   = (g_aura_last_pass_ep.load(std::memory_order_acquire) == cur_ep) &&
                                  (g_aura_active_overflow.load(std::memory_order_relaxed) == 0u);
         if (bitset_ok && g_aura_active_count.load(std::memory_order_relaxed) == 0u) {
-            // Zero fleets in the entire galaxy have old OR new auras -> O(1) instant skip!
             return g_b4_dirty_ships_cnt_ptr ? *g_b4_dirty_ships_cnt_ptr : 0;
         }
 
@@ -1080,7 +1045,7 @@ int32_t __fastcall HelperAuraDiffLoopFast() noexcept {
                     const uint32_t w     = idx >> 6u;
                     if (w < active_words &&
                         (g_aura_active_bits[w].load(std::memory_order_relaxed) & (1ULL << (idx & 63u))) == 0ULL) {
-                        continue; // Zero old AND zero new auras (verified in parallel workers!)
+                        continue;
                     }
                     const uint8_t* const snap = scratch_base + static_cast<size_t>(idx) * 0x98u;
                     g_b4_fn_check_aura_changes(fleet, snap);
@@ -1109,13 +1074,11 @@ int32_t __fastcall HelperAuraDiffLoopFast() noexcept {
                     const uint32_t idx   = *reinterpret_cast<const uint32_t*>(fleet + 0x30u) & 0xFFFFFFu;
                     const uint8_t* const snap = scratch_base + static_cast<size_t>(idx) * 0x98u;
 
-                    // Inline zero-aura fast-skip (bit-exact with CFleet::CheckAuraChangesAndQueueDirtyShips)
                     const int32_t c0        = *reinterpret_cast<const int32_t*>(snap + 0x14u);
                     const int32_t c1        = *reinterpret_cast<const int32_t*>(snap + 0x44u);
                     const int32_t c2        = *reinterpret_cast<const int32_t*>(snap + 0x74u);
                     const int32_t total_cnt = *reinterpret_cast<const int32_t*>(snap + 0x90u);
                     if ((c0 | c1 | c2 | total_cnt) == 0) {
-                        // Baseline-SSE2 28-byte zero check over fleet + [0x1318..0x1333]
                         const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fleet + 0x1318u));
                         const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fleet + 0x1324u));
                         const __m128i both = _mm_or_si128(lo16, hi16);
@@ -1137,7 +1100,6 @@ bool InstallAuraDiffLoopStub(uintptr_t site_addr) noexcept {
     uint8_t orig[0x48u]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
 
-    // Verify exact serial aura-diff loop bytes (0x00EAC866..0x00EAC8AE) and decode globals 0-RVA
     if (orig[0] != 0x48u || orig[1] != 0x63u || orig[2] != 0x05u ||
         orig[7] != 0x48u || orig[8] != 0x8Bu || orig[9] != 0x1Du ||
         orig[14] != 0x48u || orig[15] != 0x8Du || orig[16] != 0x3Cu || orig[17] != 0xC3u ||
@@ -1173,16 +1135,15 @@ bool InstallAuraDiffLoopStub(uintptr_t site_addr) noexcept {
 
     uint8_t* p = stub;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&HelperAuraDiffLoopFast);
-    *p++ = 0x48u; *p++ = 0xB8u;                                 // mov rax, HelperAuraDiffLoopFast
+    *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &helper_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                                 // call rax
-    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC6u;                   // mov r14d, eax
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x41u; *p++ = 0x89u; *p++ = 0xC6u;
     if (!AppendRel32Jmp(p, site_addr + 0x48u)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_AuraDiffLoop_Fast", site_addr, orig, 7u, stub);
 }
 
-// CShip::TickAuras (0x00DB1590) & CAuraEntry::GetDef (0x00EAD550) Fast Path
 using FnShipTickAuras   = void(__fastcall*)(uint8_t* ship);
 using FnAuraEntryGetDef = const uint8_t*(__fastcall*)(const uint8_t* entry);
 using FnAuraDefIsValid  = uint8_t(__fastcall*)(const uint8_t* def);
@@ -1250,7 +1211,6 @@ void __fastcall DetourShipTickAuras(uint8_t* ship) {
             def = g_fn_aura_entry_get_def(entry);
         }
 
-        // Only delegate to vanilla when at least one aura has periodic damage enabled
         if (def && def[0x298u] != 0u) {
             g_orig_ship_tick_auras(ship);
             return;
@@ -1293,7 +1253,6 @@ bool VerifyShipTickAurasAndGetDef(uintptr_t tick_va, uintptr_t get_def_va) noexc
     return has_de4 && has_298 && has_40 && has_38;
 }
 
-// GetGraphicalPosition (0x00E813B0) + Outer Loop (0x01775690) O(1) Index
 using FnGetGraphPos  = float*(__fastcall*)(const uint8_t* obj_plus28, float* out_vec3);
 using FnGraphPosLoop = void(__fastcall*)(void* ctx);
 using FnVec3Copy     = void(__fastcall*)(float* dst, const void* src);
@@ -1352,7 +1311,7 @@ void __fastcall DetourGraphPosLoop(void* ctx) {
                         uint32_t p = (k * 2654435761u) & mask;
                         bool exists = false;
                         while (g_graph_pos_idx.slot_gen[p] == gen) {
-                            if (g_graph_pos_idx.slot_key[p] == k) { exists = true; break; } // preserve first-match!
+                            if (g_graph_pos_idx.slot_key[p] == k) { exists = true; break; }
                             p = (p + 1u) & mask;
                         }
                         if (!exists) {
@@ -1411,7 +1370,6 @@ float* __fastcall DetourGetGraphicalPosition(const uint8_t* self, float* out_v3)
         p = (p + 1u) & g_graph_pos_idx.mask;
     }
 
-    // Exact IEEE-754 fallback math (0x0E81405..0x0E81496)
     constexpr float kInv = 100000.0f;
     float x = static_cast<float>(*reinterpret_cast<const int64_t*>(self + 0x18u)) / kInv;
     float z = static_cast<float>(*reinterpret_cast<const int64_t*>(self + 0x20u)) / kInv;
@@ -1425,14 +1383,13 @@ float* __fastcall DetourGetGraphicalPosition(const uint8_t* self, float* out_v3)
     return out_v3;
 }
 
-// Hoists scene mask check to outer loop + baseline-SSE2 unaligned null test!
 using FnGetEntitiesInScenes = int32_t(__fastcall*)(const uint8_t* mgr, uint32_t mask, void** out_buf, int32_t out_cap);
 FnGetEntitiesInScenes g_orig_get_ent_scenes = nullptr;
 
 int32_t __fastcall DetourGetEntitiesInScenes(const uint8_t* mgr, uint32_t mask, void** out_buf, int32_t out_cap) noexcept {
     if (!mgr) return 0;
     const int32_t n_scenes = *reinterpret_cast<const int32_t*>(mgr + 0x6Cu);
-    if (n_scenes <= 1) return 0; // original requires (uint32_t)i >= 1!
+    if (n_scenes <= 1) return 0;
     const uint8_t* const scenes = *reinterpret_cast<const uint8_t* const*>(mgr + 0x60u);
     if (!scenes) return 0;
 
@@ -1493,14 +1450,12 @@ int32_t __fastcall DetourGetEntitiesInScenes(const uint8_t* mgr, uint32_t mask, 
     return count;
 }
 
-// CFleetCombat::Update (0x00E8E080) — Unpatched isqrt64 + Target Dedup
 int64_t __fastcall HelperIsqrt64R8(int64_t x) noexcept {
     if (x <= 0) return 0;
     return static_cast<int64_t>(eng::algo::ExactISqrt64(static_cast<uint64_t>(x)));
 }
 
 bool InstallM8Isqrt64Stub(uintptr_t site_addr, uintptr_t done_tgt) {
-    // 0x0E8E7DF: 49 83 F8 01 (cmp r8, 1) 7E 3C (jle done) 49 8B C0 (mov rax, r8) 48 99 (cqo) = 11B
     static constexpr uint8_t kExp[11] = {
         0x49u, 0x83u, 0xF8u, 0x01u, 0x7Eu, 0x3Cu, 0x49u, 0x8Bu, 0xC0u, 0x48u, 0x99u
     };
@@ -1509,26 +1464,48 @@ bool InstallM8Isqrt64Stub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (std::memcmp(orig, kExp, sizeof(kExp)) != 0) return false;
 
     bool is_near = false;
-    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 96u, &is_near));
+    uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 256u, &is_near));
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
     *p++ = 0x49u; *p++ = 0x83u; *p++ = 0xF8u; *p++ = 0x01u;
     if (!AppendRel32Jcc(p, 0x8Eu, done_tgt)) return false;
-    // Preserve r10 & rcx (keep 16B stack alignment), call HelperIsqrt64R8(r8)
+    *p++ = 0x51u;
+    *p++ = 0x52u;
+    *p++ = 0x41u; *p++ = 0x51u;
     *p++ = 0x41u; *p++ = 0x52u;
-    *p++ = 0x51u;               // push rcx (now 16B aligned again!)
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xC1u; // mov rcx, r8
+    *p++ = 0x41u; *p++ = 0x53u;
+    *p++ = 0x53u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x81u; *p++ = 0xECu; *p++ = 0x80u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x7Fu; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xC1u;
     const uintptr_t fn = reinterpret_cast<uintptr_t>(&HelperIsqrt64R8);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u; // mov r8, rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x20u; // add rsp, 0x20
-    *p++ = 0x59u;
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x30u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x54u; *p++ = 0x24u; *p++ = 0x40u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x5Cu; *p++ = 0x24u; *p++ = 0x50u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x64u; *p++ = 0x24u; *p++ = 0x60u;
+    *p++ = 0xF3u; *p++ = 0x0Fu; *p++ = 0x6Fu; *p++ = 0x6Cu; *p++ = 0x24u; *p++ = 0x70u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
+    *p++ = 0x5Bu;
+    *p++ = 0x41u; *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Au;
+    *p++ = 0x41u; *p++ = 0x59u;
+    *p++ = 0x5Au;
+    *p++ = 0x59u;
     if (!AppendRel32Jmp(p, done_tgt)) return false;
+    FlushInstructionCache(GetCurrentProcess(), stub, static_cast<SIZE_T>(p - stub));
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_M8_FcUpdIsqrt64", site_addr, orig, sizeof(orig), stub);
 }
@@ -1549,7 +1526,6 @@ uint8_t* __fastcall HelperResolveCombatTargetOnce(uint32_t kind, uint32_t id) no
 }
 
 bool InstallM8TargetDedupStub(uintptr_t site_addr, uintptr_t done_tgt) {
-    // 0x0E8E24E: E8 rel32 (call 0x9AC000) 48 8B C8 (mov rcx, rax) 48 8B 10 (mov rdx, [rax]) = 11B
     uint8_t orig[11]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0xE8u || orig[5] != 0x48u || orig[6] != 0x8Bu || orig[7] != 0xC8u) return false;
@@ -1559,19 +1535,16 @@ bool InstallM8TargetDedupStub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    // ecx = kind, edx = id already loaded! Call HelperResolveCombatTargetOnce(ecx, edx), store rdi = rax, jmp done_tgt
     const uintptr_t fn = reinterpret_cast<uintptr_t>(&HelperResolveCombatTargetOnce);
     *p++ = 0x48u; *p++ = 0xB8u;
     std::memcpy(p, &fn, 8u); p += 8u;
     *p++ = 0xFFu; *p++ = 0xD0u;
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xF8u; // mov rdi, rax
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xF8u;
     if (!AppendRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_M8_FcTargetDedup", site_addr, orig, sizeof(orig), stub);
 }
 
-// CMapIcon::UpdateFadeAndProject (0x01799DC0) + Worker (0x017845A0)
-// Hoists dt*5, camera, cam_pos, cam_fwd, VP matrix, viewport, TLS once per worker!
 using FnMapIconUpd   = uint8_t(__fastcall*)(uint8_t* icon);
 using FnMapIconWork  = void(__fastcall*)(uint8_t* work);
 using FnGetCameraVfn = const uint8_t*(__fastcall*)(const uint8_t* idler);
@@ -1610,11 +1583,9 @@ __forceinline bool BuildMapIconFrameEnv(MapIconFrameEnv& env) noexcept {
     env.cam_x = *reinterpret_cast<const float*>(cam + 0x180u);
     env.cam_y = *reinterpret_cast<const float*>(cam + 0x184u);
     env.cam_z = *reinterpret_cast<const float*>(cam + 0x188u);
-    // Exact 0x0FCC560 forward vector: [cam+0x08], [cam+0x18], [cam+0x28]
     env.fwd_x = *reinterpret_cast<const float*>(cam + 0x08u);
     env.fwd_y = *reinterpret_cast<const float*>(cam + 0x18u);
     env.fwd_z = *reinterpret_cast<const float*>(cam + 0x28u);
-    // Exact 0x1C32440 VP matrix at cam+0x80 (unaligned baseline SSE2!)
     env.m0    = _mm_loadu_ps(reinterpret_cast<const float*>(cam + 0x80u));
     env.m1    = _mm_loadu_ps(reinterpret_cast<const float*>(cam + 0x90u));
     env.m2    = _mm_loadu_ps(reinterpret_cast<const float*>(cam + 0xA0u));
@@ -1642,7 +1613,6 @@ __forceinline uint8_t UpdateMapIconExactInline(uint8_t* icon, const MapIconFrame
     const float dot = (py - env.cam_y) * env.fwd_y + (px - env.cam_x) * env.fwd_x + (pz - env.cam_z) * env.fwd_z;
     if (!(dot > 0.0f)) return 0u;
 
-    // Exact 0x1C32440 + 0x1C32510 WorldToScreen
     __m128 v = _mm_add_ps(
         _mm_add_ps(_mm_mul_ps(_mm_set1_ps(py), env.m1), _mm_mul_ps(_mm_set1_ps(px), env.m0)),
         _mm_mul_ps(_mm_set1_ps(pz), env.m2));
@@ -1658,7 +1628,6 @@ __forceinline uint8_t UpdateMapIconExactInline(uint8_t* icon, const MapIconFrame
     const float sx = env.vp_w * (nx * 0.5f + 0.5f);
     const float sy = env.vp_h * (0.5f - ny * 0.5f);
 
-    // Exact 0x1799F4E..0x1799FDA: note 0x1799F36 writes 0.0f for weight of old pos (+0x64/+0x68)
     const float ax = *reinterpret_cast<const float*>(icon + 0x7Cu);
     const float ay = *reinterpret_cast<const float*>(icon + 0x80u);
     const float t  = 1.0f - alpha * alpha;
@@ -1718,14 +1687,13 @@ void __fastcall DetourMapIconWorker(uint8_t* work) {
     }
 }
 
-// Eigen 5.0.1 Bloat Cleanup (0x010BBEE0, 0x01E70B90, 0x003A9770, 0x01E73FA0)
 using FnEigenAssertStore = void*(__fastcall*)(void* dst, int64_t r, int64_t c, const uint32_t* val);
 using FnQuatSlerp        = float*(__fastcall*)(const float* q0, float* out, const float* t_ptr, const float* q1);
 
 FnEigenAssertStore g_orig_eigen_assert = nullptr;
 FnQuatSlerp        g_orig_quat_slerp   = nullptr;
 
-void* __fastcall DetourEigenAssertStore(void* dst, int64_t /*r*/, int64_t /*c*/, const uint32_t* val) noexcept {
+void* __fastcall DetourEigenAssertStore(void* dst, int64_t , int64_t , const uint32_t* val) noexcept {
     *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + 4u) = *val;
     return dst;
 }
@@ -1792,7 +1760,7 @@ uint32_t PatchEigenCallsInFunction(uintptr_t host_base, uint32_t fn_begin, uint3
     return patched;
 }
 
-} // namespace
+}
 
 bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
     g_stats = Main2322Stats{};
@@ -1803,7 +1771,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
     if (s.rva_gui_should_render_fn) g_gui_shd_rnd_va  = host_base + s.rva_gui_should_render_fn;
     if (s.rva_icf_ret_true_fn)      g_icf_ret_true_va = host_base + s.rva_icf_ret_true_fn;
 
-    // CGuiObject::IsParentVisible + CGui::RenderNode
     if (cfg.gui_render_devirt && g_gui_is_vis_va && g_gui_shd_rnd_va && g_icf_ret_true_va) {
         if (s.rva_gui_is_parent_vis_fn &&
             perf_hook::InstallNear5Detour("STELLARIS_M4_IsParentVis",
@@ -1823,7 +1790,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    // EffectButton frame-gov gate + false-parent memo + CButtonEffect::Potential
     if (cfg.effbtn_visual_gate) {
         if (s.rva_effbtn_loop_site && s.rva_effbtn_loop_done && s.rva_effbtn_arr_ptr &&
             s.rva_effbtn_arr_cnt && s.rva_effbtn_update_fn && s.rva_gui_is_parent_vis_fn) {
@@ -1849,7 +1815,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    // CGuiObject::UpdatePosition serial fast-path (`75 23` -> `90 90`)
     if (cfg.guipos_serial_fast && s.rva_guipos_parfor_jne_site) {
         uint8_t cur[2]{};
         if (perf_hook::SafeReadBytes(host_base + s.rva_guipos_parfor_jne_site, cur, 2u) &&
@@ -1862,7 +1827,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    // CGuiObject::UpdatePosition SSE2 STLF-free iterative DFS detour (LTCG-safe wrapper)
     if (cfg.guipos_serial_fast && s.rva_gui_update_pos_fn &&
         VerifyGuiUpdatePosPrologue(host_base + s.rva_gui_update_pos_fn)) {
         void* stub = EmitGuiUpdatePosLtcgStub(host_base + s.rva_gui_update_pos_fn);
@@ -1901,7 +1865,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
             g_aura_ship_arena = new (std::nothrow) CachedSysAuraShip[kAuraArenaCap]();
         }
 
-        // Install CollectFleetAuraSources FIRST so if it fails, we do NOT skip Clear/Resize!
         if (perf_hook::InstallNear5Detour("STELLARIS_M5_CollectAuras",
                                           host_base + s.rva_collect_aura_sources_fn,
                                           s.near_collect_aura_sources_fn,
@@ -1933,7 +1896,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    // Serial aura-diff loop prefetch + zero-aura inline skip & CShip::TickAuras fast path
     if (cfg.aura_scratch_and_full) {
         if (s.rva_aura_diff_loop_site &&
             InstallAuraDiffLoopStub(host_base + s.rva_aura_diff_loop_site)) {
@@ -1988,7 +1950,6 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    // CPdxEntityManager::GetEntitiesInScenes (true LTCG leaf preserving xmm0..xmm5 -> wrap!)
     if (cfg.entities_in_scenes_opt && s.rva_get_entities_in_scenes_fn) {
         if (perf_hook::InstallNear5LeafDetour("STELLARIS_M7_GetEntScenes",
                                               host_base + s.rva_get_entities_in_scenes_fn,
@@ -2000,7 +1961,7 @@ bool InitMain2322Accel(uintptr_t host_base, const Main2322Config& cfg) {
         }
     }
 
-    if (cfg.fleet_combat_m8_opt) {
+    if (cfg.fleet_combat_m8_opt && s.rva_fc_update_m8_fn && s.near_fc_update_m8_fn >= 5u) {
         if (s.rva_fc_update_isqrt_site && s.rva_fc_update_isqrt_done &&
             InstallM8Isqrt64Stub(host_base + s.rva_fc_update_isqrt_site,
                                  host_base + s.rva_fc_update_isqrt_done)) {
@@ -2107,4 +2068,4 @@ int32_t GetEntitiesInScenesFastForTest(const uint8_t* mgr, uint32_t mask, void**
     return DetourGetEntitiesInScenes(mgr, mask, out_buf, out_cap);
 }
 
-} // namespace stellaris_main2322
+}

@@ -322,7 +322,7 @@ bool HookFrameRva(const char* name, uintptr_t host_base, uint32_t rva, uint8_t n
     return perf_hook::InstallNear5Detour(name, host_base + rva, near_len, detour, orig_out);
 }
 
-} // namespace
+}
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg                        = cfg;
@@ -427,4 +427,4 @@ FrameGovStats GetFrameGovStats() noexcept {
     return st;
 }
 
-} // namespace stellaris_frame
+}

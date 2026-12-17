@@ -185,7 +185,6 @@ __forceinline void StreamWriteBytes(uint8_t* stream, const void* data, int32_t l
     (*reinterpret_cast<const FnStreamWriteB*>(vt + 0x48u))(stream, data, len);
 }
 
-// CTokenTable::Lookup (0x01D73920) — Flat Open-Addressed ASCII-Lowercase Hash
 struct TokHashSlot {
     uint32_t    hash;
     uint32_t    len;
@@ -333,7 +332,6 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
     if (!table || !str || !str[0]) {
         return (table && str) ? g_orig_toktable_lkp(table, str) : nullptr;
     }
-    // CStringMap layout (sizeof == 0x48): +0x08 root, +0x10 is_building (0=TST, 1=unsorted list), +0x14 count
     if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) != 0u) {
         return g_orig_toktable_lkp(table, str);
     }
@@ -341,9 +339,6 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
     if (!root) return nullptr;
     const int32_t cur_cnt = *reinterpret_cast<const volatile int32_t*>(table + 0x14u);
 
-    // Restrict hash-snapshot caching strictly to the append-only global CTokenTable singleton;
-    // non-singleton CStringMap instances (18+ in stellaris.exe) can be cleared/rebuilt in-place
-    // and must never serve a cached snapshot (prevents ABA stale-pointer UAF).
     const uint8_t* singleton = g_tok_singleton.load(std::memory_order_acquire);
     if (!singleton && g_fn_get_toktable) {
         singleton = g_fn_get_toktable();
@@ -363,12 +358,9 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
             return ProbeTokHashSnapshot(snap, str);
         }
         if (cur_cnt > snap->tok_count) {
-            // Global CTokenTable is append-only: HIT in snapshot is immediately exact
             if (void* hit = ProbeTokHashSnapshot(snap, str)) {
                 return hit;
             }
-            // Geometric growth threshold (12.5%, min 512) prevents exhausting kMaxRetiredSnaps
-            // on large 250k+ token modpacks while keeping miss rate tiny.
             const int32_t min_delta = (snap->tok_count >= 4096) ? (snap->tok_count >> 3) : 512;
             want_rebuild = (cur_cnt - snap->tok_count >= min_delta);
         } else {
@@ -378,7 +370,6 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
         want_rebuild = true;
     }
 
-    // Wait for (root, count) to stabilize for 64 hits before building; cap total retired snapshots
     if (want_rebuild && cur_cnt >= 64) {
         const bool can_build = (snap == nullptr) ||
                                (g_tok_retired_cnt.load(std::memory_order_relaxed) < kMaxRetiredSnaps);
@@ -399,7 +390,6 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
                             *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
                             const TokHashSnapshot* built = BuildTokHashSnapshot(table, root, cur_cnt);
                             if (built) {
-                                // Verify table did not mutate mid-walk before publishing
                                 if (*reinterpret_cast<const volatile uint8_t*>(table + 0x10u) == 0u &&
                                     *reinterpret_cast<const volatile int32_t*>(table + 0x14u) == cur_cnt &&
                                     *reinterpret_cast<const uint8_t* const volatile*>(table + 0x08u) == root) {
@@ -421,18 +411,15 @@ void* __fastcall DetourTokTableLookup(const uint8_t* table, const char* str) {
     return g_orig_toktable_lkp(table, str);
 }
 
-// CLexer::NextToken (0x01D72B70) Direct RAM-Pointer Scan for CMemoryFile
-// Bit 0 (0x01): C-locale isspace (0x09..0x0D, 0x20)
-// Bit 1 (0x02): 12 single-char delimiter tokens (! " # ( ) , ; < = > { })
 alignas(64) static constexpr uint8_t kLexClass[256] = {
-    0,0,0,0,0,0,0,0, 0,1,1,1,1,1,0,0, // 0x00..0x0F (\t \n \v \f \r = 1)
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x10..0x1F
-    1,2,2,2,0,0,0,0, 2,2,0,0,2,0,0,0, // 0x20..0x2F (' '=1, ! " # ( ) , =2)
-    0,0,0,0,0,0,0,0, 0,0,0,2,2,2,2,0, // 0x30..0x3F (; < = > =2)
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x40..0x4F
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x50..0x5F
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x60..0x6F
-    0,0,0,0,0,0,0,0, 0,0,0,2,0,2,0,0, // 0x70..0x7F ({ } =2)
+    0,0,0,0,0,0,0,0, 0,1,1,1,1,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,2,2,2,0,0,0,0, 2,2,0,0,2,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,2,2,2,2,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,2,0,2,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
@@ -494,7 +481,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                                : *reinterpret_cast<const uint8_t* const*>(stream + 0x88u);
     if (!fdata && fsize > 0) return g_orig_lexer_next(lexer);
 
-    // Snapshot stream state for exact writeback (or rollback on malformed escape)
     const int32_t orig_pos   = *reinterpret_cast<const int32_t*>(stream + 0x94u);
     const int32_t orig_line  = *reinterpret_cast<const int32_t*>(stream + 0x08u);
     const uint8_t orig_lastc = *reinterpret_cast<const uint8_t*>(stream + 0x10u);
@@ -532,11 +518,9 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
 
         const int32_t delim_id = SingleDelimTokId(ch);
 
-        // Comment ('#' or ';'): set token type = 9 (matching vanilla 0x1D7BC3D), skip until '\n' or EOF, then loop
         if (delim_id == 9) {
             *reinterpret_cast<int32_t*>(lexer + 0x18u) = 9;
             if (unget == 0u && lastc != '\n') {
-                // Fast memchr scan to '\n' directly in RAM!
                 if (pos < fsize) {
                     const auto* nl = static_cast<const uint8_t*>(
                         std::memchr(fdata + pos, '\n', static_cast<size_t>(fsize - pos)));
@@ -560,7 +544,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
         }
 
         if (delim_id == 2) {
-            // Fast scan ahead in RAM for closing '"' with zero backslashes
             if (unget == 0u && pos < fsize) {
                 const int32_t start = pos;
                 bool has_bs = false;
@@ -574,7 +557,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                     ++scan;
                 }
                 if (!has_bs && scan < fsize && fdata[scan] == '"') {
-                    // Pure unescaped quoted string (99.8% of all quoted tokens!)
                     const int32_t slen = scan - start;
                     line  = scan_line;
                     if (lastc == '\n') ++line;
@@ -586,7 +568,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                 }
             }
 
-            // General quoted string with escapes (rollback & delegate on malformed \x)
             char stack_tmp[512];
             std::vector<char> heap_tmp;
             int32_t out_len = 0;
@@ -602,7 +583,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                         --out_len;
                         prev = 0u;
                     } else {
-                        // Malformed escape -> restore exact stream state & let engine log verbatim!
                         *reinterpret_cast<int32_t*>(stream + 0x94u) = orig_pos;
                         *reinterpret_cast<int32_t*>(stream + 0x08u) = orig_line;
                         *reinterpret_cast<uint8_t*>(stream + 0x10u) = orig_lastc;
@@ -631,7 +611,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
             return 1;
         }
 
-        // Two-char relational operators: >= (0x3CB), <= (0x3CC), != (0x427)
         if (delim_id == 0x1D3 || delim_id == 0x1D4 || delim_id == 0x426) {
             const uint8_t next = getc_ram();
             if (next == '=') {
@@ -656,15 +635,12 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
             return 1;
         }
 
-        // Unquoted identifier / number token!
-        // `ch` is the first byte; scan directly in RAM until whitespace or delimiter or EOF
         int32_t tok_len = 1;
         uint8_t stop_ch = 0u;
         const char* tok_src = nullptr;
         char small_tok[128];
 
         if (unget == 0u && pos <= fsize) {
-            // Start byte is already at fdata[pos - 1] (when pos >= 1 and ch == fdata[pos - 1])
             const bool contiguous = (pos >= 1 && fdata[pos - 1] == ch);
             const int32_t start_idx = pos - 1;
             int32_t scan = pos;
@@ -687,7 +663,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
             if (contiguous) {
                 tok_src = reinterpret_cast<const char*>(fdata + start_idx);
             } else {
-                // Rare: first char came from unget buffer -> copy ch + fdata[orig..scan]
                 if (tok_len <= static_cast<int32_t>(sizeof(small_tok))) {
                     small_tok[0] = static_cast<char>(ch);
                     if (tok_len > 1) std::memcpy(small_tok + 1, fdata + (start_idx + 1), static_cast<size_t>(tok_len - 1));
@@ -698,11 +673,10 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                     dst[0] = static_cast<char>(ch);
                     std::memcpy(dst + 1, fdata + (start_idx + 1), static_cast<size_t>(tok_len - 1));
                     dst[tok_len] = '\0';
-                    tok_src = nullptr; // already written
+                    tok_src = nullptr;
                 }
             }
         } else {
-            // Fallback character-by-character (only if pos > fsize on entry)
             small_tok[0] = static_cast<char>(ch);
             stop_ch = getc_ram();
             if (kLexClass[stop_ch] & 2u) {
@@ -717,8 +691,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
         }
         const char* tstr = *reinterpret_cast<const char* const*>(lexer + 0x28u);
 
-        // Classify token ID (exact match of 0x1D73057..0x1D730C8):
-        // Leading digit or '-' -> 0x0C (number)
         int32_t final_id = 0x0C;
         const uint8_t c0 = static_cast<uint8_t>(tstr[0]);
         if (!((c0 >= '0' && c0 <= '9') || c0 == '-')) {
@@ -732,7 +704,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
                 if (eid != 0x0C) {
                     final_id = eid;
                 } else {
-                    // Check if all chars in [0-9\-.]
                     bool all_num = true;
                     for (int32_t k = 0; k < tok_len; ++k) {
                         const uint8_t ck = static_cast<uint8_t>(tstr[k]);
@@ -761,8 +732,6 @@ int32_t __fastcall DetourLexerNextToken(uint8_t* lexer) {
     }
 }
 
-// CWriter Save-Game Serialization Suite (11 Entry Points)
-// Helper: fetch keyword token text from CTokenTable::entries[tok_id] (stride 0x30)
 __forceinline bool GetKeywordTokenStr(int32_t tok_id, const char*& out_str, int32_t& out_len) noexcept {
     if (!g_fn_get_toktable || tok_id < 0) return false;
     const uint8_t* tt = g_fn_get_toktable();
@@ -779,7 +748,7 @@ __forceinline bool GetKeywordTokenStr(int32_t tok_id, const char*& out_str, int3
     return (out_str != nullptr && out_len >= 0);
 }
 
-int32_t g_save_indent_cap = 8; // -1 = unlimited vanilla, 0..64 = max emitted text-save tabs
+int32_t g_save_indent_cap = 8;
 
 __forceinline int32_t ClampSaveIndent(int32_t depth) noexcept {
     if (depth <= 0) return 0;
@@ -1018,7 +987,6 @@ void __fastcall DetourWriteString(uint8_t* writer, const char* str, uint8_t no_n
     }
 }
 
-// CReader Load-Time Suite (GetFixedPoint, GetBool, GetTokenCopy)
 uint8_t __fastcall DetourTokGetFixedPoint(const uint8_t* tok, int64_t* out_val) {
     const char* s = tok ? *reinterpret_cast<const char* const*>(tok + 0x10u) : nullptr;
     if (!s) return g_orig_tok_get_fix(tok, out_val);
@@ -1057,7 +1025,7 @@ void* __fastcall DetourReaderGetTokenCopy(const uint8_t* reader, void* out_tok, 
     return g_orig_reader_get(reader, out_tok, a3);
 }
 
-} // namespace
+}
 
 size_t FormatInt32Fast(int32_t v, char* dst) noexcept {
     if (v < 0) {
@@ -1086,7 +1054,6 @@ size_t FormatUInt64Fast(uint64_t v, char* dst) noexcept {
 }
 
 size_t FormatFixed1e5Fast(int64_t raw, char* dst) noexcept {
-    // Bit-exact with CToken::FromFixedPoint (0x01D67420): "%s%lld" or "%s%lld.%s" (5-digit frac, trimmed).
     char* p = dst;
     const bool neg = (raw < 0);
     const uint64_t abs_raw = neg ? (0ULL - static_cast<uint64_t>(raw)) : static_cast<uint64_t>(raw);
@@ -1113,7 +1080,6 @@ size_t FormatFixed1e5Fast(int64_t raw, char* dst) noexcept {
 }
 
 size_t FormatFixedQ15Fast(int64_t raw, char* dst) noexcept {
-    // Bit-exact with CWriter::WriteToken (0x01D68916): Q15 fixed-point formatted as "%s%lld.%05d".
     char* p = dst;
     const bool neg = (raw < 0);
     const int64_t a = neg ? -raw : raw;
@@ -1135,8 +1101,6 @@ size_t FormatFixedQ15Fast(int64_t raw, char* dst) noexcept {
 }
 
 int ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
-    // Exact match of CToken::GetFixedPoint (0x01D67A00) for standard decimal tokens;
-    // returns -1 for rare/ambiguous inputs (leading whitespace, '+' sign, >13 int digits, non-digit after '.')
     if (!s || !s[0]) return 0;
     const char* p = s;
     bool neg = false;
@@ -1147,13 +1111,12 @@ int ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
         return -1;
     }
     if (*p < '0' || *p > '9') {
-        // Could be ".5" or invalid text: sscanf("%lld") fails on ".5" too (returns 0)!
         return 0;
     }
     uint64_t ip = 0ULL;
     int digits = 0;
     while (*p >= '0' && *p <= '9') {
-        if (++digits > 13) return -1; // avoid int64 overflow on ip * 100000
+        if (++digits > 13) return -1;
         ip = ip * 10ULL + static_cast<uint64_t>(*p - '0');
         ++p;
     }
@@ -1164,10 +1127,9 @@ int ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
         return 1;
     }
     if (*p != '.') {
-        // Non-dot trailing char (e.g. "123abc.45"): let original strchr('.') + sscanf handle exact behavior
         return -1;
     }
-    ++p; // skip '.'
+    ++p;
     int64_t frac = 0;
     static constexpr int64_t kPow10[5] = {10000LL, 1000LL, 100LL, 10LL, 1LL};
     for (int i = 0; i < 5 && *p != '\0'; ++i, ++p) {
@@ -1191,14 +1153,14 @@ int ParseInt32Fast(const char* s, int32_t* out_val) noexcept {
     if (*p < '0' || *p > '9') return 0;
     if (*p == '0') {
         const unsigned char n = p[1];
-        if (n == 'x' || n == 'X' || (n >= '0' && n <= '7')) return -1; // hex/octal -> delegate to sscanf("%i")
+        if (n == 'x' || n == 'X' || (n >= '0' && n <= '7')) return -1;
         *out_val = 0;
         return 1;
     }
     int32_t acc = 0;
     int digits = 0;
     while (*p >= '0' && *p <= '9') {
-        if (++digits > 9) return -1; // >=10 digits: let sscanf("%i") handle exact 32-bit clamping
+        if (++digits > 9) return -1;
         acc = acc * 10 + static_cast<int32_t>(*p - '0');
         ++p;
     }
@@ -1210,7 +1172,7 @@ int ParseUInt32Fast(const char* s, uint32_t* out_val) noexcept {
     if (!s) return 0;
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\v' || *p == '\f') ++p;
-    if (*p == '-') return -1; // signed negative wrap in %u -> delegate
+    if (*p == '-') return -1;
     if (*p == '+') ++p;
     if (*p < '0' || *p > '9') return 0;
     uint32_t acc = 0u;
@@ -1237,7 +1199,7 @@ int ParseInt64Fast(const char* s, int64_t* out_val) noexcept {
     int digits = 0;
     while (*p == '0') ++p;
     while (*p >= '0' && *p <= '9') {
-        if (++digits > 18) return -1; // >=19 digits -> delegate for exact int64 clamp
+        if (++digits > 18) return -1;
         acc = acc * 10ULL + static_cast<uint64_t>(*p - '0');
         ++p;
     }
@@ -1252,9 +1214,9 @@ int ParseFloatFast(const char* s, float* out_val) noexcept {
     bool neg = false;
     if (*p == '-') { neg = true; ++p; }
     else if (*p == '+') { ++p; }
-    if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) return -1; // hex float -> delegate
+    if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) return -1;
     if ((*p < '0' || *p > '9') && *p != '.') {
-        if (*p == 'i' || *p == 'I' || *p == 'n' || *p == 'N') return -1; // inf/nan -> delegate
+        if (*p == 'i' || *p == 'I' || *p == 'n' || *p == 'N') return -1;
         return 0;
     }
 
@@ -1284,7 +1246,7 @@ int ParseFloatFast(const char* s, float* out_val) noexcept {
         }
     }
     if (!any_digit) return 0;
-    if (*p == 'e' || *p == 'E') return -1; // scientific notation -> delegate
+    if (*p == 'e' || *p == 'E') return -1;
     if (frac_digits > 10) return -1;
 
     static constexpr double kPow10D[11] = {
@@ -1303,12 +1265,11 @@ size_t FormatFloat6Fast(float v, char* dst) noexcept {
     uint32_t bits = 0u;
     std::memcpy(&bits, &v, 4u);
     const uint32_t exp = (bits >> 23) & 0xFFu;
-    if (exp == 0xFFu) return 0u; // NaN / Inf -> delegate
+    if (exp == 0xFFu) return 0u;
     const bool neg = (bits >> 31) != 0u;
     const double ad = std::fabs(static_cast<double>(v));
     if (ad >= 1.0e9) return 0u;
 
-    // Exact IEEE-754 double scaling (float has 24b, 1e6 has 20b -> 44b <= 53b!) + round-half-to-even
     const double scaled = ad * 1000000.0;
     const int64_t q = _mm_cvtsd_si64(_mm_set_sd(scaled));
     const uint64_t uq = static_cast<uint64_t>(q);
@@ -1357,7 +1318,7 @@ bool FromStringFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
     int fdigits = 0;
     while (*p != '\0') {
         if (*p < '0' || *p > '9') return false;
-        if (++fdigits > 5) return false; // >5 frac digits: let vanilla exact mul/div handle overflow/scale
+        if (++fdigits > 5) return false;
         frac = frac * 10LL + static_cast<int64_t>(*p - '0');
         ++p;
     }
@@ -1370,7 +1331,6 @@ bool FromStringFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
 
 namespace {
 
-// Extended CWriter Fused Serialization Suite
 void __fastcall DetourWriteKeyAndEquals(uint8_t* writer, int32_t tok_id) {
     uint8_t* const stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     uint8_t* const tt     = g_fn_get_toktable();
@@ -1521,7 +1481,6 @@ void __fastcall DetourWriteFloat(uint8_t* writer, float val) {
     g_orig_w_float(writer, val);
 }
 
-// Extended CReader Parsing & CPersistent::Read Error-Skip
 void __fastcall DetourReaderGetInt(uint8_t* reader, int32_t* out) {
     const char* const s = *reinterpret_cast<const char* const*>(reader + 0x288u);
     const int rc = ParseInt32Fast(s, out);
@@ -1577,6 +1536,14 @@ __forceinline void FastCopyCToken(uint8_t* dst, const uint8_t* src) {
     g_fn_ctok_assign(dst, src);
 }
 
+__forceinline bool IsUnquotedAtVarToken(const uint8_t* lexer) noexcept {
+    if (!lexer) return false;
+    if (*(lexer + 0x1Cu) != 0u) return false;
+    if (*reinterpret_cast<const int32_t*>(lexer + 0x34u) <= 0) return false;
+    const char* const ptr = *reinterpret_cast<const char* const*>(lexer + 0x28u);
+    return ptr != nullptr && ptr[0] == '@';
+}
+
 void __fastcall DetourReaderNextStatement(uint8_t* reader) {
     uint8_t* lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
     if (*(lexer + 0x13Cu) == 0u) {
@@ -1590,7 +1557,7 @@ void __fastcall DetourReaderNextStatement(uint8_t* reader) {
     if (LexerCallNextToken(lexer) == 0) return;
 
     lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
-    while ((*reinterpret_cast<const char* const*>(lexer + 0x28u))[0] == '@') {
+    while (IsUnquotedAtVarToken(lexer)) {
         g_fn_r_read_var(reader, reader + 0x3A8u);
         lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
         if (LexerCallNextToken(lexer) == 0) return;
@@ -1610,7 +1577,6 @@ void __fastcall DetourReaderNextStatement(uint8_t* reader) {
 
     FastCopyCToken(reader + 0x158u, lexer + 0x18u);
 
-    // Peek value token WITHOUT constructing a 320B temporary stack CToken!
     lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
     if (*(lexer + 0x13Cu) == 0u) {
         const int32_t ok = LexerCallNextToken(lexer);
@@ -1640,7 +1606,7 @@ void __fastcall DetourReaderNextStatement(uint8_t* reader) {
         return;
     }
 
-    if ((*reinterpret_cast<const char* const*>(lexer + 0x28u))[0] == '@') {
+    if (IsUnquotedAtVarToken(lexer)) {
         LexerCallNextToken(lexer);
         alignas(8) uint8_t tmp_tok[0x120];
         g_orig_reader_get(reader, tmp_tok, reader + 0x3A8u);
@@ -1654,7 +1620,6 @@ void __fastcall DetourReaderNextStatement(uint8_t* reader) {
         return;
     }
 
-    // 99% common fast path: consume value token and copy directly into reader+0x278
     LexerCallNextToken(lexer);
     lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
     FastCopyCToken(reader + 0x278u, lexer + 0x18u);
@@ -1663,7 +1628,6 @@ void __fastcall DetourReaderNextStatement(uint8_t* reader) {
 void __fastcall DetourReaderGetString(uint8_t* reader, uint8_t* out_cstr, uint8_t allow_nl) {
     const char* const src = *reinterpret_cast<const char* const*>(reader + 0x288u);
 
-    // Single-pass scan for both '\0' and '\n' (page-safe SSE2 16B chunks + scalar tail)
     const char* p = src;
     bool has_nl = false;
     const __m128i v_zero = _mm_setzero_si128();
@@ -1715,7 +1679,6 @@ void __fastcall DetourReaderGetString(uint8_t* reader, uint8_t* out_cstr, uint8_
 }
 
 bool InstallPersistentReadErrSkip(uintptr_t site_addr, uintptr_t loop_tgt) {
-    // 0x01D66F34: 48 8D 55 F0 (lea rdx,[rbp-0x10]) + 48 8B CE (mov rcx,rsi) = 7 bytes
     static constexpr uint8_t kExp[7] = {0x48u, 0x8Du, 0x55u, 0xF0u, 0x48u, 0x8Bu, 0xCEu};
     uint8_t orig[7]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
@@ -1729,14 +1692,12 @@ bool InstallPersistentReadErrSkip(uintptr_t site_addr, uintptr_t loop_tgt) {
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0x7Eu; *p++ = 0x10u; *p++ = 0x00u;
     if (!perf_hook::EmitRel32Jcc(p, 0x84u, loop_tgt)) return false;
     p += 6u;
-    // Original 7 bytes + jmp back to site_addr + 7
     std::memcpy(p, orig, sizeof(orig)); p += sizeof(orig);
     if (!perf_hook::EmitRel32Jmp(p, site_addr + 7u)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_PersRead_ErrSkip", site_addr, orig, sizeof(orig), stub);
 }
 
-// Bulk Array Readers, CFixedPoint::FromString, Binary Ironman / MP Resync
 template <typename ElemT, int Mode>
 void ReadArrayFastCore(uint8_t* reader, ElemT* out) {
     uint8_t* lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
@@ -1758,10 +1719,9 @@ void ReadArrayFastCore(uint8_t* reader, ElemT* out) {
         }
         const uint32_t t = *reinterpret_cast<const uint32_t*>(lexer + 0x18u);
         if (t == 4u || t == 0x13u) {
-            // Consume closing '}' and resolve @var if needed
             LexerCallNextToken(lexer);
             lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
-            if ((*reinterpret_cast<const char* const*>(lexer + 0x28u))[0] == '@') {
+            if (IsUnquotedAtVarToken(lexer)) {
                 alignas(8) uint8_t tmp_tok[0x120];
                 g_orig_reader_get(reader, tmp_tok, reader + 0x3A8u);
                 g_fn_ctok_move_assign(lexer + 0x18u, tmp_tok);
@@ -1775,7 +1735,7 @@ void ReadArrayFastCore(uint8_t* reader, ElemT* out) {
 
         LexerCallNextToken(lexer);
         lexer = *reinterpret_cast<uint8_t**>(reader + 0x30u);
-        if ((*reinterpret_cast<const char* const*>(lexer + 0x28u))[0] == '@') {
+        if (IsUnquotedAtVarToken(lexer)) {
             alignas(8) uint8_t tmp_tok[0x120];
             g_orig_reader_get(reader, tmp_tok, reader + 0x3A8u);
             g_fn_ctok_move_assign(lexer + 0x18u, tmp_tok);
@@ -2059,7 +2019,7 @@ void __fastcall DetourWriteToken(uint8_t* writer, const uint8_t* tok) {
     g_orig_w_token(writer, tok);
 }
 
-} // namespace
+}
 
 bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
     g_save_indent_cap = (cfg.save_indent_cap < 0)
@@ -2085,7 +2045,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
 
     bool any_ok = false;
 
-    // CTokenTable::Lookup (install BEFORE P1 so P1 can call DetourTokTableLookup cleanly)
     if (cfg.toktable_hash && s.rva_toktable_lookup_fn) {
         void* orig = nullptr;
         if (HookFn("STELLARIS_TokTable_Lookup", host_base, s.rva_toktable_lookup_fn,
@@ -2109,7 +2068,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
         }
     }
 
-    // CWriter Save-Game Serialization Suite (11 functions)
     if (cfg.writer_fast_fmt && g_fn_get_toktable) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -2180,7 +2138,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CReader Load-Time Suite (3 functions)
     if (cfg.reader_fast_parse) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -2205,7 +2162,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // Fused CWriter primitives
     if (cfg.writer_ext_fuse && g_fn_get_toktable) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -2244,7 +2200,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CReader scalar/statement/string + CPersistent::Read err-skip
     if (cfg.reader_ext_parse) {
         uint32_t cnt = 0u;
         if (s.rva_reader_report_malformed_fn) {
@@ -2297,7 +2252,6 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // Bulk array readers, CFixedPoint::FromString, Binary Ironman / MP Resync
     if (cfg.binary_array_io) {
         uint32_t cnt = 0u;
         if (g_fn_r_malformed && g_fn_ctok_assign && g_fn_ctok_move_assign &&
@@ -2369,4 +2323,4 @@ IoAccelStats GetIoAccelStats() noexcept {
     return g_stats;
 }
 
-} // namespace stellaris_io
+}

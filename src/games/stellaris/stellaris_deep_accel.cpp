@@ -22,7 +22,7 @@
 namespace stellaris_ultra {
 uint32_t GetModNodeContentGen(uint32_t node_id) noexcept;
 bool     IsModNodeGenTrackingReady() noexcept;
-} // namespace stellaris_ultra
+}
 
 namespace stellaris_deep {
 
@@ -139,7 +139,6 @@ FnShipRepairUpd    g_orig_ship_repair_upd   = nullptr;
 
 uintptr_t          g_icf_ret_true_va        = 0u;
 
-// Econ/hangar modifier IDs & clamp offsets resolved from stellaris_sigs
 uint32_t g_hangar_mod_id_bf   = 0x1BFu;
 uint32_t g_hangar_mod_id_a    = 0x1C1u;
 uint32_t g_hangar_mod_id_b    = 0x1C0u;
@@ -180,7 +179,6 @@ __forceinline const uint8_t* ResolveObjByPool(const uint8_t* const* pool_slot,
         reinterpret_cast<uintptr_t>(null_slot));
 }
 
-// Auto Ship Designer: RebuildShipDesigns-scoped TLS memos + CanEquipComponent reorder (0x00E562EA).
 struct DesignWeightSlot {
     const void* comp       = nullptr;
     uint64_t    scope_type = 0ULL;
@@ -212,9 +210,11 @@ struct DesignPotSlot {
 struct ShipDesignTls {
     static constexpr uint32_t kSlots = 16384u;
     static constexpr uint32_t kMask  = kSlots - 1u;
-    uint32_t          depth    = 0u;
-    uint32_t          gen      = 1u;
-    DesignWeightSlot* w_slots  = nullptr;
+    uint32_t          depth          = 0u;
+    uint32_t          gen            = 1u;
+    uint32_t          dp_active      = 0u;
+    uint32_t          dp_gen         = 1u;
+    DesignWeightSlot* w_slots        = nullptr;
     DesignPrereqSlot* p_slots  = nullptr;
     DesignPotSlot*    dp_slots = nullptr;
 
@@ -267,6 +267,23 @@ struct ShipDesignScopeGuard {
     }
 };
 
+struct DesignPotReadOnlyGuard {
+    DesignPotReadOnlyGuard() noexcept {
+        if (t_ship_design.dp_active == 0u) {
+            if (++t_ship_design.dp_gen == 0u) {
+                if (t_ship_design.dp_slots) {
+                    std::memset(t_ship_design.dp_slots, 0, sizeof(DesignPotSlot) * ShipDesignTls::kSlots);
+                }
+                t_ship_design.dp_gen = 1u;
+            }
+        }
+        ++t_ship_design.dp_active;
+    }
+    ~DesignPotReadOnlyGuard() noexcept {
+        --t_ship_design.dp_active;
+    }
+};
+
 void __fastcall DetourRebuildDesigns(void* country, uint32_t a2, uint8_t a3, uint32_t a4) {
     ShipDesignScopeGuard guard;
     g_orig_rebuild_designs(country, a2, a3, a4);
@@ -288,7 +305,6 @@ void __fastcall DetourInitShipDesign(void* a1, void* a2, uint64_t a3, uint64_t a
     g_orig_init_ship_design(a1, a2, a3, a4);
 }
 
-// CComponentTemplateDatabase::GetTemplate (0x00E534A0): preserves list0 -> list1 -> list2 precedence.
 struct CompDbHashSlot {
     const void* val  = nullptr;
     uint32_t    hash = 0u;
@@ -331,7 +347,6 @@ bool DecodeCompDbGetTmplHelpers(uintptr_t fn_addr, uint32_t mmh3_rva) noexcept {
     uintptr_t hash_va = 0u;
     uintptr_t null_slot_va = 0u;
     for (size_t i = 0u; i + 7u <= sizeof(buf); ++i) {
-        // `xor ecx, ecx; call rel32` -> 0x01CFDAB0 (MurmurHash3_x86_32)
         if (!hash_va && buf[i] == 0x33u && buf[i + 1u] == 0xC9u && buf[i + 2u] == 0xE8u) {
             int32_t rel = 0;
             std::memcpy(&rel, buf + i + 3u, 4u);
@@ -374,7 +389,7 @@ const CompDbHashSnap* TryGetOrBuildCompDbHashSnap(const uint8_t* db) noexcept {
     if (total < 16LL || total > 500000LL) return nullptr;
 
     if (g_comp_db_hash_lock.exchange(1u, std::memory_order_acquire) != 0u) {
-        return nullptr; // Another thread is rebuilding; fall back cleanly to orig
+        return nullptr;
     }
 
     const CompDbHashSnap* ret = g_comp_db_hash_snap.load(std::memory_order_relaxed);
@@ -383,7 +398,6 @@ const CompDbHashSnap* TryGetOrBuildCompDbHashSnap(const uint8_t* db) noexcept {
         return ret;
     }
 
-    // Require 4 consecutive identical signatures before building (prevents startup O(N^2) churn!)
     if (g_comp_db_pending_sig == cur_sig) {
         ++g_comp_db_pending_hits;
     } else {
@@ -422,7 +436,7 @@ const CompDbHashSnap* TryGetOrBuildCompDbHashSnap(const uint8_t* db) noexcept {
                     break;
                 }
                 if (slots[pos].hash == h) {
-                    break; // Preserve exact first-match-wins (list0 -> list1 -> list2)
+                    break;
                 }
                 pos = (pos + 1u) & mask;
             }
@@ -451,7 +465,6 @@ const void* __fastcall DetourCompDbGetTmpl(const uint8_t* db, const uint8_t* cst
         return g_orig_comp_db_get_tmpl(db, cstr);
     }
 
-    // Verified 0x00E534A6..0x00E534CE: CString wraps MSVC std::string at +0x10; length scanned via NUL
     const uint8_t* s   = cstr + 0x10u;
     const uint64_t cap = *reinterpret_cast<const uint64_t*>(s + 0x18u);
     const char*    ptr = (cap >= 0x10ULL)
@@ -473,8 +486,6 @@ const void* __fastcall DetourCompDbGetTmpl(const uint8_t* db, const uint8_t* cst
     }
 }
 
-// FakeDb pre-filter for PickBestWeapon/Utility: preserves `(orig_idx & 1)` equal-score
-// tiebreak parity at 0x00E56776 using a rejected dummy component.
 struct WepBucketElem {
     const uint8_t* comp        = nullptr;
     uint8_t        orig_parity = 0u;
@@ -654,6 +665,7 @@ const void* __fastcall DetourPickBestWeapon(const uint8_t* db,
                                             uint32_t prereq_flag,
                                             const void* arg9,
                                             const void* role_str) {
+    DesignPotReadOnlyGuard dp_guard;
     if (!db || !slot_tmpl) {
         return g_orig_pick_best_wep(db, section, scope, design, country, slot_tmpl, power_avail, prereq_flag, arg9, role_str);
     }
@@ -670,7 +682,6 @@ const void* __fastcall DetourPickBestWeapon(const uint8_t* db,
         return g_orig_pick_best_wep(fake_db, section, scope, design, country, slot_tmpl, power_avail, prereq_flag, arg9, role_str);
     }
 
-    // Choose a verified-rejected dummy weapon to preserve exact `(index & 1)` parity tiebreak
     const uint8_t* dummy = snap->dummy_hidden_wep;
     if (!dummy && slot_size != 0x0Bu) {
         for (uint32_t s = 0u; s < 256u; ++s) {
@@ -712,7 +723,6 @@ const void* __fastcall DetourPickBestWeapon(const uint8_t* db,
         }
         if ((out_cnt & 1u) != el.orig_parity) {
             if (!dummy) {
-                // Rare: cannot preserve exact tiebreak parity -> fall back to original db
                 return g_orig_pick_best_wep(db, section, scope, design, country, slot_tmpl, power_avail, prereq_flag, arg9, role_str);
             }
             push_ptr(dummy);
@@ -733,6 +743,7 @@ const void* __fastcall DetourPickBestUtility(const uint8_t* db,
                                              uint32_t prereq_flag,
                                              const uint8_t* slot,
                                              const int64_t* power_avail) {
+    DesignPotReadOnlyGuard dp_guard;
     if (!db || !slot) {
         return g_orig_pick_best_util(db, country, scope, design, role_str, prereq_flag, slot, power_avail);
     }
@@ -761,7 +772,6 @@ const void* __fastcall DetourPickBestUtility(const uint8_t* db,
     const bool can_skip_prereq = (t_ship_design.depth > 0u) && (t_ship_design.p_slots != nullptr) &&
                                  IsCountryValidFastDeep(country);
     if (!can_skip_prereq) {
-        // Zero-copy direct pointer into pre-filtered bucket!
         *reinterpret_cast<const uint8_t* const**>(fake_db + 0x68u) = src_vec.data();
         *reinterpret_cast<int32_t*>(fake_db + 0x74u)               = static_cast<int32_t>(src_vec.size());
         return g_orig_pick_best_util(fake_db, country, scope, design, role_str, prereq_flag, slot, power_avail);
@@ -793,7 +803,6 @@ const void* __fastcall DetourPickBestUtility(const uint8_t* db,
     return g_orig_pick_best_util(fake_db, country, scope, design, role_str, prereq_flag, slot, power_avail);
 }
 
-// CTokenDatabase::GetOrCreateToken (0x01D72090) 64-entry TLS hash cache
 struct TokCreateSlot {
     uint64_t hash   = 0ULL;
     uint32_t gen    = 0u;
@@ -810,7 +819,6 @@ thread_local TokCreateTls t_tok_create;
 
 uint32_t __fastcall DetourTokGetOrCreate(const uint8_t* cstr, uint8_t create_flag) {
     if (!cstr) return g_orig_tok_get_or_create(cstr, create_flag);
-    // Verified 0x01D720BF: CString wraps MSVC std::string at cstr + 0x10
     const uint8_t* s   = cstr + 0x10u;
     const uint64_t len = *reinterpret_cast<const uint64_t*>(s + 0x10u);
     if (len == 0ULL || len > 64ULL) {
@@ -821,7 +829,6 @@ uint32_t __fastcall DetourTokGetOrCreate(const uint8_t* cstr, uint8_t create_fla
         ? *reinterpret_cast<const char* const*>(s)
         : reinterpret_cast<const char*>(s);
     if (!bytes) return g_orig_tok_get_or_create(cstr, create_flag);
-    // Verified 0x01D720D3..0x01D720F1: leading '-' or '0'..'9' takes error/numeric path
     const uint8_t c0 = static_cast<uint8_t>(bytes[0]);
     if (c0 == static_cast<uint8_t>('-') || (c0 >= static_cast<uint8_t>('0') && c0 <= static_cast<uint8_t>('9'))) {
         return g_orig_tok_get_or_create(cstr, create_flag);
@@ -853,12 +860,17 @@ uint32_t __fastcall DetourTokGetOrCreate(const uint8_t* cstr, uint8_t create_fla
 }
 
 int64_t* __fastcall DetourCompEvalAiWeight(const void* comp, int64_t* out_val, const uint8_t* scope) {
-    if (t_ship_design.depth == 0u || !comp || !out_val || !scope) {
+    if (t_ship_design.depth == 0u || !comp || !out_val || !scope ||
+        !stellaris_common::IsSimpleEventScopeFast(scope) ||
+        *reinterpret_cast<const void* const*>(scope + 0x30u) != scope ||
+        *reinterpret_cast<const void* const*>(scope + 0x38u) != scope ||
+        *reinterpret_cast<const void* const*>(scope + 0x40u) != scope ||
+        *reinterpret_cast<const uint64_t*>(scope + 0x14u) != 0ULL ||
+        *reinterpret_cast<const int32_t*>(scope + 0x24u) != -1) {
         return g_orig_comp_eval_weight(comp, out_val, scope);
     }
     DesignWeightSlot* wtbl = t_ship_design.EnsureW();
     if (!wtbl) return g_orig_comp_eval_weight(comp, out_val, scope);
-    // Check if scope has non-null root/from/prev overrides (only cache simple single-country scopes!)
     const uint64_t stype = *reinterpret_cast<const uint64_t*>(scope + 0x08u);
     const uint32_t sid   = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
     const uint64_t sptr  = *reinterpret_cast<const uint64_t*>(scope + 0x1Cu);
@@ -931,7 +943,6 @@ uint8_t __fastcall DetourCompDesignPot(const uint8_t* comp_tmpl,
         return g_orig_comp_design_pot(comp_tmpl, ship_design, country);
     }
 
-    // Exact inline fast checks (0x00721573..0x00721635): skips 0x300B stack frame & trigger checks on fast reject/accept
     const uint8_t bit14 = static_cast<uint8_t>((*reinterpret_cast<const uint32_t*>(ship_size + 0x100u) >> 14u) & 1u);
     if (f7f0[0xEEu] != bit14) return 0u;
 
@@ -962,13 +973,13 @@ uint8_t __fastcall DetourCompDesignPot(const uint8_t* comp_tmpl,
         return 1u;
     }
 
-    if (t_ship_design.depth == 0u || !country) {
+    if (t_ship_design.dp_active == 0u || !country) {
         return g_orig_comp_design_pot(comp_tmpl, ship_design, country);
     }
     DesignPotSlot* dptbl = t_ship_design.EnsureDP();
     if (!dptbl) return g_orig_comp_design_pot(comp_tmpl, ship_design, country);
 
-    const uint32_t g = t_ship_design.gen;
+    const uint32_t g = t_ship_design.dp_gen;
     const uint32_t h = static_cast<uint32_t>(
         ((reinterpret_cast<uintptr_t>(comp_tmpl) >> 4u) * 0x9E3779B97F4A7C15ULL) ^
         ((reinterpret_cast<uintptr_t>(ship_design) >> 4u) * 0xBF58476D1CE4E5B9ULL) ^
@@ -1002,7 +1013,6 @@ bool InstallPickBestWeaponReorderStub(uintptr_t site_addr,
     bool is_near = false;
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 128u, &is_near));
     if (!stub || !is_near) return false;
-    // Patch covers 0x00E562EA..0x00E56326 (60 bytes); verify exact leading call + cmp
     uint8_t orig[16]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (orig[0] != 0xE8u || orig[5] != 0x48u || orig[6] != 0x83u || orig[7] != 0x7Du || orig[8] != 0x20u ||
@@ -1011,39 +1021,35 @@ bool InstallPickBestWeaponReorderStub(uintptr_t site_addr,
     }
 
     uint8_t* p = stub;
-    // STEP 1 (FIRST!): Call CanEquipComponent(r12, rbx, r13, [rbp+0xC8], [rbp+0xD8], 0)
-    *p++ = 0x8Bu; *p++ = 0x85u; *p++ = 0xD8u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // mov eax, [rbp+0xD8]
-    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0xC5u;                                           // mov r8, r13
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x8Du; *p++ = 0xC8u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // mov r9, [rbp+0xC8]
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xD3u;                                           // mov rdx, rbx
-    *p++ = 0xC6u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x28u; *p++ = 0x00u;               // mov byte ptr [rsp+0x28], 0
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCCu;                                           // mov rcx, r12
-    *p++ = 0x89u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;                             // mov [rsp+0x20], eax
+    *p++ = 0x8Bu; *p++ = 0x85u; *p++ = 0xD8u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0xC5u;
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0x8Du; *p++ = 0xC8u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0xD3u;
+    *p++ = 0xC6u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x28u; *p++ = 0x00u;
+    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCCu;
+    *p++ = 0x89u; *p++ = 0x44u; *p++ = 0x24u; *p++ = 0x20u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn_eq = static_cast<uint64_t>(equip_fn_addr);
     std::memcpy(p, &fn_eq, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                                                         // call rax
-    *p++ = 0x84u; *p++ = 0xC0u;                                                         // test al, al
-    if (!EmitRel32Jcc(p, 0x84u, skip_tgt)) return false;                                // jz skip_tgt
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x84u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x84u, skip_tgt)) return false;
 
-    // STEP 2 (ONLY IF EQUIPABLE!): Call EvaluateAiWeight(r12, rbp+0x20, rsi) -> hits memo!
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xC6u;                                           // mov r8, rsi
-    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x55u; *p++ = 0x20u;                             // lea rdx, [rbp+0x20]
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCCu;                                           // mov rcx, r12
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xC6u;
+    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x55u; *p++ = 0x20u;
+    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0xCCu;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn_ev = static_cast<uint64_t>(eval_fn_addr);
     std::memcpy(p, &fn_ev, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                                                         // call rax
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0x7Du; *p++ = 0x20u; *p++ = 0x00u;               // cmp qword ptr [rbp+0x20], 0
-    if (!EmitRel32Jcc(p, 0x8Eu, skip_tgt)) return false;                                // jle skip_tgt
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0x7Du; *p++ = 0x20u; *p++ = 0x00u;
+    if (!EmitRel32Jcc(p, 0x8Eu, skip_tgt)) return false;
 
-    // Resume right after original CanEquipComponent check (0x00E56326 = site + 60)
     if (!EmitRel32Jmp(p, site_addr + 60u)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_PickWep_Reorder", site_addr, orig, 5u, stub);
 }
 
-// Sensor / Visibility 4-in-1 Turbo
 alignas(64) std::atomic<uint32_t> g_storm_lock{0u};
 alignas(64) std::atomic<uint32_t> g_storm_built_epoch{0u};
 std::vector<uint32_t> g_storm_sys_ids;
@@ -1075,7 +1081,6 @@ void __fastcall HelperPopulateForceVisibleStorms(uint8_t* country) noexcept {
         }
     };
 
-    // Double-checked once-per-epoch evaluation of country-invariant 0x00641650 (solar_storm rule).
     // Always snapshot g_storm_sys_ids while holding g_storm_lock so concurrent rebuilds never UAF!
     if (g_storm_built_epoch.load(std::memory_order_acquire) != ep) {
         lock_storm();
@@ -1108,7 +1113,7 @@ void __fastcall HelperPopulateForceVisibleStorms(uint8_t* country) noexcept {
         g_storm_lock.store(0u, std::memory_order_release);
     }
 
-    if (!country || snap_cnt == 0u) return; // 99% of ticks: ZERO work!
+    if (!country || snap_cnt == 0u) return;
 
     uint8_t* set_ptr = country + 0x1F50u;
     for (size_t i = 0u; i < snap_cnt; ++i) {
@@ -1127,23 +1132,21 @@ bool InstallVisFleetsStormHoistStub(uintptr_t site_addr, uintptr_t done_tgt) {
     if (orig[0] != 0x4Cu || orig[1] != 0x8Bu || orig[2] != 0x3Du) return false;
 
     uint8_t* p = stub;
-    // Save volatile regs + rbx for stack align; call HelperPopulateForceVisibleStorms(rsi)
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF1u; // mov rcx, rsi
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF1u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperPopulateForceVisibleStorms);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
-    // Reload r15 = *g_gamestate_slot (expected at done_tgt = 0x007E32BE!)
-    *p++ = 0x49u; *p++ = 0xBFu; // mov r15, g_gamestate_slot
+    *p++ = 0x49u; *p++ = 0xBFu;
     const uint64_t gs_addr = reinterpret_cast<uint64_t>(g_gamestate_slot);
     std::memcpy(p, &gs_addr, 8u); p += 8u;
-    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0x3Fu; // mov r15, [r15]
+    *p++ = 0x4Du; *p++ = 0x8Bu; *p++ = 0x3Fu;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_VisFleets_StormHoist", site_addr, orig, sizeof(orig), stub);
@@ -1174,7 +1177,6 @@ uint8_t __fastcall DetourCanSeeSystem(const uint8_t* country, const uint8_t* sys
     if (!country || !sys || !g_observer_flag_ptr) {
         return g_orig_cansee_sys(country, sys, check_vis);
     }
-    // Note: site scan only upgrades 0->1 (< 3), and bit21==0 clamps to 2 (< 3). So level >= 3 NEVER needs site scan!
     const uint8_t* const invalid_gal = g_invalid_gal_slot ? *g_invalid_gal_slot : nullptr;
     const uint8_t* const invalid_cty = (stellaris_sigs::g_sigs.rva_null_country_ptr && g_host_base)
         ? *reinterpret_cast<const uint8_t* const*>(g_host_base + stellaris_sigs::g_sigs.rva_null_country_ptr)
@@ -1278,12 +1280,11 @@ uint8_t __fastcall DetourGetSystemIntelLevel(const uint8_t* country, const uint8
     }
     if (lvl != 0u) return lvl;
 
-    // Fast site scan: skip 2nd global manager lookup (g_GalacticObjectDB) by directly comparing 32-bit sys_id!
     const int32_t n_sites = *reinterpret_cast<const int32_t*>(country + 0x3A34u + g_country_hi_delta);
     if (n_sites <= 0) return 0u;
     const uint8_t* inv_sys = *g_invalid_gal_slot;
     if (sys == inv_sys || (sys_valid_checked && !sys_is_valid)) {
-        return g_orig_get_sys_intel(country, sys); // rare invalid-system sentinel fallback
+        return g_orig_get_sys_intel(country, sys);
     }
     const uint32_t target_sys_id = *reinterpret_cast<const uint32_t*>(sys + 0x08u);
     const uint32_t* site_ids = *reinterpret_cast<const uint32_t* const*>(country + 0x3A28u + g_country_hi_delta);
@@ -1309,19 +1310,17 @@ uint8_t __fastcall DetourGetSystemIntelLevel(const uint8_t* country, const uint8
 }
 
 bool InstallSysAccDoubleIntelPatch(uintptr_t jb_site) {
-    // 0x0082025C: 0F 82 C3 01 00 00 (`jb 0x0820425`) -> 0F 82 CE 01 00 00 (`jb 0x0820430`)
     uint8_t orig[6]{};
     if (!perf_hook::SafeReadBytes(jb_site, orig, sizeof(orig))) return false;
     if (orig[0] != 0x0Fu || orig[1] != 0x82u) return false;
     int32_t old_rel = 0;
     std::memcpy(&old_rel, orig + 2u, 4u);
-    const int32_t new_rel = old_rel + 11; // skip `mov rdx,r12; mov rcx,r13; call 0x7e42e0` (3+3+5 = 11 bytes)
+    const int32_t new_rel = old_rel + 11;
     uint8_t patch[6]{0x0Fu, 0x82u, 0u, 0u, 0u, 0u};
     std::memcpy(patch + 2u, &new_rel, 4u);
     return eng::patch::InstallCodeBytesPatch("STELLARIS_SysAcc_NoDblIntel", jb_site, orig, patch, sizeof(patch));
 }
 
-// CEconomicCategory::TryGetTriggeredModifier (J-ZMC Bloom + SSE2)
 int32_t __fastcall HelperFindEconTrigKey(const uint8_t* mod, int32_t target_id) noexcept {
     if (!mod) return -1;
     const int32_t count = *reinterpret_cast<const int32_t*>(mod + 0x1Cu);
@@ -1329,7 +1328,7 @@ int32_t __fastcall HelperFindEconTrigKey(const uint8_t* mod, int32_t target_id) 
     const auto* keys = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
     if (!keys) return -1;
     if (count >= 96 && !stellaris_sim::JzmcMayContainKey(mod, keys, count, target_id)) {
-        return -1; // 98%+ of 99.99% misses rejected in ~3 ns (zero thrash on <96-key tables)!
+        return -1;
     }
     return stellaris_sim::FindInt32KeySimd(keys, count, target_id);
 }
@@ -1344,24 +1343,23 @@ bool InstallEconTrigScanStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_t m
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Live: r8 = CModifier*, edi = target_id, r11 = cat_idx (preserved across stub!), r13/r14/r15/rsi/rbx/rbp/rdi non-volatile!
-    *p++ = 0x41u; *p++ = 0x53u; // push r11 (r11 used later at 0x0464522 if profiler enabled!)
+    *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xC1u; // mov rcx, r8 (mod)
-    *p++ = 0x89u; *p++ = 0xFAu;               // mov edx, edi (target_id)
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xC1u;
+    *p++ = 0x89u; *p++ = 0xFAu;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperFindEconTrigKey);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;               // call rax -> eax = idx or -1
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
-    *p++ = 0x85u; *p++ = 0xC0u;               // test eax, eax
-    if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false; // js miss_tgt
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u; // movsxd rdx, eax (expected by 0x004644C5!)
+    *p++ = 0x85u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false;
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xD0u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_EconTrig_BloomSimd", site_addr, orig, sizeof(orig), stub);
@@ -1376,34 +1374,32 @@ bool InstallEconCaller2ScanStub(uintptr_t site_addr) {
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
-    const uintptr_t miss_tgt = site_addr + 0x27u; // `xor ecx, ecx`
-    const uintptr_t hit_tgt  = site_addr + 0x6Bu; // `mov rax, [rdi+0x38]; add rcx, rcx; ...`
+    const uintptr_t miss_tgt = site_addr + 0x27u;
+    const uintptr_t hit_tgt  = site_addr + 0x6Bu;
 
     uint8_t* p = stub;
-    // Live: rdi = CModifier*, r11 = target_id (must preserve r11!)
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
-    *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xDAu; // mov edx, r11d
+    *p++ = 0x44u; *p++ = 0x89u; *p++ = 0xDAu;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperFindEconTrigKey);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;               // call rax -> eax = idx or -1
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     *p++ = 0x41u; *p++ = 0x5Bu;
-    *p++ = 0x85u; *p++ = 0xC0u;               // test eax, eax
-    if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false; // js miss_tgt
-    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xC8u; // movsxd rcx, eax
+    *p++ = 0x85u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x88u, miss_tgt)) return false;
+    *p++ = 0x48u; *p++ = 0x63u; *p++ = 0xC8u;
     if (!EmitRel32Jmp(p, hit_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_EconCaller2_Simd", site_addr, orig, sizeof(orig), stub);
 }
 
-// Out-of-Combat Ship Hangar Fast Path + Loop 4 Fusion/Prefetch + Leaf Clear
 struct ShipHangarModValSlot {
     const int32_t* mod_keys_ptr = nullptr;
     const int64_t* mod_vals_ptr = nullptr;
@@ -1500,13 +1496,11 @@ __forceinline void LoadShipHangarModsFast(uint8_t* ship,
         return;
     }
 
-    // Compact L2-resident TLS hangar-mod value cache (completely bypasses 4MB global J-ZMC!)
     ShipHangarModValSlot* slot = nullptr;
     uint32_t cur_node_gen = 0u;
     uint32_t cur_cmod_gen = 0u;
     bool     can_cache    = false;
     if (ship != null_sh && stellaris_ultra::IsModNodeGenTrackingReady()) {
-        // CShip::m_ModifierNode is at ship + 0xB38 (+0x08 = node_id, +0x108 = dirty)
         const int32_t node_id = *reinterpret_cast<const int32_t*>(ship + 0xB40u);
         if (node_id >= 0 && ship[0xC40u] == 0u) {
             cur_node_gen = stellaris_ultra::GetModNodeContentGen(static_cast<uint32_t>(node_id));
@@ -1538,7 +1532,6 @@ __forceinline void LoadShipHangarModsFast(uint8_t* ship,
     const __m128i va  = _mm_set1_epi32(k_a);
     const __m128i vb  = _mm_set1_epi32(k_b);
     int32_t k = 0;
-    // 2x unrolled baseline-SSE2 scan (8 int32 keys per iteration)
     for (; k + 8 <= count; k += 8) {
         const __m128i v0   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + k));
         const __m128i v1   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + k + 4));
@@ -1676,7 +1669,6 @@ __forceinline void UpdateSingleHangarFast(uint8_t* comp,
     const uint8_t* tmpl    = *reinterpret_cast<const uint8_t* const*>(comp + 0x08u);
     const int32_t base_cnt = *reinterpret_cast<const int32_t*>(tmpl + 0x1170u);
 
-    // Zero-modifier fast path (~95% of carriers/starbases): zero Mul1e5Exact & zero idiv 100000!
     int64_t max_fp = 0LL;
     if (mods.mult_a == 100000LL && mods.val_b == 0LL) [[likely]] {
         max_fp = static_cast<int64_t>(base_cnt) * 100000LL;
@@ -1696,7 +1688,6 @@ __forceinline void UpdateSingleHangarFast(uint8_t* comp,
     const int64_t mult_bf  = mods.val_bf + 100000LL;
     const int64_t base_reg = *reinterpret_cast<const int64_t*>(tmpl + 0x1178u);
 
-    // Hot saturation fast path: skip regen math & dirty cacheline stores when already full
     if (cur_cnt >= max_fp && cur_cd >= max_cd && base_reg >= 0LL && mult_bf >= 0LL) [[likely]] {
         if (cur_cnt != max_fp) *comp_cnt = max_fp;
         if (cur_cd  != max_cd) *comp_cd  = max_cd;
@@ -1879,7 +1870,6 @@ void __fastcall DetourShipWepHangar(uint8_t* ship) {
         return;
     }
     if (!valid) return;
-    // Read in_combat live so mid-day combat entry/exit is never stale in wtls
     const uint8_t* f_810 = *reinterpret_cast<const uint8_t* const*>(fleet + 0x810u);
     in_combat = (f_810 && *reinterpret_cast<const int32_t*>(f_810 + 0x32Cu) != 0 &&
                  *reinterpret_cast<const int32_t*>(fleet + 0x7B4u) != 0);
@@ -1889,7 +1879,6 @@ void __fastcall DetourShipWepHangar(uint8_t* ship) {
     }
 }
 
-// Fused 0x002EEA90 Loop 4 single-step fallback (tiny frame: 0 XMM saves, 0 /GS cookie)
 void __fastcall HelperLoop4ShipStep(uint8_t* const* const* ships_arr_slot, int64_t idx, int64_t total) noexcept {
     if (!ships_arr_slot) return;
     uint8_t* const* ships = *ships_arr_slot;
@@ -1917,7 +1906,6 @@ void __fastcall HelperLoop4ShipStep(uint8_t* const* const* ships_arr_slot, int64
         return;
     }
 
-    // ship->IsAlive() at [ship + 0x20]->v[+0x70]
     const uint8_t* s_iface = ship + 0x20u;
     const uintptr_t s_vt   = *reinterpret_cast<const uintptr_t*>(s_iface);
     const uintptr_t s_v14  = *reinterpret_cast<const uintptr_t*>(s_vt + 0x70u);
@@ -1928,7 +1916,13 @@ void __fastcall HelperLoop4ShipStep(uint8_t* const* const* ships_arr_slot, int64
 
     const uint32_t f510 = *reinterpret_cast<const uint32_t*>(ship + 0x510u);
     if (((f510 >> 5u) & 1u) == 0u && ((f510 >> 8u) & 1u) == 0u) {
+        const uint8_t* f_810 = *reinterpret_cast<const uint8_t* const*>(fleet + 0x810u);
+        in_combat = (f_810 && *reinterpret_cast<const int32_t*>(f_810 + 0x32Cu) != 0 &&
+                     *reinterpret_cast<const int32_t*>(fleet + 0x7B4u) != 0);
         RunShipWepHangarWithFleet(ship, fleet, in_combat, wtls);
+        if (in_combat) {
+            wtls.last_fleet_id = 0xFFFFFFFFu;
+        }
     }
 
     const int32_t cd = *reinterpret_cast<const int32_t*>(ship + 0xB1Cu);
@@ -1942,7 +1936,6 @@ void __fastcall HelperLoop4ShipStep(uint8_t* const* const* ships_arr_slot, int64
     }
 }
 
-// Full-Loop Fusion for 0x002EEA90 Loop 4 (single call per day, zero per-ship stub/TLS/XMM//GS overhead!)
 void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
                                    int64_t total,
                                    void* gamestate_r13) noexcept {
@@ -1959,7 +1952,7 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
     bool           last_valid     = false;
     bool           last_in_combat = false;
 
-    int32_t render_countdown = 1; // Fires at idx = 0, 1000, 2000, ...
+    int32_t render_countdown = 1;
     int32_t combat_work_cnt  = 0;
 
     for (int64_t idx = 0; idx < total; ++idx) {
@@ -1992,7 +1985,6 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
             }
 
             if (resolved && fleet_valid) [[likely]] {
-                // ship->IsAlive() at [ship + 0x20]->v[+0x70]
                 const uint8_t* s_iface = ship + 0x20u;
                 const uintptr_t s_vt   = *reinterpret_cast<const uintptr_t*>(s_iface);
                 const uintptr_t s_v14  = *reinterpret_cast<const uintptr_t*>(s_vt + 0x70u);
@@ -2029,7 +2021,6 @@ void __fastcall HelperLoop4ShipAll(uint8_t* const* const* ships_arr_slot,
             }
         }
 
-        // Pump mid-tick render check on normal 1000-ship cadence and every 64 active combat ships
         if (--render_countdown <= 0 || combat_work_cnt >= 64) [[unlikely]] {
             if (render_countdown <= 0) render_countdown = 1000;
             combat_work_cnt = 0;
@@ -2048,13 +2039,11 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
     if (!site_addr || !ships_arr_va) return false;
     uint8_t orig[11]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig))) return false;
-    // Verify exact 11B at 0x002EF420 / 0x002F00E0: `48 8B 05 <disp32> 48 8B 1C F8`
     if (orig[0] != 0x48u || orig[1] != 0x8Bu || orig[2] != 0x05u ||
         orig[7] != 0x48u || orig[8] != 0x8Bu || orig[9] != 0x1Cu || orig[10] != 0xF8u) {
         return false;
     }
 
-    // Prefer full-loop fusion (single call for entire Loop 4 -> jump to loop exit at resume_va + 0x38)
     const uintptr_t resume_va = site_addr + 0x9Fu;
     uint8_t resume_tail[56]{};
     static constexpr uint8_t kResumePrefix[28] = {
@@ -2096,19 +2085,19 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
                 if (stub && is_near) {
                     uint8_t* p = stub;
                     *p++ = 0x53u;
-                    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
-                    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-                    *p++ = 0x48u; *p++ = 0xB9u;                             // movabs rcx, ships_arr_va
+                    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+                    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+                    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+                    *p++ = 0x48u; *p++ = 0xB9u;
                     const uint64_t arr_va = static_cast<uint64_t>(ships_arr_va);
                     std::memcpy(p, &arr_va, 8u); p += 8u;
-                    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u;               // mov rdx, r12 (total)
-                    *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE8u;               // mov r8, r13 (gamestate)
-                    *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, HelperLoop4ShipAll
+                    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u;
+                    *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE8u;
+                    *p++ = 0x48u; *p++ = 0xB8u;
                     const uint64_t fn_va = reinterpret_cast<uint64_t>(&HelperLoop4ShipAll);
                     std::memcpy(p, &fn_va, 8u); p += 8u;
-                    *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
+                    *p++ = 0xFFu; *p++ = 0xD0u;
+                    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
                     *p++ = 0x5Bu;
                     if (EmitRel32Jmp(p, exit_va) &&
                         perf_hook::InstallRawNear5Jump("STELLARIS_Loop4_ShipFuseAll", site_addr, orig, sizeof(orig), stub)) {
@@ -2118,26 +2107,25 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
             }
         }
 
-        // Per-ship Loop 4 fusion fallback (if loop tail differs)
         if (std::memcmp(resume_tail, kResumePrefix, 5u) == 0) {
             bool is_near = false;
             uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 64u, &is_near));
             if (stub && is_near) {
                 uint8_t* p = stub;
                 *p++ = 0x53u;
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-                *p++ = 0x48u; *p++ = 0xB9u;                             // movabs rcx, ships_arr_va
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+                *p++ = 0x48u; *p++ = 0xB9u;
                 const uint64_t arr_va = static_cast<uint64_t>(ships_arr_va);
                 std::memcpy(p, &arr_va, 8u); p += 8u;
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;               // mov rdx, rdi
-                *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE0u;               // mov r8, r12
-                *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, HelperLoop4ShipStep
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xFAu;
+                *p++ = 0x4Du; *p++ = 0x89u; *p++ = 0xE0u;
+                *p++ = 0x48u; *p++ = 0xB8u;
                 const uint64_t fn_va = reinterpret_cast<uint64_t>(&HelperLoop4ShipStep);
                 std::memcpy(p, &fn_va, 8u); p += 8u;
-                *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
+                *p++ = 0xFFu; *p++ = 0xD0u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
                 *p++ = 0x5Bu;
                 if (EmitRel32Jmp(p, resume_va) &&
                     perf_hook::InstallRawNear5Jump("STELLARIS_Loop4_ShipFuse", site_addr, orig, sizeof(orig), stub)) {
@@ -2147,7 +2135,6 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
         }
     }
 
-    // Fallback prefetch-only stub if hangar detour is disabled
     bool is_near = false;
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 160u, &is_near));
     if (!stub || !is_near) return false;
@@ -2156,29 +2143,29 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t arr_va = static_cast<uint64_t>(ships_arr_va);
     std::memcpy(p, &arr_va, 8u); p += 8u;
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u;                   // mov rax, [rax]
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x1Cu; *p++ = 0xF8u;     // mov rbx, [rax + rdi*8]
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x00u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x1Cu; *p++ = 0xF8u;
 
-    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x57u; *p++ = 0x04u;     // lea rdx, [rdi + 4]
-    *p++ = 0x4Cu; *p++ = 0x39u; *p++ = 0xE2u;                   // cmp rdx, r12
+    *p++ = 0x48u; *p++ = 0x8Du; *p++ = 0x57u; *p++ = 0x04u;
+    *p++ = 0x4Cu; *p++ = 0x39u; *p++ = 0xE2u;
     uint8_t* jae_done = p;
-    *p++ = 0x73u; *p++ = 0x00u;                                 // jae .done
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x0Cu; *p++ = 0xD0u;     // prefetcht0 [rax + rdx*8]
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x14u; *p++ = 0xD0u;     // mov rdx, [rax + rdx*8]
-    *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xD2u;                   // test rdx, rdx
+    *p++ = 0x73u; *p++ = 0x00u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x0Cu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x14u; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xD2u;
     uint8_t* jz_done = p;
-    *p++ = 0x74u; *p++ = 0x00u;                                 // jz .done
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x4Au; *p++ = 0x20u;     // prefetcht0 [rdx + 0x20]
+    *p++ = 0x74u; *p++ = 0x00u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x4Au; *p++ = 0x20u;
     *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x8Au;
-    *p++ = 0x10u; *p++ = 0x05u; *p++ = 0x00u; *p++ = 0x00u;     // prefetcht0 [rdx + 0x510]
+    *p++ = 0x10u; *p++ = 0x05u; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x8Au;
-    *p++ = 0x58u; *p++ = 0x0Au; *p++ = 0x00u; *p++ = 0x00u;     // prefetcht0 [rdx + 0xA58]
+    *p++ = 0x58u; *p++ = 0x0Au; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x8Au;
-    *p++ = 0x70u; *p++ = 0x0Au; *p++ = 0x00u; *p++ = 0x00u;     // prefetcht0 [rdx + 0xA70]
+    *p++ = 0x70u; *p++ = 0x0Au; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x8Au;
-    *p++ = 0x1Cu; *p++ = 0x0Bu; *p++ = 0x00u; *p++ = 0x00u;     // prefetcht0 [rdx + 0xB1C]
+    *p++ = 0x1Cu; *p++ = 0x0Bu; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x8Au;
-    *p++ = 0x88u; *p++ = 0x0Bu; *p++ = 0x00u; *p++ = 0x00u;     // prefetcht0 [rdx + 0xB88]
+    *p++ = 0x88u; *p++ = 0x0Bu; *p++ = 0x00u; *p++ = 0x00u;
 
     jae_done[1] = static_cast<uint8_t>(p - (jae_done + 2));
     jz_done[1]  = static_cast<uint8_t>(p - (jz_done + 2));
@@ -2188,13 +2175,11 @@ bool InstallLoop2ShipPrefetchStub(uintptr_t site_addr, uintptr_t ships_arr_va) {
 }
 
 // Pure-asm W^X near stub for true LTCG pure leaf 0x001C6CE0 (ZERO register clobbers!)
-// Skips stack frame setup & dirty `[rcx + 0x14] = 0` write when `[rcx + 0x14] == 0`.
 bool InstallArrClearZeroLeafStub(uintptr_t fn_addr, uint8_t near_len) {
     if (!fn_addr || near_len < 5u || near_len > 16u) return false;
     uint8_t orig[16]{};
     if (!perf_hook::SafeReadBytes(fn_addr, orig, near_len)) return false;
 
-    // Verify every instruction in [0..near_len) is position-independent (no RIP-rel, branch, or ENDBR64)
     size_t pos = 0u;
     while (pos < near_len) {
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(orig + pos, near_len - pos);
@@ -2213,7 +2198,6 @@ bool InstallArrClearZeroLeafStub(uintptr_t fn_addr, uint8_t near_len) {
     *p++ = 0x83u; *p++ = 0x79u; *p++ = 0x14u; *p++ = 0x00u;
     *p++ = 0x74u;
     *p++ = static_cast<uint8_t>(near_len + 5u);
-    // Relocated prologue bytes of 0x001C6CE0 (zero register clobbers)
     std::memcpy(p, orig, near_len);
     p += near_len;
     if (!EmitRel32Jmp(p, fn_addr + near_len)) return false;
@@ -2222,7 +2206,6 @@ bool InstallArrClearZeroLeafStub(uintptr_t fn_addr, uint8_t near_len) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_ArrClearZero_Leaf", fn_addr, orig, near_len, stub);
 }
 
-// CollectFleetAuraSources O(F*S^2) -> O(F*S) Dedup (0x00EADC96)
 struct AuraDedupTls {
     static constexpr uint32_t kSlots = 2048u;
     static constexpr uint32_t kMask  = kSlots - 1u;
@@ -2311,27 +2294,25 @@ bool InstallAuraDedupStub(uintptr_t site_addr, uintptr_t dup_tgt, uintptr_t new_
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Live non-volatiles: r13 = out_struct, ebx = ship_id, r12 = ship, r14 = i, rbp
     *p++ = 0x56u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u; // mov rsi, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE9u; // mov rcx, r13
-    *p++ = 0x89u; *p++ = 0xDAu;               // mov edx, ebx
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE9u;
+    *p++ = 0x89u; *p++ = 0xDAu;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperAuraArray30Contains);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;               // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u; // mov rsp, rsi
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
     *p++ = 0x5Eu;
-    *p++ = 0x84u; *p++ = 0xC0u;               // test al, al
-    if (!EmitRel32Jcc(p, 0x85u, dup_tgt)) return false; // jnz dup_tgt
+    *p++ = 0x84u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x85u, dup_tgt)) return false;
     if (!EmitRel32Jmp(p, new_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_AuraSources_DedupO1", site_addr, orig, sizeof(orig), stub);
 }
 
-// CModifier::CopyScaled (0x002D72A0) — Dynamic L1 field_9C Bitset + Bulk Memcpy
 struct Mod9cBitsetSnap {
     const uint8_t* db   = nullptr;
     int32_t        cnt  = 0;
@@ -2407,7 +2388,6 @@ void __fastcall DetourCModCopyScaled(uint8_t* dst, const uint8_t* src, int64_t s
         return;
     }
 
-    // Safety guard: ensure reserved capacities actually cover src_vals_cnt
     if (*reinterpret_cast<const int32_t*>(dst + 0x18u) < src_vals_cnt ||
         *reinterpret_cast<const int32_t*>(dst + 0x40u) < src_vals_cnt) {
         g_orig_cmod_copy_scaled(dst, src, scale);
@@ -2437,7 +2417,6 @@ void __fastcall DetourCModCopyScaled(uint8_t* dst, const uint8_t* src, int64_t s
 
     int32_t out_n = 0;
     if (scale == 100000LL) {
-        // Bulk memcpy fast-path when ALL entries pass field_9C and src_keys aligns with src_entries
         bool all_pass = (src_keys != nullptr && src_keys_cnt == src_vals_cnt);
         if (all_pass) {
             int32_t i = 0;
@@ -2498,7 +2477,6 @@ void __fastcall DetourCModCopyScaled(uint8_t* dst, const uint8_t* src, int64_t s
     stellaris_lategame::BumpCModMutGen(dst);
 }
 
-// CCountry::GetOpinionOf (0x007D4400) — Worker-Phase TLS L1 + 256-Shard Seqlock L2
 struct OpinionSlot {
     const void* a   = nullptr;
     const void* b   = nullptr;
@@ -2557,7 +2535,7 @@ __forceinline bool OpinionL2Lookup(uint32_t h, const void* a, const void* b, uin
 
 __forceinline void OpinionL2Store(uint32_t h, const void* a, const void* b, uint32_t ep, int32_t val) noexcept {
     auto& shard = g_opinion_l2[(h >> 6u) & (kOpinionL2Shards - 1u)];
-    if (shard.wr_lock.exchange(1u, std::memory_order_acquire) != 0u) return; // non-blocking: skip on contention
+    if (shard.wr_lock.exchange(1u, std::memory_order_acquire) != 0u) return;
     const uint32_t idx = h & OpinionL2Shard::kMask;
     auto& e0 = shard.entries[idx];
     auto& e1 = shard.entries[(idx + 1u) & OpinionL2Shard::kMask];
@@ -2613,7 +2591,6 @@ uint64_t __fastcall DetourFocusRefreshCards(void* a1, void* a2, uint64_t a3, uin
 }
 
 int32_t __fastcall DetourGetOpinionOf(const void* a, const void* b, void* tooltip_or_null) {
-    // Strictly read-only worker threads, ParallelFor MT batch, OR main-thread scoped read-only windows
     if (tooltip_or_null != nullptr || !a || !b ||
         (GetCurrentThreadId() == g_main_tid && t_parfor_mt_depth == 0u && t_opinion_main_ro_depth == 0u)) {
         return g_orig_get_opinion_of(a, b, tooltip_or_null);
@@ -2640,7 +2617,6 @@ int32_t __fastcall DetourGetOpinionOf(const void* a, const void* b, void* toolti
     return res;
 }
 
-// CCountry::UpdateCasusBelli (0x0076F440 + 0x0076F542)
 struct CbPairKey {
     const void* cb;
     const void* target;
@@ -2720,34 +2696,33 @@ bool InstallCbLoopHoistStub(uintptr_t site_addr, uintptr_t exit_tgt) {
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // On r13d == 0 (first CB of each UpdateCasusBelli call), bump dedup gen & check war capability once.
-    *p++ = 0x45u; *p++ = 0x85u; *p++ = 0xEDu; // test r13d, r13d
-    *p++ = 0x75u; uint8_t* jnz_rel = p++;     // jnz .fast_orig
-    *p++ = 0x51u;                             // push rcx
-    *p++ = 0x52u;                             // push rdx
-    *p++ = 0x41u; *p++ = 0x50u;               // push r8
-    *p++ = 0x41u; *p++ = 0x51u;               // push r9
-    *p++ = 0x41u; *p++ = 0x52u;               // push r10
-    *p++ = 0x41u; *p++ = 0x53u;               // push r11
-    *p++ = 0x56u;                             // push rsi
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u; // mov rsi, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE1u; // mov rcx, r12
-    *p++ = 0x48u; *p++ = 0xB8u;               // mov rax, &HelperCbLoop2Enter
+    *p++ = 0x45u; *p++ = 0x85u; *p++ = 0xEDu;
+    *p++ = 0x75u; uint8_t* jnz_rel = p++;
+    *p++ = 0x51u;
+    *p++ = 0x52u;
+    *p++ = 0x41u; *p++ = 0x50u;
+    *p++ = 0x41u; *p++ = 0x51u;
+    *p++ = 0x41u; *p++ = 0x52u;
+    *p++ = 0x41u; *p++ = 0x53u;
+    *p++ = 0x56u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE1u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperCbLoop2Enter);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;               // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u; // mov rsp, rsi
-    *p++ = 0x5Eu;                             // pop rsi
-    *p++ = 0x41u; *p++ = 0x5Bu;               // pop r11
-    *p++ = 0x41u; *p++ = 0x5Au;               // pop r10
-    *p++ = 0x41u; *p++ = 0x59u;               // pop r9
-    *p++ = 0x41u; *p++ = 0x58u;               // pop r8
-    *p++ = 0x5Au;                             // pop rdx
-    *p++ = 0x59u;                             // pop rcx
-    *p++ = 0x84u; *p++ = 0xC0u;               // test al, al
-    if (!EmitRel32Jcc(p, 0x84u, exit_tgt)) return false; // jz exit_tgt
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
+    *p++ = 0x5Eu;
+    *p++ = 0x41u; *p++ = 0x5Bu;
+    *p++ = 0x41u; *p++ = 0x5Au;
+    *p++ = 0x41u; *p++ = 0x59u;
+    *p++ = 0x41u; *p++ = 0x58u;
+    *p++ = 0x5Au;
+    *p++ = 0x59u;
+    *p++ = 0x84u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x84u, exit_tgt)) return false;
     *jnz_rel = static_cast<uint8_t>(p - (jnz_rel + 1));
     std::memcpy(p, orig, sizeof(orig)); p += sizeof(orig);
     if (!EmitRel32Jmp(p, site_addr + sizeof(orig))) return false;
@@ -2765,31 +2740,29 @@ bool InstallCbDedupStub(uintptr_t site_addr, uintptr_t dup_tgt, uintptr_t new_tg
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Live: [rbp+0x18] = arr, [rbp+0x24] = cnt, rdi = cb, rbx = target
     *p++ = 0x50u;
     *p++ = 0x56u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u; // mov rsi, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Du; *p++ = 0x18u; // mov rcx, [rbp+0x18]
-    *p++ = 0x8Bu; *p++ = 0x55u; *p++ = 0x24u;               // mov edx, [rbp+0x24]
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Du; *p++ = 0x18u;
+    *p++ = 0x8Bu; *p++ = 0x55u; *p++ = 0x24u;
     *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xF8u;
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xD9u;               // mov r9, rbx
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xD9u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperExistingCbContains);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;               // mov rsp, rsi
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
     *p++ = 0x5Eu;
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x08u; // add rsp, 8
-    *p++ = 0x84u; *p++ = 0xC0u;                             // test al, al
-    if (!EmitRel32Jcc(p, 0x85u, dup_tgt)) return false;     // jnz dup_tgt
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xC4u; *p++ = 0x08u;
+    *p++ = 0x84u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x85u, dup_tgt)) return false;
     if (!EmitRel32Jmp(p, new_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_CasusBelli_DedupO1", site_addr, orig, sizeof(orig), stub);
 }
 
-// MurmurHash3_x86_32 One-Shot (0x01CFDAB0) + Twin 16B Dirty-Hash Sites
 uint32_t __fastcall DetourMmh3OneShot(uint32_t seed, const void* data, int32_t len) {
     return MurmurHash3OneShotFast(seed, data, len);
 }
@@ -2841,7 +2814,6 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
         return;
     }
 
-    // CFleet::m_ModifierNode is at obj + 0x10A8 (+0x08 = node_id at 0x10B0, +0x50 = CModifier at 0x10F8, +0x108 = dirty at 0x11B0)
     DirtyHashCacheSlot* slot = nullptr;
     uint32_t cur_node_gen = 0u;
     uint32_t cur_cmod_gen = 0u;
@@ -2875,7 +2847,7 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
                     slot->hash == old_h &&
                     slot->first_q0 == fq0 && slot->first_q1 == fq1 &&
                     slot->last_q0 == lq0 && slot->last_q1 == lq1) {
-                    return; // Confirmed unmodified fleet modifier node -> skip MurmurHash3!
+                    return;
                 }
             }
         }
@@ -2912,24 +2884,22 @@ bool InstallDirtyHash16BStub(const char* name, uintptr_t site_addr, uintptr_t do
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Note: original path leaves ebp = old_hash or 0, esi = len; at done_tgt (`mov rcx, rdi; call 0xd8ce80`) only rdi & non-volatiles matter.
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
     *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperDirtyHash16B);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     if (!EmitRel32Jmp(p, done_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump(name, site_addr, orig, sizeof(orig), stub);
 }
 
-// CFixedPoint::SinTaylor (0x01D03EC0) — 12-Cycle Branchless Magic Math
 int64_t* __fastcall DetourSinTaylor(int64_t* out_val, const int64_t* in_val) {
     if (!out_val || !in_val) return g_orig_sin_taylor(out_val, in_val);
     const int64_t x = *in_val;
@@ -2940,10 +2910,8 @@ int64_t* __fastcall DetourSinTaylor(int64_t* out_val, const int64_t* in_val) {
     return g_orig_sin_taylor(out_val, in_val);
 }
 
-// CFleetCombat::Update (0x00E905C0) & UpdateCombatCenter (0x00E93D20)
 void __fastcall DetourFcUpdate(uint8_t* fc) {
     if (!fc) return;
-    // Mathematically exact peaceful-fleet fast-exit (verified: skips 0xD6FAD0 + 6 cold cache lines!)
     if (((*reinterpret_cast<const uint32_t*>(fc + 0x16Cu) |
           static_cast<uint32_t>(fc[0x170u]) |
           *reinterpret_cast<const uint32_t*>(fc + 0x1Cu)) == 0u) &&
@@ -2998,13 +2966,12 @@ __forceinline uint32_t ResolveFcSystemIdDirect(const uint8_t* fc) noexcept {
     return sys ? *reinterpret_cast<const uint32_t*>(sys + 0x08u) : 0xFFFFFFFFu;
 }
 
-// Bit-exact peaceful UpdateCombatCenter (n == 0 -> div_cnt == 1 -> sum_x/1 == sum_x for all int64_t!)
 __forceinline void UpdateFcCenterPeaceful(uint8_t* fc) noexcept {
     const uint32_t sys_id = ResolveFcSystemIdDirect(fc);
     if (*reinterpret_cast<const uint32_t*>(fc + 0x68u) == sys_id &&
         *reinterpret_cast<const int64_t*>(fc + 0x60u)  == 0LL &&
         *reinterpret_cast<const uint16_t*>(fc + 0x6Cu) == 0u) {
-        return; // Zero writes!
+        return;
     }
     if (*reinterpret_cast<const int64_t*>(fc + 0x60u)  != 0LL)    *reinterpret_cast<int64_t*>(fc + 0x60u)  = 0LL;
     if (*reinterpret_cast<const uint32_t*>(fc + 0x68u) != sys_id) *reinterpret_cast<uint32_t*>(fc + 0x68u) = sys_id;
@@ -3037,7 +3004,6 @@ void __fastcall DetourFcCenter(uint8_t* fc) {
 
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t fid = *reinterpret_cast<const uint32_t*>(entries + static_cast<size_t>(i) * 16u + 8u);
-            // Resolve enemy fleet ONCE per iteration (eliminates 4-5x redundant pool lookups!)
             const uint8_t* ef = ResolveObjByPool(g_fleet_pool_slot, g_null_fleet_slot, fid, 0x30u);
             if (!ef) continue;
             const uint32_t eflags = *reinterpret_cast<const uint32_t*>(ef + 0x1268u);
@@ -3097,7 +3063,6 @@ void __fastcall DetourFcCenter(uint8_t* fc) {
     if (*reinterpret_cast<const uint16_t*>(fc + 0x6Cu) != 0u)        *reinterpret_cast<uint16_t*>(fc + 0x6Cu) = 0u;
 }
 
-// Verified 0x00E8E080: when [fc + 0x1C] == 0, vanilla skips all loops and tail-calls UpdateCombatCenter(fc)!
 void __fastcall DetourFcUpdateM8(uint8_t* fc, void* arg2) {
     if (fc && *reinterpret_cast<const int32_t*>(fc + 0x1Cu) == 0 &&
         g_galactic_db_slot && g_invalid_gal_slot) {
@@ -3107,7 +3072,6 @@ void __fastcall DetourFcUpdateM8(uint8_t* fc, void* arg2) {
     g_orig_fc_update_m8(fc, arg2);
 }
 
-// CommitShipMovement (0x00F5D65D) + UpdateMovementParallel Early-Out (0x00DB994F)
 bool InstallCommitShipDirtyFirstStub(uintptr_t site_addr, uintptr_t skip_tgt, uintptr_t copy_tgt) {
     bool is_near = false;
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 64u, &is_near));
@@ -3120,10 +3084,8 @@ bool InstallCommitShipDirtyFirstStub(uintptr_t site_addr, uintptr_t skip_tgt, ui
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Check `cmp byte ptr [rdi + 0x1320], 0; je skip_tgt` FIRST (before virtual IsAlive!)
     *p++ = 0x80u; *p++ = 0xBFu; *p++ = 0x20u; *p++ = 0x13u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
     if (!EmitRel32Jcc(p, 0x84u, skip_tgt)) return false;
-    // Replay `mov rax, [rdi+0x20]; lea rcx, [rdi+0x20]; call [rax+0x70]; test al, al; je skip_tgt`
     std::memcpy(p, orig, sizeof(orig)); p += sizeof(orig);
     *p++ = 0x84u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x84u, skip_tgt)) return false;
@@ -3145,7 +3107,6 @@ bool InstallShipMovBit58EarlyOutStub(uintptr_t site_addr, uintptr_t ret_tgt) {
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Check `test dword ptr [rbx + 0x510], 0x120; jnz ret_tgt` BEFORE 78B staging copy & [rbx+0x1320]=1!
     *p++ = 0xF7u; *p++ = 0x83u; *p++ = 0x10u; *p++ = 0x05u; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x20u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u;
     if (!EmitRel32Jcc(p, 0x85u, ret_tgt)) return false;
@@ -3155,7 +3116,6 @@ bool InstallShipMovBit58EarlyOutStub(uintptr_t site_addr, uintptr_t ret_tgt) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_ShipMov_Bit58Early", site_addr, orig, sizeof(orig), stub);
 }
 
-// CFleetMovement::ApplyMovementSerial (0x00F51015) — Bit-9 Check Before 0x0D90AA0
 bool InstallApplyMovFlagReorderStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     bool is_near = false;
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 48u, &is_near));
@@ -3174,7 +3134,6 @@ bool InstallApplyMovFlagReorderStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     *p++ = 0xF7u; *p++ = 0x81u; *p++ = 0x68u; *p++ = 0x12u; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x00u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u;
     if (!EmitRel32Jcc(p, 0x84u, skip_tgt)) return false;
-    // Rare interstellar fleet (bit 9 == 1): call 0x00D90AA0(rcx) and resume at site_addr + 9
     const int64_t rel_c = static_cast<int64_t>(call_tgt) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(p) + 5);
     if (rel_c < INT32_MIN || rel_c > INT32_MAX) return false;
     *p++ = 0xE8u;
@@ -3185,7 +3144,6 @@ bool InstallApplyMovFlagReorderStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_ApplyMov_FlagReorder", site_addr, orig, sizeof(orig), stub);
 }
 
-// CPlanetDecision::Potential (0x004E8865) — Country-Level CPrerequisites TLS Memo
 struct DecPrereqSlot {
     const void* decision = nullptr;
     const void* country  = nullptr;
@@ -3205,14 +3163,19 @@ uint8_t __fastcall HelperDecisionCheckPrereqs(const uint8_t* decision, const voi
     const int32_t cnt = *reinterpret_cast<const int32_t*>(decision + 0xC1Cu);
     if (cnt <= 0) return 1u;
 
-    const uint32_t ep = g_deep_epoch.load(std::memory_order_acquire);
-    const uint32_t h  = static_cast<uint32_t>(
-        ((reinterpret_cast<uintptr_t>(decision) >> 4u) * 0x9E3779B97F4A7C15ULL) ^
-        ((reinterpret_cast<uintptr_t>(country) >> 5u) * 0xBF58476D1CE4E5B9ULL));
-    auto& s0 = t_dec_prereq.slots[h & DecPrereqTls::kMask];
-    if (s0.ep == ep && s0.decision == decision && s0.country == country) return s0.pass;
-    auto& s1 = t_dec_prereq.slots[(h + 1u) & DecPrereqTls::kMask];
-    if (s1.ep == ep && s1.decision == decision && s1.country == country) return s1.pass;
+    const bool use_cache = IsInReadOnlyParForContext();
+    const uint32_t ep = use_cache ? g_deep_epoch.load(std::memory_order_acquire) : 0u;
+    DecPrereqSlot* s0 = nullptr;
+    DecPrereqSlot* s1 = nullptr;
+    if (use_cache) {
+        const uint32_t h  = static_cast<uint32_t>(
+            ((reinterpret_cast<uintptr_t>(decision) >> 4u) * 0x9E3779B97F4A7C15ULL) ^
+            ((reinterpret_cast<uintptr_t>(country) >> 5u) * 0xBF58476D1CE4E5B9ULL));
+        s0 = &t_dec_prereq.slots[h & DecPrereqTls::kMask];
+        if (s0->ep == ep && s0->decision == decision && s0->country == country) return s0->pass;
+        s1 = &t_dec_prereq.slots[(h + 1u) & DecPrereqTls::kMask];
+        if (s1->ep == ep && s1->decision == decision && s1->country == country) return s1->pass;
+    }
 
     using FnPrereq = uint8_t(__fastcall*)(const void* prereq, const void* country, void* out_str, uint8_t flag);
     const void* const* arr = *reinterpret_cast<const void* const* const*>(decision + 0xC10u);
@@ -3226,11 +3189,13 @@ uint8_t __fastcall HelperDecisionCheckPrereqs(const uint8_t* decision, const voi
         }
     }
 
-    auto& dst = (s0.ep != ep) ? s0 : s1;
-    dst.decision = decision;
-    dst.country  = country;
-    dst.pass     = ok;
-    dst.ep       = ep;
+    if (use_cache) {
+        auto& dst = (s0->ep != ep) ? *s0 : *s1;
+        dst.decision = decision;
+        dst.country  = country;
+        dst.pass     = ok;
+        dst.ep       = ep;
+    }
     return ok;
 }
 
@@ -3247,25 +3212,24 @@ bool InstallDecPrereqMemoStub(uintptr_t site_addr, uintptr_t pass_tgt, uintptr_t
     // Maintain original `xor r13d, r13d`! Live: rdi = decision, rsi = country, r14/r12/rbp non-volatile.
     *p++ = 0x45u; *p++ = 0x33u; *p++ = 0xEDu;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u; // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u; // mov rcx, rdi (decision)
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u; // mov rdx, rsi (country)
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF9u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF2u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperDecisionCheckPrereqs);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu; // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
-    *p++ = 0x84u; *p++ = 0xC0u; // test al, al
-    if (!EmitRel32Jcc(p, 0x84u, fail_tgt)) return false; // jz fail_tgt
+    *p++ = 0x84u; *p++ = 0xC0u;
+    if (!EmitRel32Jcc(p, 0x84u, fail_tgt)) return false;
     if (!EmitRel32Jmp(p, pass_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_DecPrereq_Memo", site_addr, orig, sizeof(orig), stub);
 }
 
-// COrbitTarget::IsValid (0x00F59A60) & Wrapper (0x00A0F8C0) — 4-Pool Devirt + ParFor TLS
 struct alignas(64) OrbitPoolDesc {
     const uint8_t* const*    pool_slot      = nullptr;
     const uint8_t* const*    null_slot      = nullptr;
@@ -3273,7 +3237,7 @@ struct alignas(64) OrbitPoolDesc {
     uint8_t                  vfn_off        = 0u;
     bool                     valid          = false;
     std::atomic<uintptr_t>   vt_true{0u};
-    std::atomic<int8_t>      null_const_res{-1}; // -1 = unknown, 0/1 = proven const, -2 = dynamic
+    std::atomic<int8_t>      null_const_res{-1};
 };
 
 alignas(64) OrbitPoolDesc g_orbit_pools[4]{};
@@ -3369,7 +3333,6 @@ bool DecodeOrbitPoolsFromFn(uintptr_t fn_addr) noexcept {
     }
     if (found_sub != 3u) return false;
 
-    // Locate `cmp r8d, 1; jne default` -> fallthrough is case 4
     while (pos + 6u <= sizeof(head)) {
         if (head[pos] == 0x41u && head[pos + 1u] == 0x83u && head[pos + 2u] == 0xF8u && head[pos + 3u] == 0x01u) {
             const size_t j = pos + 4u;
@@ -3394,7 +3357,6 @@ bool DecodeOrbitPoolsFromFn(uintptr_t fn_addr) noexcept {
 }
 
 __forceinline uint8_t EvalOrbitIsValidFast(uint32_t id, uint8_t type) noexcept {
-    // 256-slot (4 KB L1-resident) TLS cache ONLY inside read-only ParFor contexts
     const bool in_ro = IsInReadOnlyParForContext();
     uint32_t ep = 0u;
     OrbitValidSlot* cache_slot = nullptr;
@@ -3476,7 +3438,6 @@ __forceinline uint8_t EvalOrbitIsValidFast(uint32_t id, uint8_t type) noexcept {
 void __fastcall DetourOrbitIsValid(uint8_t* out_bool, const uint8_t* handle) {
     if (!out_bool || !handle) return;
     const uint8_t type = handle[4];
-    // Bit-exact match with 0x00F59A8C: unknown type leaves *out_bool untouched!
     if (type < 1u || type > 4u) return;
     if (!g_orbit_pools_ready) {
         g_orig_orbit_is_valid(out_bool, handle);
@@ -3496,7 +3457,6 @@ uint8_t __fastcall DetourOrbitIsValidWrap(const uint8_t* orbit_obj) {
     return EvalOrbitIsValidFast(id, type);
 }
 
-// 2D CPdxArray<int64_t> Copy (0x00463E90) — Zero 0B memcpy + Baseline SSE2 Inline
 uint8_t* __fastcall DetourArr2dCopy(const uint8_t* src_first, const uint8_t* src_last, uint8_t* dst_first) {
     using FnAlloc = void*(__fastcall*)(void* alloc, size_t bytes, size_t align);
     using FnFree  = void(__fastcall*)(void* alloc, void* ptr);
@@ -3557,7 +3517,6 @@ uint8_t* __fastcall DetourArr2dCopy(const uint8_t* src_first, const uint8_t* src
     return d;
 }
 
-// 0x00E8ED70 Uncloaked Fleet Skip (0x00E8F0B5 -> 0x00E8F0FA)
 bool InstallE8ed70UncloakedSkipStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     bool is_near = false;
     uint8_t* stub = static_cast<uint8_t*>(perf_hook::AllocNearStubForAnchor(site_addr, 48u, &is_near));
@@ -3577,7 +3536,6 @@ bool InstallE8ed70UncloakedSkipStub(uintptr_t site_addr, uintptr_t skip_tgt) {
     return perf_hook::InstallRawNear5Jump("STELLARIS_E8ED70_UncloakedSkip", site_addr, orig, sizeof(orig), stub);
 }
 
-// UpdateSystemVisibility Surveyed Scan O(N^2) -> O(1) (0x007BC2EA)
 struct SurveyedTls {
     static constexpr uint32_t kSlots = 4096u;
     static constexpr uint32_t kMask  = kSlots - 1u;
@@ -3655,39 +3613,37 @@ bool InstallVisSysSurveyedStub(uintptr_t site_addr, uintptr_t hit_tgt, uintptr_t
     if (std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) return false;
 
     uint8_t* p = stub;
-    // Live: r11 = vis_arr (MUST preserve r11!), r15 = ctx, rbx = sys, rdi = sys_idx
     *p++ = 0x41u; *p++ = 0x53u;
     *p++ = 0x56u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u; // mov rsi, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x18u; // mov rcx, [r15 + 0x18] (country)
-    *p++ = 0x8Bu; *p++ = 0x53u; *p++ = 0x08u;               // mov edx, [rbx + 0x08] (sys_id)
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+    *p++ = 0x49u; *p++ = 0x8Bu; *p++ = 0x4Fu; *p++ = 0x18u;
+    *p++ = 0x8Bu; *p++ = 0x53u; *p++ = 0x08u;
     *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn = reinterpret_cast<uint64_t>(&HelperSurveyedContains);
     std::memcpy(p, &fn, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u; // call rax
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u; // mov rsp, rsi
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
     *p++ = 0x5Eu;
     *p++ = 0x41u; *p++ = 0x5Bu;
-    *p++ = 0x84u; *p++ = 0xC0u; // test al, al
+    *p++ = 0x84u; *p++ = 0xC0u;
     if (!EmitRel32Jcc(p, 0x85u, hit_tgt)) return false;
     if (!EmitRel32Jmp(p, miss_tgt)) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_VisSys_SurveyedO1", site_addr, orig, sizeof(orig), stub);
 }
 
-} // namespace
+}
 
 int64_t SinTaylorFastExact(int64_t x_in) noexcept {
-    // Bit-exact with 0x01D03EC0 for 0 <= x <= 160000: x^k <= 2^21 so x^k * x < 2^38 (no overflow).
     const uint64_t x  = static_cast<uint64_t>(x_in);
     const uint64_t x2 = __umulh(x  * x, 0x29F16B11C6D1E109ULL) >> 14u;
     const uint64_t x3 = __umulh(x2 * x, 0x29F16B11C6D1E109ULL) >> 14u;
     const uint64_t x4 = __umulh(x3 * x, 0x29F16B11C6D1E109ULL) >> 14u;
     const uint64_t x5 = __umulh(x4 * x, 0x29F16B11C6D1E109ULL) >> 14u;
-    const uint64_t t3 = (x3 * 0x2AAAAAABULL) >> 32u; // exact x3 / 6 for x3 < 2^28
-    const uint64_t t5 = (x5 * 0x88888889ULL) >> 38u; // exact x5 / 120 for x5 < 2^28
+    const uint64_t t3 = (x3 * 0x2AAAAAABULL) >> 32u;
+    const uint64_t t5 = (x5 * 0x88888889ULL) >> 38u;
     return static_cast<int64_t>(x - t3 + t5);
 }
 
@@ -3696,7 +3652,6 @@ uint32_t MurmurHash3OneShotFast(uint32_t seed, const void* data, int32_t len) no
     return ckit::crypto::MurmurHash3_32_Stream(static_cast<const uint8_t*>(data), n, seed);
 }
 
-// Zero-Allocation Fused CTechManager::HasEnoughTierTechs (0x008FD9F0)
 bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
     uint8_t buf[0x120u]{};
     if (!perf_hook::SafeReadBytes(fn_va, buf, sizeof(buf))) return false;
@@ -3706,7 +3661,6 @@ bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
     uintptr_t get_techs_va = 0u;
 
     for (size_t i = 0u; i + 10u <= sizeof(buf); ++i) {
-        // `mov rcx, [rip+disp32]; cmp eax, [rcx+0x64]` -> g_tech_tier_db
         if (!tier_db_va &&
             buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x0Du &&
             buf[i + 7u] == 0x3Bu && buf[i + 8u] == 0x41u && buf[i + 9u] == 0x64u) {
@@ -3714,7 +3668,6 @@ bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
             std::memcpy(&rel, buf + i + 3u, 4u);
             tier_db_va = fn_va + i + 7u + static_cast<intptr_t>(rel);
         }
-        // `mov rbx, [rip+disp32]; test rbx, rbx` -> g_null_tier
         if (!null_tier_va &&
             buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0x1Du &&
             buf[i + 7u] == 0x48u && buf[i + 8u] == 0x85u && buf[i + 9u] == 0xDBu) {
@@ -3722,7 +3675,6 @@ bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
             std::memcpy(&rel, buf + i + 3u, 4u);
             null_tier_va = fn_va + i + 7u + static_cast<intptr_t>(rel);
         }
-        // `mov rcx, rbx; call rel32` -> CTechTier::GetTechsForArea (0x009279D0)
         if (!get_techs_va &&
             buf[i] == 0x48u && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xCBu &&
             buf[i + 3u] == 0xE8u) {
@@ -3739,14 +3691,12 @@ bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
     bool has_c0 = false;
     uintptr_t get_area_va = 0u;
     for (size_t i = 0u; i + 14u <= sizeof(buf2); ++i) {
-        // `mov rbx, [rcx + rdx*8 + 0xC0]`
         if (!has_c0 &&
             buf2[i] == 0x48u && buf2[i + 1u] == 0x8Bu && buf2[i + 2u] == 0x9Cu &&
             buf2[i + 3u] == 0xD1u && buf2[i + 4u] == 0xC0u && buf2[i + 5u] == 0x00u &&
             buf2[i + 6u] == 0x00u && buf2[i + 7u] == 0x00u) {
             has_c0 = true;
         }
-        // `mov rdx, r14; mov rcx, [rbx]; call rel32; cmp al, bpl` -> CTech::GetAreaForCountry
         if (!get_area_va &&
             buf2[i] == 0x49u && buf2[i + 1u] == 0x8Bu && buf2[i + 2u] == 0xD6u &&
             buf2[i + 3u] == 0x48u && buf2[i + 4u] == 0x8Bu && buf2[i + 5u] == 0x0Bu &&
@@ -3759,7 +3709,6 @@ bool DecodeTechHasEnoughTierHelpers(uintptr_t fn_va) noexcept {
     }
     if (!has_c0 || !get_area_va) return false;
 
-    // Verify CTech::GetAreaForCountry fast-path flag (0xA60 bit 9) and static area byte (0x88)
     uint8_t buf3[0x400u]{};
     if (!perf_hook::SafeReadBytes(get_area_va, buf3, sizeof(buf3))) return false;
     bool has_a60 = false;
@@ -3865,7 +3814,6 @@ uint8_t __fastcall DetourTechHasEnoughTier(const uint8_t* tech_mgr,
     return 0u;
 }
 
-// CStrikeCraft::Update (0x00919ED0) Modifier Scan Cache + CStrikeCraftManager (0x0091D070) Prefetch
 struct StrikeCraftModCacheSlot {
     const void* carrier_ship = nullptr;
     const void* tmpl_ptr     = nullptr;
@@ -3958,8 +3906,8 @@ int64_t __fastcall HelperStrikeCraftMods(const uint8_t* carrier_ship,
 
 bool InstallStrikeCraftUpdModCacheStub(uintptr_t fn_addr) {
     if (!fn_addr || !g_mod_def_db_slot) return false;
-    const uintptr_t site_addr   = fn_addr + 0xB0u;   // 0x00919F80
-    const uintptr_t resume_addr = fn_addr + 0x1A9u;  // 0x0091A079
+    const uintptr_t site_addr   = fn_addr + 0xB0u;
+    const uintptr_t resume_addr = fn_addr + 0x1A9u;
 
     static constexpr uint8_t kSiteHead[9]   = { 0x4Cu, 0x8Bu, 0xA6u, 0x30u, 0x01u, 0x00u, 0x00u, 0x33u, 0xC9u };
     static constexpr uint8_t kResumeHead[8] = { 0x49u, 0x8Bu, 0x94u, 0x24u, 0x90u, 0x11u, 0x00u, 0x00u };
@@ -3977,21 +3925,21 @@ bool InstallStrikeCraftUpdModCacheStub(uintptr_t fn_addr) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xA6u; *p++ = 0x30u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u; // mov r12, [rsi+0x130]
+    *p++ = 0x4Cu; *p++ = 0x8Bu; *p++ = 0xA6u; *p++ = 0x30u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u;
     *p++ = 0x53u;
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;               // mov rbx, rsp
-    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE3u;
+    *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
     *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x30u;
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF9u;               // mov rcx, r15
-    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u;               // mov rdx, r12
-    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u;               // mov r8, rax
-    *p++ = 0x4Cu; *p++ = 0x8Du; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u; // lea r9, [rsp+0x20]
-    *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, HelperStrikeCraftMods
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xF9u;
+    *p++ = 0x4Cu; *p++ = 0x89u; *p++ = 0xE2u;
+    *p++ = 0x49u; *p++ = 0x89u; *p++ = 0xC0u;
+    *p++ = 0x4Cu; *p++ = 0x8Du; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0xB8u;
     const uint64_t fn_va = reinterpret_cast<uint64_t>(&HelperStrikeCraftMods);
     std::memcpy(p, &fn_va, 8u); p += 8u;
-    *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u; // mov rcx, [rsp+0x20]
-    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;               // mov rsp, rbx
+    *p++ = 0xFFu; *p++ = 0xD0u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x24u; *p++ = 0x20u;
+    *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xDCu;
     *p++ = 0x5Bu;
     if (!EmitRel32Jmp(p, resume_addr)) return false;
 
@@ -4000,7 +3948,7 @@ bool InstallStrikeCraftUpdModCacheStub(uintptr_t fn_addr) {
 
 bool InstallStrikeCraftMgrPrefetchStub(uintptr_t fn_addr) {
     if (!fn_addr) return false;
-    const uintptr_t site_addr = fn_addr + 0x75u; // 0x0091D0E5
+    const uintptr_t site_addr = fn_addr + 0x75u;
     static constexpr uint8_t kExpected[8] = { 0x48u, 0x8Bu, 0x45u, 0x10u, 0x41u, 0x8Bu, 0x14u, 0x04u };
     uint8_t orig[8]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig)) ||
@@ -4013,39 +3961,38 @@ bool InstallStrikeCraftMgrPrefetchStub(uintptr_t fn_addr) {
     if (!stub || !is_near) return false;
 
     uint8_t* p = stub;
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x45u; *p++ = 0x10u; // mov rax, [rbp+0x10]
-    *p++ = 0x49u; *p++ = 0x83u; *p++ = 0xFCu; *p++ = 0x10u; // cmp r12, 16
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x45u; *p++ = 0x10u;
+    *p++ = 0x49u; *p++ = 0x83u; *p++ = 0xFCu; *p++ = 0x10u;
     uint8_t* jb_done = p;
-    *p++ = 0x72u; *p++ = 0x00u;                             // jb .done
-    *p++ = 0x42u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x20u; *p++ = 0xF0u; // mov ecx, [rax + r12 - 16]
-    *p++ = 0x81u; *p++ = 0xE1u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0x00u; // and ecx, 0xffffff
-    *p++ = 0x3Bu; *p++ = 0x4Fu; *p++ = 0x20u;               // cmp ecx, [rdi+0x20]
+    *p++ = 0x72u; *p++ = 0x00u;
+    *p++ = 0x42u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x20u; *p++ = 0xF0u;
+    *p++ = 0x81u; *p++ = 0xE1u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0x00u;
+    *p++ = 0x3Bu; *p++ = 0x4Fu; *p++ = 0x20u;
     uint8_t* jae_done = p;
-    *p++ = 0x73u; *p++ = 0x00u;                             // jae .done
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x57u; *p++ = 0x18u; // mov rdx, [rdi+0x18]
-    *p++ = 0x48u; *p++ = 0xC1u; *p++ = 0xE1u; *p++ = 0x04u; // shl rcx, 4
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x4Cu; *p++ = 0x0Au; *p++ = 0x08u; // prefetcht0 [rdx + rcx + 8]
-    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x0Au; *p++ = 0x08u; // mov rcx, [rdx + rcx + 8]
-    *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xC9u;               // test rcx, rcx
+    *p++ = 0x73u; *p++ = 0x00u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x57u; *p++ = 0x18u;
+    *p++ = 0x48u; *p++ = 0xC1u; *p++ = 0xE1u; *p++ = 0x04u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x4Cu; *p++ = 0x0Au; *p++ = 0x08u;
+    *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x4Cu; *p++ = 0x0Au; *p++ = 0x08u;
+    *p++ = 0x48u; *p++ = 0x85u; *p++ = 0xC9u;
     uint8_t* jz_done = p;
-    *p++ = 0x74u; *p++ = 0x00u;                             // jz .done
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x09u;               // prefetcht0 [rcx]
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x89u; *p++ = 0xC0u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u; // prefetcht0 [rcx+0xc0]
-    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x89u; *p++ = 0x40u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u; // prefetcht0 [rcx+0x140]
+    *p++ = 0x74u; *p++ = 0x00u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x09u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x89u; *p++ = 0xC0u; *p++ = 0x00u; *p++ = 0x00u; *p++ = 0x00u;
+    *p++ = 0x0Fu; *p++ = 0x18u; *p++ = 0x89u; *p++ = 0x40u; *p++ = 0x01u; *p++ = 0x00u; *p++ = 0x00u;
     jb_done[1]  = static_cast<uint8_t>(p - (jb_done + 2));
     jae_done[1] = static_cast<uint8_t>(p - (jae_done + 2));
     jz_done[1]  = static_cast<uint8_t>(p - (jz_done + 2));
-    *p++ = 0x41u; *p++ = 0x8Bu; *p++ = 0x14u; *p++ = 0x04u; // mov edx, [r12 + rax]
+    *p++ = 0x41u; *p++ = 0x8Bu; *p++ = 0x14u; *p++ = 0x04u;
     if (!EmitRel32Jmp(p, site_addr + sizeof(orig))) return false;
 
     return perf_hook::InstallRawNear5Jump("STELLARIS_StrikeCraftMgr_Prefetch4", site_addr, orig, sizeof(orig), stub);
 }
 
-// StrikeCraft ParallelFor Chunk=1 -> 16 (0x009218DC) + ParFor Worker 0x0A7B8A0
 bool InstallStrikeCraftChunk16Patch(uintptr_t site_addr) {
     if (!site_addr) return false;
-    static constexpr uint8_t kExpected[6] = { 0x41u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u }; // mov r9d, 1
-    static constexpr uint8_t kPatch[6]    = { 0x41u, 0xB9u, 0x10u, 0x00u, 0x00u, 0x00u }; // mov r9d, 16
+    static constexpr uint8_t kExpected[6] = { 0x41u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u };
+    static constexpr uint8_t kPatch[6]    = { 0x41u, 0xB9u, 0x10u, 0x00u, 0x00u, 0x00u };
     uint8_t orig[6]{};
     if (!perf_hook::SafeReadBytes(site_addr, orig, sizeof(orig)) ||
         std::memcmp(orig, kExpected, sizeof(kExpected)) != 0) {
@@ -4072,7 +4019,6 @@ bool DecodeParForWorkerA7B8A0(uintptr_t fn_addr) noexcept {
     uint8_t buf[0x110u]{};
     if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
 
-    // Verify stride 0x70 (`48 6B C8 70`) and decode TLS guard/reg/fn/pool + null/callee 0-RVA
     size_t pos_ctx = 0u, pos_tail = 0u;
     bool has_stride70 = false;
     for (size_t i = 0x50u; i + 34u <= sizeof(buf); ++i) {
@@ -4101,7 +4047,6 @@ bool DecodeParForWorkerA7B8A0(uintptr_t fn_addr) noexcept {
     }
     if (!pos_ctx || !has_stride70 || !pos_tail) return false;
 
-    // Decode TLS epoch offset from `B9 <imm32>` (`mov ecx, 0x14`) preceding pos_ctx
     uint32_t tls_off = 0x14u;
     for (size_t i = 0x30u; i + 5u < pos_ctx; ++i) {
         if (buf[i] == 0xB9u) {
@@ -4136,7 +4081,6 @@ void __fastcall DetourParForWorkerA7B8A0(uint8_t* ctx) noexcept {
         return;
     }
 
-    // Ensure MSVC magic-static init of g_a7b8a0_tls_reg has completed before hoisting
     const uint8_t* const* tls_arr = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58u));
     const int32_t tls_epoch = *reinterpret_cast<const int32_t*>(tls_arr[0] + g_a7b8a0_tls_epoch_off);
     if (*g_a7b8a0_init_guard_ptr > tls_epoch) {
@@ -4149,7 +4093,6 @@ void __fastcall DetourParForWorkerA7B8A0(uint8_t* ctx) noexcept {
     int32_t idx = static_cast<int32_t>(_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctx), static_cast<long>(chunk)));
     if (idx >= total) return;
 
-    // Hoist per-thread TLS ctx lookup, pool metadata, array base, and arg2 ONCE per worker call!
     uint8_t* const tls_ctx = g_a7b8a0_fn_tls_ctx(g_a7b8a0_tls_reg);
     const uint8_t* const arr_hdr = *reinterpret_cast<const uint8_t* const*>(ctx + 0x28u);
     uint8_t* const arr_base      = arr_hdr ? *reinterpret_cast<uint8_t* const*>(arr_hdr + 8u) : nullptr;
@@ -4166,7 +4109,6 @@ void __fastcall DetourParForWorkerA7B8A0(uint8_t* ctx) noexcept {
             if (tls_ctx) *reinterpret_cast<int32_t*>(tls_ctx + 0x10u) = idx;
             uint8_t* const elem = arr_base + static_cast<size_t>(idx) * 0x70u;
 
-            // 2-ahead prefetch of next-next element (both cache lines) and its resolved pool object
             if (idx + 2 < end) {
                 const uint8_t* const pf_elem = elem + 2u * 0x70u;
                 _mm_prefetch(reinterpret_cast<const char*>(pf_elem), _MM_HINT_T0);
@@ -4202,7 +4144,6 @@ void __fastcall DetourParForWorkerA7B8A0(uint8_t* ctx) noexcept {
     }
 }
 
-// CShip::RepairUpdate (0x00DB36A0) Undamaged Non-Decaying Fast-Exit
 struct ShipRepairFleetTls {
     uint32_t       ep        = 0u;
     uint32_t       fid       = 0xFFFFFFFFu;
@@ -4218,13 +4159,11 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
         return;
     }
 
-    // Check docked/starbase repair timestamp first (0x00DB385C: [ship+0xD98] != 0)
     if (*reinterpret_cast<const int32_t*>(ship + 0xD98u) != 0) {
         g_orig_ship_repair_upd(ship);
         return;
     }
 
-    // Check fleet decay state {5, 6, 9} with pool-validated TLS cache
     const uint32_t fid = *reinterpret_cast<const uint32_t*>(ship + 0xA58u);
     const uint32_t ep  = g_deep_epoch.load(std::memory_order_relaxed);
     auto& rt = t_ship_repair_tls;
@@ -4250,7 +4189,6 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
         return;
     }
 
-    // Hull regen check (matches 0x00DB4004 -> 0x00DCC660)
     const int64_t hull_rate = *reinterpret_cast<const int64_t*>(ship + 0x1028u);
     if (hull_rate != 0LL) {
         const int64_t max_h = *reinterpret_cast<const int64_t*>(ship + 0xFB8u);
@@ -4267,7 +4205,6 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
     const uint32_t f510 = *reinterpret_cast<const uint32_t*>(ship + 0x510u);
     const bool disabled_510 = (((f510 >> 5u) & 1u) != 0u) || (((f510 >> 8u) & 1u) != 0u);
     if (!disabled_510) {
-        // Armor regen check (matches 0x00DB4148..0x00DB4186, max_armor = Mul1e5Exact(0xFC8, 0xFD8))
         const int64_t armor_rate = *reinterpret_cast<const int64_t*>(ship + 0x1030u);
         if (armor_rate != 0LL) {
             const int64_t max_a = stellaris_sim::Mul1e5Exact(
@@ -4283,7 +4220,6 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
             }
         }
 
-        // Shield regen check (matches 0x00DB4209..0x00DB4225)
         if (*reinterpret_cast<const int64_t*>(ship + 0xB08u) < *reinterpret_cast<const int64_t*>(ship + 0xFC0u) &&
             *reinterpret_cast<const int32_t*>(ship + 0xB1Cu) <= 0) {
             g_orig_ship_repair_upd(ship);
@@ -4291,13 +4227,11 @@ void __fastcall DetourShipRepairUpd(uint8_t* ship) {
         }
     }
 
-    // Undamaged & non-decaying: exact match with 0x00DB442B (`sil == 0` -> clear bit 0 of [ship+0x510])
     if ((f510 & 1u) != 0u) {
         *reinterpret_cast<uint32_t*>(ship + 0x510u) = f510 & ~1u;
     }
 }
 
-// CPlanet::DailyUpdate (0x00F28FA0) — Single FleetPool Resolve + SSE2 u16 Flag Scan
 uint8_t __fastcall HelperPlanetDailyFleetCheck(uint8_t* planet) noexcept {
     if (!planet || !g_fleet_pool_slot || !g_null_fleet_slot) return 0u;
     int32_t cnt = *reinterpret_cast<const int32_t*>(planet + 0x55Cu);
@@ -4334,10 +4268,9 @@ uint32_t InstallPlanetDailyUpdPatches(uintptr_t fn_addr) {
     if (!fn_addr) return 0u;
     uint32_t patched = 0u;
 
-    // Patch 1: Eliminate duplicate g_CFleetPool lookup at 0x00F28FD0..0x00F290BE
     if (g_fleet_pool_slot && g_null_fleet_slot) {
-        const uintptr_t site1   = fn_addr + 0x30u;  // 0x00F28FD0
-        const uintptr_t resume1 = fn_addr + 0x11Eu; // 0x00F290BE
+        const uintptr_t site1   = fn_addr + 0x30u;
+        const uintptr_t resume1 = fn_addr + 0x11Eu;
         static constexpr uint8_t kExp1[9] = { 0x8Bu, 0xB3u, 0x5Cu, 0x05u, 0x00u, 0x00u, 0x83u, 0xEEu, 0x01u };
         static constexpr uint8_t kRes1[5] = { 0x45u, 0x84u, 0xF6u, 0x74u, 0x0Cu };
         uint8_t o1[9]{}, r1[5]{};
@@ -4350,17 +4283,17 @@ uint32_t InstallPlanetDailyUpdPatches(uintptr_t fn_addr) {
             if (stub && is_near) {
                 uint8_t* p = stub;
                 *p++ = 0x56u;
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;               // mov rsi, rsp
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xD9u;               // mov rcx, rbx
-                *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, HelperPlanetDailyFleetCheck
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xD9u;
+                *p++ = 0x48u; *p++ = 0xB8u;
                 const uint64_t fn_va = reinterpret_cast<uint64_t>(&HelperPlanetDailyFleetCheck);
                 std::memcpy(p, &fn_va, 8u); p += 8u;
-                *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;               // mov rsp, rsi
+                *p++ = 0xFFu; *p++ = 0xD0u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
                 *p++ = 0x5Eu;
-                *p++ = 0x41u; *p++ = 0x88u; *p++ = 0xC6u;               // mov r14b, al
+                *p++ = 0x41u; *p++ = 0x88u; *p++ = 0xC6u;
                 if (EmitRel32Jmp(p, resume1) &&
                     perf_hook::InstallRawNear5Jump("STELLARIS_PlanetDaily_SingleFleetPool", site1, o1, 6u, stub)) {
                     ++patched;
@@ -4369,11 +4302,10 @@ uint32_t InstallPlanetDailyUpdPatches(uintptr_t fn_addr) {
         }
     }
 
-    // Patch 2: Replace scalar u16 flag scan at 0x00F2911B with baseline SSE2 FindUint16KeySse2
     {
-        const uintptr_t jle_addr = fn_addr + 0x175u; // 0x00F29115 (`0F 8E <rel32>`)
-        const uintptr_t site2    = fn_addr + 0x17Bu; // 0x00F2911B (`4C 8B D1 41 8B D4 48 8B 8B 18 02 00 00`)
-        const uintptr_t hit_tgt  = fn_addr + 0x1ABu; // 0x00F2914B (`44 3B 8B 40 05 00 00`)
+        const uintptr_t jle_addr = fn_addr + 0x175u;
+        const uintptr_t site2    = fn_addr + 0x17Bu;
+        const uintptr_t hit_tgt  = fn_addr + 0x1ABu;
         uint8_t jle_b[6]{}, o2[13]{}, h2[7]{};
         static constexpr uint8_t kExp2[13] = {
             0x4Cu, 0x8Bu, 0xD1u, 0x41u, 0x8Bu, 0xD4u,
@@ -4394,21 +4326,21 @@ uint32_t InstallPlanetDailyUpdPatches(uintptr_t fn_addr) {
             if (stub && is_near) {
                 uint8_t* p = stub;
                 *p++ = 0x56u;
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;               // mov rsi, rsp
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u; // and rsp, -16
-                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u; // sub rsp, 0x20
-                *p++ = 0x89u; *p++ = 0xCAu;                             // mov edx, ecx
-                *p++ = 0x44u; *p++ = 0x0Fu; *p++ = 0xB7u; *p++ = 0xC0u; // movzx r8d, ax
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xE6u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xE4u; *p++ = 0xF0u;
+                *p++ = 0x48u; *p++ = 0x83u; *p++ = 0xECu; *p++ = 0x20u;
+                *p++ = 0x89u; *p++ = 0xCAu;
+                *p++ = 0x44u; *p++ = 0x0Fu; *p++ = 0xB7u; *p++ = 0xC0u;
                 *p++ = 0x48u; *p++ = 0x8Bu; *p++ = 0x8Bu;
-                *p++ = 0x18u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u; // mov rcx, [rbx+0x218]
-                *p++ = 0x48u; *p++ = 0xB8u;                             // movabs rax, FindUint16KeySse2
+                *p++ = 0x18u; *p++ = 0x02u; *p++ = 0x00u; *p++ = 0x00u;
+                *p++ = 0x48u; *p++ = 0xB8u;
                 const uint64_t fn_va = reinterpret_cast<uint64_t>(&stellaris_sim::FindUint16KeySse2);
                 std::memcpy(p, &fn_va, 8u); p += 8u;
-                *p++ = 0xFFu; *p++ = 0xD0u;                             // call rax
-                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;               // mov rsp, rsi
+                *p++ = 0xFFu; *p++ = 0xD0u;
+                *p++ = 0x48u; *p++ = 0x89u; *p++ = 0xF4u;
                 *p++ = 0x5Eu;
-                *p++ = 0x41u; *p++ = 0xB9u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; // mov r9d, -1
-                *p++ = 0x84u; *p++ = 0xC0u;                             // test al, al
+                *p++ = 0x41u; *p++ = 0xB9u; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu; *p++ = 0xFFu;
+                *p++ = 0x84u; *p++ = 0xC0u;
                 if (EmitRel32Jcc(p, 0x84u, miss_tgt) &&
                     EmitRel32Jmp(p, hit_tgt) &&
                     perf_hook::InstallRawNear5Jump("STELLARIS_PlanetDaily_FlagSse2", site2, o2, 6u, stub)) {
@@ -4443,7 +4375,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
     if (s.rva_country_pool_ptr)     g_country_pool_slot = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_country_pool_ptr);
     if (s.rva_null_country_ptr)     g_null_country_slot = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_null_country_ptr);
 
-    // Decode read-only AI ParallelUpdate active flag (0-RVA from 0x00C93680: `C6 05 <disp32> 01`)
     if (s.rva_ai_par_update_fn) {
         const uintptr_t ai_va = host_base + s.rva_ai_par_update_fn;
         uint8_t ai_b[0x50u]{};
@@ -4483,7 +4414,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         return eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 14u, detour, orig_out);
     };
 
-    // Auto Ship Designer 7.8s Freeze Eliminator + AutoFillDesign worker-thread scope
     if (cfg.ship_design_turbo) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -4560,7 +4490,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CTokenDatabase::GetOrCreateToken 64-entry TLS hash cache
     if (cfg.tok_get_or_create_cache && s.rva_tok_get_or_create_fn && s.near_tok_get_or_create_fn >= 5u) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_TokGetOrCreate_Tls", s.rva_tok_get_or_create_fn, s.near_tok_get_or_create_fn,
@@ -4571,7 +4500,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // Sensor / Visibility 4-in-1 Turbo
     if (cfg.sensor_visibility_turbo) {
         uint32_t cnt = 0u;
         if (g_gamestate_slot && g_gamerules_slot && g_galactic_db_slot && g_invalid_gal_slot &&
@@ -4607,7 +4535,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CEconomicCategory::TryGetTriggeredModifier + 4 caller secondary linear scans
     if (cfg.econ_triggered_mod_simd) {
         uint32_t cnt = 0u;
         if (s.rva_econ_trig_scan_site && s.rva_econ_trig_hit_tgt && s.rva_econ_trig_miss_tgt &&
@@ -4625,7 +4552,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CShip::UpdateWeaponAndHangarComponents stateless fast-path + Loop 2 ship update prefetch
     if (cfg.ship_wep_hangar_fast && g_fleet_pool_slot && g_null_fleet_slot && g_fn_strike_craft_upd) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_ShipWepHangar_Fast", s.rva_ship_wep_hangar_fn, s.near_ship_wep_hangar_fn,
@@ -4648,7 +4574,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CollectFleetAuraSources O(F*S^2) -> O(F*S)
     if (cfg.aura_sources_dedup_o1 && s.rva_aura_arr30_scan_site && s.rva_aura_arr30_dup_tgt && s.rva_aura_arr30_new_tgt) {
         if (InstallAuraDedupStub(host_base + s.rva_aura_arr30_scan_site,
                                  host_base + s.rva_aura_arr30_dup_tgt,
@@ -4658,7 +4583,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CModifier::CopyScaled L1 bitset + branchless register copy
     if (cfg.cmod_copy_scaled_fast && g_mod_def_db_slot && g_mod_def_cnt_slot && g_fn_cmod_res_keys && g_fn_cmod_res_vals) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_CMod_CopyScaled_Fast", s.rva_cmod_copy_scaled_fn, s.near_cmod_copy_scaled_fn,
@@ -4669,7 +4593,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CCountry::GetOpinionOf read-only ParallelFor worker + main-thread scoped cache
     if (cfg.opinion_worker_cache) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_GetOpinionOf_Cache", s.rva_get_opinion_of_fn, s.near_get_opinion_of_fn,
@@ -4680,7 +4603,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
 
             if (cfg.opinion_main_scoped) {
                 uint32_t sc = 0u;
-                // Hook mutator invalidators FIRST so FocusDailyUpdate never runs without instant invalidation
                 bool mut_ok = true;
                 if (s.rva_focus_finish_card_fn && s.near_focus_finish_card_fn >= 5u) {
                     orig = nullptr;
@@ -4727,7 +4649,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CCountry::UpdateCasusBelli loop-invariant hoist + O(1) dedup
     if (cfg.casus_belli_fast) {
         uint32_t cnt = 0u;
         bool hoist_ok = false;
@@ -4736,7 +4657,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
             hoist_ok = true;
             ++cnt;
         }
-        // Only install O(1) dedup when loop-entry generation bumper is active (guarantees 0 ABA staleness).
         if (hoist_ok && s.rva_cb_dedup_site && s.rva_cb_dedup_dup_tgt && s.rva_cb_dedup_new_tgt &&
             InstallCbDedupStub(host_base + s.rva_cb_dedup_site,
                                host_base + s.rva_cb_dedup_dup_tgt,
@@ -4747,7 +4667,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // MurmurHash3 one-shot + twin 16B dirty-hash sites
     if (cfg.murmur3_dirty_hash_fast) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -4772,7 +4691,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CFixedPoint::SinTaylor 12-cycle branchless magic multiply
     if (cfg.sin_taylor_fast) {
         void* orig = nullptr;
         if (hook_fn("STELLARIS_SinTaylor_Fast", s.rva_sin_taylor_fn, s.near_sin_taylor_fn,
@@ -4783,7 +4701,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CFleetCombat::Update peaceful fast-exit + UpdateCombatCenter
     if (cfg.fleet_combat_main_fast) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -4812,7 +4729,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // CommitShipMovement dirty-first + UpdateMovementParallel bit 5/8 early-out
     if (cfg.ship_movement_commit) {
         uint32_t cnt = 0u;
         if (s.rva_commit_ship_site && s.rva_commit_ship_skip && s.rva_commit_ship_copy &&
@@ -4831,7 +4747,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         if (cnt > 0u) any_ok = true;
     }
 
-    // ApplyMovementSerial flag reorder
     if (cfg.apply_mov_flag_reorder && s.rva_apply_mov_site && s.rva_apply_mov_skip) {
         if (InstallApplyMovFlagReorderStub(host_base + s.rva_apply_mov_site, host_base + s.rva_apply_mov_skip)) {
             g_stats.apply_mov_patched = true;
@@ -4839,7 +4754,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // CPlanetDecision::Potential prereq memo
     if (cfg.decision_prereq_memo && s.rva_dec_prereq_site && s.rva_dec_prereq_pass && s.rva_dec_prereq_fail) {
         if (InstallDecPrereqMemoStub(host_base + s.rva_dec_prereq_site,
                                      host_base + s.rva_dec_prereq_pass,
@@ -4849,7 +4763,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // COrbitTarget::IsValid (0x00F59A60) & Wrapper (0x00A0F8C0) 4-pool devirtualization + ParFor TLS
     if (cfg.orbit_target_valid_fast && s.rva_orbit_is_valid_fn && s.near_orbit_is_valid_fn >= 5u) {
         if (DecodeOrbitPoolsFromFn(host_base + s.rva_orbit_is_valid_fn)) {
             uint32_t ocnt = 0u;
@@ -4872,7 +4785,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
         }
     }
 
-    // 2D CPdxArray copy + 0xE8ED70 uncloaked skip + 0x7BC250 surveyed O(1)
     if (cfg.arr2d_and_vis_quad_fast) {
         uint32_t cnt = 0u;
         void* orig = nullptr;
@@ -4897,7 +4809,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
     }
 
     if (cfg.experimental_ship_planet) {
-        // Zero-allocation fused CTechManager::HasEnoughTierTechs (0x008FD9F0)
         if (s.rva_tech_has_tier_fn && s.near_tech_has_tier_fn >= 5u) {
             if (DecodeTechHasEnoughTierHelpers(host_base + s.rva_tech_has_tier_fn)) {
                 void* orig = nullptr;
@@ -4909,7 +4820,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
             }
         }
 
-        // Strike craft update modifier scan cache (0x00919ED0) & manager 4-ahead prefetch (0x0091D070)
         if (s.rva_strike_craft_upd_fn && InstallStrikeCraftUpdModCacheStub(host_base + s.rva_strike_craft_upd_fn)) {
             any_ok = true;
         }
@@ -4930,7 +4840,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
             }
         }
 
-        // CShip::RepairUpdate (0x00DB36A0) undamaged non-decaying fast-exit (composes with +0x5F hoist)
         if (s.rva_ship_repair_upd_fn && s.near_ship_repair_upd_fn >= 5u && g_fleet_pool_slot && g_null_fleet_slot) {
             void* orig = nullptr;
             if (hook_fn("STELLARIS_ShipRepair_UndamagedFast", s.rva_ship_repair_upd_fn, s.near_ship_repair_upd_fn,
@@ -4940,7 +4849,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
             }
         }
 
-        // CPlanet::DailyUpdate (0x00F28FA0) single fleet pool resolve + SSE2 u16 flag scan
         if (s.rva_planet_daily_upd_fn && InstallPlanetDailyUpdPatches(host_base + s.rva_planet_daily_upd_fn) > 0u) {
             any_ok = true;
         }
@@ -4956,7 +4864,6 @@ void NotifyDailyTick() noexcept {
 
 void NotifyParForBarrierDone() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
-    // Preserve warm opinion L2 cache across inner sub-ParFors inside read-only AI/Focus windows
     if (t_opinion_main_ro_depth == 0u && (!g_ai_par_active_flag || *g_ai_par_active_flag == 0u)) {
         g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     }
@@ -5027,8 +4934,18 @@ void PopulateForceVisibleStorms(uint8_t* country) noexcept {
 
 void GetStormForceVisIds(const uint32_t*& out_ptr, size_t& out_count) noexcept {
     HelperPopulateForceVisibleStorms(nullptr);
-    out_ptr   = g_storm_sys_ids.empty() ? nullptr : g_storm_sys_ids.data();
-    out_count = g_storm_sys_ids.size();
+    thread_local std::vector<uint32_t> t_storm_vis_snap;
+    while (g_storm_lock.exchange(1u, std::memory_order_acquire) != 0u) {
+        _mm_pause();
+    }
+    try {
+        t_storm_vis_snap.assign(g_storm_sys_ids.begin(), g_storm_sys_ids.end());
+    } catch (...) {
+        t_storm_vis_snap.clear();
+    }
+    g_storm_lock.store(0u, std::memory_order_release);
+    out_ptr   = t_storm_vis_snap.empty() ? nullptr : t_storm_vis_snap.data();
+    out_count = t_storm_vis_snap.size();
 }
 
 void NotifyCbLoop2EnterForTest() noexcept {
@@ -5040,4 +4957,4 @@ uint8_t ExistingCbContainsForTest(const CbPairKeyTest* arr, int32_t cnt, const v
     return HelperExistingCbContains(reinterpret_cast<const CbPairKey*>(arr), cnt, cb, target);
 }
 
-} // namespace stellaris_deep
+}

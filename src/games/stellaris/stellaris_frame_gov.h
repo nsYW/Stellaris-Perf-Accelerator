@@ -5,7 +5,7 @@ namespace stellaris_frame {
 
 struct FrameGovConfig {
     bool   fg_speed5_decouple             = true;
-    bool   fg_invasive_scene_skip         = false; // Permanently OFF: pure render pacing only
+    bool   fg_invasive_scene_skip         = false;
     double fg_speed5_render_ms            = 16.0;
     double fg_speed5_lategame_render_ms   = 16.0;
     double fg_speed5_midtick_render_ms    = 50.0;
@@ -43,4 +43,4 @@ void   NotifySessionReset() noexcept;
 bool   IsSkippingVisualFrame() noexcept;
 FrameGovStats GetFrameGovStats() noexcept;
 
-} // namespace stellaris_frame
+}
