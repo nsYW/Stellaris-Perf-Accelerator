@@ -3336,7 +3336,7 @@ const StarGraphTopoSnap* GetOrBuildTopoSnap(const uint8_t* star_pool, int32_t nu
     return next;
 }
 
-// Lazy Dynamic Passable-Component O(1) Unreachable Pruning (16-Slot TLS)
+// Lazy Dynamic Passable-Component O(1) Unreachable Pruning (64-Slot TLS)
 struct T2cCompKey {
     uint64_t epoch             = 0u;
     uint32_t country_id        = 0u;
@@ -3772,7 +3772,7 @@ int64_t* __fastcall DetourStarGraphFindPath(int64_t* out_cost,
     const uint8_t* country = nav ? *reinterpret_cast<const uint8_t* const*>(nav + 0x08u) : nullptr;
     const int32_t  cloak   = nav ? *reinterpret_cast<const int32_t*>(nav + 0x18u) : 0;
 
-    // Activate per-FindPath per-FindPath danger memo (RAII-scoped)
+    // Activate per-FindPath danger memo (RAII-scoped)
     T1FindPathScope fp_scope(t123_on, country, cloak);
 
     // Equivalence-Class Path Cache (ParFor + sound profile)

@@ -365,6 +365,7 @@ void InitPlugin(HMODULE hMod) {
     if (char* sl = strrchr(host_exe_dir, '\\')) *(sl + 1) = '\0';
 
     bool startup_ok = false;
+    bool startup_owns_set_buffer = false;
     if (!dis_startup) {
         stellaris_startup::StartupAccelConfig st_cfg{};
         st_cfg.shader_disk_cache      = GetPrivateProfileIntA("loading", "shader_disk_cache", 1, ini) != 0;
@@ -382,12 +383,15 @@ void InitPlugin(HMODULE hMod) {
         st_cfg.pe_size_of_image       = s.pe_size_of_image;
         st_cfg.vfs_cache              = g_startup_vfs_cache;
         startup_ok = stellaris_startup::InitStartupAccel(host_base, st_cfg);
+        startup_owns_set_buffer = startup_ok && st_cfg.physfs_adaptive_buffer &&
+                                  s.rva_physfs_set_buffer != 0u && s.rva_physfs_file_length != 0u;
     }
 
     bool save_ok = false;
     if (!dis_save) {
         stellaris_save::SaveAccelConfig save_cfg{};
-        save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+        save_cfg.async_save_spool     = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+        save_cfg.skip_set_buffer_hook = startup_owns_set_buffer;
         save_ok = stellaris_save::InitSaveAccel(host_base, save_cfg);
     }
 

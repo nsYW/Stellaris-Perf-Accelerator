@@ -707,7 +707,7 @@ bool InstallLoadingPumpThrottleStub(uintptr_t site_addr) {
 }
 
 int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
-    if (stellaris_save::IsSpoolHandle(file) || ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(file)) {
+    if (stellaris_save::IsSpoolHandle(file)) {
         return 1;
     }
     if (file && g_physfs_file_length && bufsize >= 65536u) {

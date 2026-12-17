@@ -46,6 +46,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     scfg.install_exit_process_barrier = true;
     scfg.register_vfs_save_barrier    = true;
     scfg.flush_before_open_write      = true;
+    scfg.skip_set_buffer_hook         = cfg.skip_set_buffer_hook;
     scfg.should_spool_path            = &IsLocalSavPathAscii;
     return g_spool.InstallHooks(host_base, scfg);
 }
