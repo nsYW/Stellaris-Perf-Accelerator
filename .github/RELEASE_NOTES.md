@@ -1,11 +1,5 @@
-- 修复了原版在大型 Mod 整合包启动与读档时因悬垂 `CVariableValue` 修正链接导致的随机闪退（新增 0-RVA `varval_uaf_guard` 自动守卫，若官方后续修复自动休眠）
-- 修复了游戏退出前立刻存档时异步落盘队列可能未刷完的问题，退出前强制同步刷盘落盘
-- 修复了 `tech_dag_memo` 跨线程代号冲突与 `u9_mod_recalc_cache` 回退路径缓存失效边界问题，默认关闭高风险 UI/实验性开关并保持 5 速空闲 60 FPS
-- 新增了自适应多核拓扑并发扩容（按玩家 CPU 自动适配安全工作线程配额，24 核混合架构 `7 → 11`）与 3 处原生 `CPdxParallelFor` 细粒度防拖尾优化
-- 新增了大后期单日模拟与过月热点算力深度优化（相比 `v1.0.5`，大后期纯算力再降 `34.8%` / `1.53×`，单日墙钟再降 `37.3%` / `1.59×`，`353/353` 体哈希自动休眠契约全绿）
+- 修复了 `event_scope_getowner` 跳表解码遗漏星界裂隙作用域导致的星界裂隙探索不弹决策窗并自动随机选选项的问题（同时新增跳表目标后置防呆守卫）
+- 新增了存档/词法二进制写入 Token 全量动态提取与体哈希自动休眠契约增强（`357/357` 0 休眠），以及 `stellaris_overrides.json` 紧急熔断支持，进一步提升未来游戏更新后的防崩兼容性
 
-- Fixed random startup/load crashes on heavy modlists caused by vanilla dangling `CVariableValue` deferred modifier links (added 0-RVA `varval_uaf_guard` with automatic body-contract sleep if patched upstream)
-- Fixed queued async saves potentially being dropped on immediate exit by enforcing synchronous flush before process teardown
-- Fixed `tech_dag_memo` cross-thread generation collision and `u9_mod_recalc_cache` fallback invalidation edge cases, hardened default profile by keeping high-risk UI/experimental toggles off, and preserved 60 FPS idle rendering at Speed 5
-- Added topology-aware safe worker scaling (automatically adapts to any CPU, e.g. `7 → 11` workers on 24-thread hybrid CPUs) and 3-site native `CPdxParallelFor` fine-grained tail-latency reduction
-- Added deep late-game daily/monthly simulation optimizations (`-34.8%` / `1.53×` pure daily work and `-37.3%` / `1.59×` daily wall time vs `v1.0.5`, `353/353` body-contract auto-sleep guards verified)
+- Fixed Astral Rift exploration skipping decision windows and auto-selecting random options caused by a missing AstralRift scope bit decode case in `event_scope_getowner` (with a new fail-closed target guard)
+- Added full dynamic extraction for binary writer token IDs, strengthened body-contract auto-sleep coverage (`357/357` verified, `0` slept), and added `stellaris_overrides.json` Day-0 kill-switch support for stronger cross-patch resilience

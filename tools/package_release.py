@@ -31,7 +31,7 @@ INSTALL_TXT = RELEASE_DIR / "安装方法.txt"
 ZIP_PATH = RELEASE_DIR / "Stellaris-Perf-Accelerator-win64.zip"
 
 INSTALL_GUIDE = """============================================================
-  Stellaris-Perf-Accelerator v1.1.0 安装与使用说明
+  Stellaris-Perf-Accelerator v1.1.1 安装与使用说明
 ============================================================
 
 【一、安装步骤】
