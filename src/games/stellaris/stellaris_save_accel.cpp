@@ -60,6 +60,10 @@ void ShutdownSaveAccel(bool process_terminating) {
     g_spool.Shutdown(process_terminating);
 }
 
+bool IsSpoolHandle(const void* handle) noexcept {
+    return g_spool.IsSpoolHandle(handle);
+}
+
 SaveAccelStats GetSaveAccelStats() noexcept {
     const auto s = g_spool.Stats();
     SaveAccelStats st{};

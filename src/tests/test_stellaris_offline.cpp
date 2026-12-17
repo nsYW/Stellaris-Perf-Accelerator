@@ -16,6 +16,7 @@
 #include "stellaris_ultra_accel.h"
 #include "stellaris_startup.h"
 #include "stellaris_save_accel.h"
+#include "physfs_async_save_spool.h"
 #include "stellaris_mp_accel.h"
 #include "stellaris_common.h"
 #include "zlib_ng_bridge.h"
@@ -4792,11 +4793,93 @@ void TestStarGraphBlockCutTreeParity() {
                 total_queries, total_bct_rejects);
 }
 
+void TestPhysfsAsyncSaveSpoolSetBuffer() {
+    wchar_t tmp_root[MAX_PATH]{};
+    const DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_root);
+    CHECK(tmp_len > 0u && tmp_len < MAX_PATH, "GetTempPathW failed");
+    if (tmp_len == 0u || tmp_len >= MAX_PATH) return;
+
+    const std::wstring test_dir_w =
+        std::wstring(tmp_root) + L"stellaris_physfs_spool_test_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(test_dir_w.c_str(), nullptr);
+
+    const int u8_len = WideCharToMultiByte(CP_UTF8, 0, test_dir_w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    CHECK(u8_len > 1, "WideCharToMultiByte length failed");
+    if (u8_len <= 1) return;
+    std::string test_dir_u8(static_cast<size_t>(u8_len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, test_dir_w.c_str(), -1, test_dir_u8.data(), u8_len, nullptr, nullptr);
+
+    const char* rel_name = "save games/autosave_setbuffer_reg.sav";
+    std::wstring target_path_w;
+    CHECK(ckit::save::PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(test_dir_u8.c_str(), rel_name, target_path_w),
+          "NormalizeUtf8SavePathW failed");
+
+    std::vector<uint8_t> part1(20000u);
+    std::vector<uint8_t> part2(7321u);
+    for (size_t i = 0u; i < part1.size(); ++i) part1[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    for (size_t i = 0u; i < part2.size(); ++i) part2[i] = static_cast<uint8_t>((i * 53u + 97u) & 0xFFu);
+    std::vector<uint8_t> expected;
+    expected.reserve(part1.size() + part2.size());
+    expected.insert(expected.end(), part1.begin(), part1.end());
+    expected.insert(expected.end(), part2.begin(), part2.end());
+
+    ckit::save::PhysfsAsyncSaveSpool spool(4u);
+    spool.ConfigureLimits(4u * 1024u * 1024u, 64u * 1024u);
+
+    void* h = spool.OpenSpoolHandle(test_dir_u8.c_str(), rel_name);
+    CHECK(h != nullptr, "OpenSpoolHandle returned nullptr");
+    if (h) {
+        CHECK(spool.IsSpoolHandle(h), "IsSpoolHandle returned false for active spool handle");
+        CHECK(!spool.IsSpoolHandle(nullptr), "IsSpoolHandle(nullptr) must be false");
+        CHECK(spool.SetBufferHandle(h, 0x4000u) == 1, "SetBufferHandle(0x4000) failed");
+        CHECK(spool.EofHandle(h) == 1, "EofHandle on empty spool handle must be 1");
+        CHECK(spool.TellHandle(h) == 0, "TellHandle on empty spool handle must be 0");
+        CHECK(spool.FileLengthHandle(h) == 0, "FileLengthHandle on empty spool handle must be 0");
+
+        const int64_t w1 = spool.WriteBytes(h, part1.data(), part1.size());
+        CHECK(w1 == static_cast<int64_t>(part1.size()), "WriteBytes part1 mismatch");
+        const int64_t w2 = spool.WriteBytes(h, part2.data(), part2.size());
+        CHECK(w2 == static_cast<int64_t>(part2.size()), "WriteBytes part2 mismatch");
+
+        const int64_t exp_len = static_cast<int64_t>(expected.size());
+        CHECK(spool.TellHandle(h) == exp_len, "TellHandle mismatch after writes");
+        CHECK(spool.FileLengthHandle(h) == exp_len, "FileLengthHandle mismatch after writes");
+        CHECK(spool.EofHandle(h) == 1, "EofHandle at end of spool handle must be 1");
+        CHECK(spool.FlushHandle(h) == 1, "FlushHandle failed");
+        CHECK(spool.CloseSpoolHandle(h) == 1, "CloseSpoolHandle failed");
+        CHECK(!spool.IsSpoolHandle(h), "IsSpoolHandle still true after CloseSpoolHandle");
+
+        spool.FlushBarrier();
+
+        HANDLE hf = CreateFileW(
+            target_path_w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(hf != INVALID_HANDLE_VALUE, "Committed spool file could not be opened");
+        if (hf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER fsz{};
+            CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart == exp_len, "Committed spool file size mismatch");
+            std::vector<uint8_t> actual(static_cast<size_t>(expected.size()), 0u);
+            DWORD rd = 0u;
+            CHECK(ReadFile(hf, actual.data(), static_cast<DWORD>(actual.size()), &rd, nullptr) &&
+                      rd == static_cast<DWORD>(actual.size()) &&
+                      std::memcmp(actual.data(), expected.data(), expected.size()) == 0,
+                  "Committed spool file contents mismatch");
+            CloseHandle(hf);
+        }
+    }
+
+    spool.Shutdown(false);
+    DeleteFileW(target_path_w.c_str());
+    RemoveDirectoryW((test_dir_w + L"\\save games").c_str());
+    RemoveDirectoryW(test_dir_w.c_str());
+    std::printf("[PASS] PhysfsAsyncSaveSpool PHYSFS_setBuffer/Eof/Write/Tell/Length/Flush/Close/Commit regression\n");
+}
+
 int main(int argc, char** argv) {
     TestModifierGetValueParity();
     TestEconMod1e5Parity();
     TestRobinHood192Parity();
     TestConstMaskDecoderAndHelpers();
+    TestPhysfsAsyncSaveSpoolSetBuffer();
     TestWxTriggerJitAndSfold();
     TestJzmcAndKswiFlagParity();
     TestHeavyModOn2IndexParity();

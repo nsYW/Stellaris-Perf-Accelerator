@@ -25,6 +25,8 @@
 #include "compat_shield.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
+#include "large_page_alloc.h"
+#include "mimalloc.h"
 #include "physfs_vfs_cache.h"
 #include "zlib_ng_bridge.h"
 #include <atomic>
@@ -319,6 +321,9 @@ void InitPlugin(HMODULE hMod) {
     // Zero-signature mimalloc v2.1.9 Auto-IAT + ntdll!Rtl*Heap shield (opt-in; 0 = Windows native LFH)
     bool slab_ok = false;
     if (!dis_memory && GetPrivateProfileIntA("memory", "mimalloc_slab", 0, ini) != 0) {
+        if (engine_core::TryEnableLockMemoryPrivilege()) {
+            mi_option_set(mi_option_allow_large_os_pages, 1);
+        }
         slab_ok = eng::slab::InitSlabAllocatorAutoIat(host_base, "stellaris.exe", "stellaris", log_path);
     }
 

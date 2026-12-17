@@ -1,6 +1,10 @@
 @echo off
 setlocal
 
+set "PGO_MODE=OFF"
+if /i "%~1"=="pgo-gen" set "PGO_MODE=GEN"
+if /i "%~1"=="pgo-opt" set "PGO_MODE=USE"
+
 REM Auto-detect MSVC x64 toolchain if cl.exe is not already in PATH
 where cl >nul 2>&1
 if not errorlevel 1 goto :have_cl
@@ -32,9 +36,10 @@ set "CMAKE_GEN=NMake Makefiles"
 where ninja >nul 2>&1
 if not errorlevel 1 set "CMAKE_GEN=Ninja"
 
-echo [1/2] Configuring Stellaris Thin-Layer + 4-SDK CMake build ^(Generator: %CMAKE_GEN%^) ...
+echo [1/2] Configuring Stellaris Thin-Layer + 4-SDK CMake build ^(Generator: %CMAKE_GEN%, PGO: %PGO_MODE%^) ...
 cmake -S ".." -B "build\cmake" -G "%CMAKE_GEN%" ^
-    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_BUILD_TYPE=Release ^
+    -DPDX_PGO_MODE=%PGO_MODE%
 if errorlevel 1 (popd & exit /b 1)
 
 echo [2/2] Building stellaris_perf_accel.dll + test_stellaris_offline.exe ...

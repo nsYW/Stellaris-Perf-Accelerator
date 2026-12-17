@@ -22,5 +22,6 @@ void ShutdownSaveAccel(bool process_terminating);
 SaveAccelStats GetSaveAccelStats() noexcept;
 
 bool IsLocalSavPathAscii(const char* fname) noexcept;
+bool IsSpoolHandle(const void* handle) noexcept;
 
 } // namespace stellaris_save

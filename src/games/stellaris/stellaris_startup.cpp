@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <intrin.h>
 #include "stellaris_startup.h"
+#include "stellaris_save_accel.h"
 #include "stellaris_sigs.h"
+#include "physfs_async_save_spool.h"
 #include "d3d_shader_cache.h"
 #include "startup_prefetch.h"
 #include "physfs_vfs_cache.h"
@@ -705,13 +707,20 @@ bool InstallLoadingPumpThrottleStub(uintptr_t site_addr) {
 }
 
 int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
+    if (stellaris_save::IsSpoolHandle(file) || ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(file)) {
+        return 1;
+    }
     if (file && g_physfs_file_length && bufsize >= 65536u) {
-        const int64_t flen = g_physfs_file_length(file);
-        const uint64_t clamped = ComputeAdaptivePhysfsBuffer(flen, bufsize);
-        if (clamped < bufsize) {
-            g_physfs_clamped.fetch_add(1u, std::memory_order_relaxed);
-            g_physfs_bytes_saved.fetch_add(bufsize - clamped, std::memory_order_relaxed);
-            bufsize = clamped;
+        const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
+            reinterpret_cast<const uint8_t*>(file) + 8u);
+        if (for_reading != 0u) {
+            const int64_t flen = g_physfs_file_length(file);
+            const uint64_t clamped = ComputeAdaptivePhysfsBuffer(flen, bufsize);
+            if (clamped < bufsize) {
+                g_physfs_clamped.fetch_add(1u, std::memory_order_relaxed);
+                g_physfs_bytes_saved.fetch_add(bufsize - clamped, std::memory_order_relaxed);
+                bufsize = clamped;
+            }
         }
     }
     return g_orig_physfs_set_buffer(file, bufsize);
