@@ -4,6 +4,8 @@
 #include <emmintrin.h>
 #include <intrin.h>
 #include "stellaris_sim_deep_accel.h"
+#include "stellaris_sim_accel.h"
+#include "stellaris_deep_accel.h"
 #include "stellaris_common.h"
 #include "stellaris_sigs.h"
 #include "dbsp_zero_alloc.h"
@@ -707,9 +709,11 @@ __forceinline uint64_t MixDistHash(uint64_t key, uint8_t cid) noexcept {
 }
 
 void __fastcall DetourGalaxyClearDist(uint8_t* galaxy) {
+    stellaris_deep::PollSessionTransition();
     g_galaxy_dist_epoch.fetch_add(1ULL, std::memory_order_acq_rel);
     g_orig_galaxy_clear_dist(galaxy);
     g_galaxy_dist_epoch.fetch_add(1ULL, std::memory_order_release);
+    stellaris_sim::NotifyHyperlaneInvalidate();
 }
 
 template <int FnIdx, uint8_t CacheId, uint32_t TableOff>

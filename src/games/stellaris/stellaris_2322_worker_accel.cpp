@@ -2415,7 +2415,9 @@ static inline bool EvalCbSinglePureBCached(const uint8_t* cb,
     if (!from_sc || from_sc == scope || *reinterpret_cast<const uint64_t*>(from_sc + 0x08u) != 4ull) {
         return stellaris_sim::FastEvalChildDirect(child_ptr, const_cast<uint8_t*>(scope)) != 0u;
     }
-    const uint32_t bid = *reinterpret_cast<const uint32_t*>(from_sc + 0x10u);
+    const uint8_t* fdptr = *reinterpret_cast<const uint8_t* const*>(from_sc + 0x1Cu);
+    const uint32_t bid   = fdptr ? *reinterpret_cast<const uint32_t*>(fdptr + 0x20u)
+                                 : *reinterpret_cast<const uint32_t*>(from_sc + 0x10u);
     const uint32_t ep  = stellaris_deep::GetDeepEpoch();
     const uint32_t h   = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cb) >> 5) ^
                           (bid * 2654435761u) ^
@@ -2528,8 +2530,11 @@ uint8_t __fastcall DetourCbPotential(const uint8_t* cb, void* scope) noexcept {
     if (!stellaris_sim::IsScriptProfilerOffExport()) return g_orig_cb_potential(cb, scope);
 
     const uint8_t* sc = static_cast<const uint8_t*>(scope);
+    const uint8_t* sd = *reinterpret_cast<const uint8_t* const*>(sc + 0x1Cu);
     const uint32_t cid = (*reinterpret_cast<const uint64_t*>(sc + 0x08u) == 4ull)
-                         ? *reinterpret_cast<const uint32_t*>(sc + 0x10u) : 0xFFFFFFFFu;
+                         ? (sd ? *reinterpret_cast<const uint32_t*>(sd + 0x20u)
+                               : *reinterpret_cast<const uint32_t*>(sc + 0x10u))
+                         : 0xFFFFFFFFu;
     const bool outer_hit = (t_cb_outer.valid != 0u && t_cb_outer.cb == cb &&
                             t_cb_outer.country_id == cid &&
                             t_cb_outer.epoch == stellaris_deep::GetDeepEpoch() &&
@@ -2551,8 +2556,11 @@ uint8_t __fastcall DetourCbIsValid(const uint8_t* cb, void* scope) noexcept {
     if (!stellaris_sim::IsScriptProfilerOffExport()) return g_orig_cb_isvalid(cb, scope);
 
     const uint8_t* sc = static_cast<const uint8_t*>(scope);
+    const uint8_t* sd = *reinterpret_cast<const uint8_t* const*>(sc + 0x1Cu);
     const uint32_t cid = (*reinterpret_cast<const uint64_t*>(sc + 0x08u) == 4ull)
-                         ? *reinterpret_cast<const uint32_t*>(sc + 0x10u) : 0xFFFFFFFFu;
+                         ? (sd ? *reinterpret_cast<const uint32_t*>(sd + 0x20u)
+                               : *reinterpret_cast<const uint32_t*>(sc + 0x10u))
+                         : 0xFFFFFFFFu;
     const bool outer_hit = (t_cb_outer.valid != 0u && t_cb_outer.cb == cb &&
                             t_cb_outer.country_id == cid &&
                             t_cb_outer.epoch == stellaris_deep::GetDeepEpoch() &&
@@ -4171,15 +4179,17 @@ uint8_t __fastcall DetourSbCompPossible(const uint8_t* comp, void* scope, void* 
             const uint8_t* const sc = static_cast<const uint8_t*>(scope);
             const uint8_t* const from_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x38u);
             if (from_sc && from_sc != sc && *reinterpret_cast<const uint64_t*>(from_sc + 0x08u) == 4ull) {
-                const uint32_t owner_id = *reinterpret_cast<const uint32_t*>(from_sc + 0x10u);
-                const uint8_t* const owner = ResolvePoolHitOnly(g_country_pool_slot, owner_id, 0x20u);
+                const uint8_t* const fdptr = *reinterpret_cast<const uint8_t* const*>(from_sc + 0x1Cu);
+                const uint32_t owner_id    = fdptr ? *reinterpret_cast<const uint32_t*>(fdptr + 0x20u)
+                                                   : *reinterpret_cast<const uint32_t*>(from_sc + 0x10u);
+                const uint8_t* const owner = fdptr ? fdptr : ResolvePoolHitOnly(g_country_pool_slot, owner_id, 0x20u);
                 bool owner_matches = (owner != nullptr && CallVtableBool(owner + 0x18u, 0x08u));
                 if (owner_matches && plan->pure_owner_cnt > 0u) {
                     owner_matches = false;
                     if (*reinterpret_cast<const uint64_t*>(sc + 0x08u) == 0x20000ull &&
                         g_sb_obj_pool_slot != 0u && g_fn_sb_get_owner != nullptr) {
-                        const uint32_t sb_id = *reinterpret_cast<const uint32_t*>(sc + 0x10u);
-                        const uint8_t* const sb = ResolvePoolHitOnly(g_sb_obj_pool_slot, sb_id, 0x08u);
+                        const uint8_t* const sbd = *reinterpret_cast<const uint8_t* const*>(sc + 0x1Cu);
+                        const uint8_t* const sb  = sbd ? sbd : ResolvePoolHitOnly(g_sb_obj_pool_slot, *reinterpret_cast<const uint32_t*>(sc + 0x10u), 0x08u);
                         if (sb && g_fn_sb_get_owner(sb) == owner) owner_matches = true;
                     }
                 }
@@ -4204,9 +4214,10 @@ uint8_t __fastcall DetourSbCompPossible(const uint8_t* comp, void* scope, void* 
                         StoreSbOwnerMemo(comp, owner, ep, 1u, c_ok, h_raw);
                     }
                     if (c_ok == 0u) return 0u;
+                    const uint8_t* const sbd2 = *reinterpret_cast<const uint8_t* const*>(sc + 0x1Cu);
                     const uint64_t sc_bit = (*reinterpret_cast<const uint64_t*>(sc + 0x08u) == 0x20000ull &&
                                              g_sb_obj_pool_slot != 0u &&
-                                             ResolvePoolHitOnly(g_sb_obj_pool_slot, *reinterpret_cast<const uint32_t*>(sc + 0x10u), 0x08u) != nullptr)
+                                             (sbd2 != nullptr || ResolvePoolHitOnly(g_sb_obj_pool_slot, *reinterpret_cast<const uint32_t*>(sc + 0x10u), 0x08u) != nullptr))
                                             ? 0x20000ULL : 0ULL;
                     return EvalBilinearResidualNoCountry(poss_trig, plan, scope, sc_bit);
                 }
@@ -5909,20 +5920,22 @@ static inline bool TryResolveSingleTokenFastNoSimpleCheck(uint32_t tok, uint8_t*
     }
 
     if (tok == g_rt_tok_fromfrom) {
-        const uint8_t* tgt = cur;
-        for (int h = 0; h < 2; ++h) {
-            const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x38u);
-            if (!nxt || nxt == tgt) {
-                CopySimpleScopePod(out, cur);
-                ZeroScopeIdentity(out);
-                *reinterpret_cast<const void**>(out + 0x30u) = root;
-                *reinterpret_cast<const void**>(out + 0x40u) = cur;
-                return true;
-            }
-            tgt = nxt;
+        const uint8_t* f1 = *reinterpret_cast<const uint8_t* const*>(cur + 0x38u);
+        if (!f1) return false;
+        const uint8_t* f2 = nullptr;
+        if (*reinterpret_cast<const uint64_t*>(f1 + 0x08u) != 0ull) {
+            f2 = *reinterpret_cast<const uint8_t* const*>(f1 + 0x38u);
+            if (!f2) return false;
         }
-        if (!IsSimpleEventScope(tgt)) return false;
-        CopySimpleScopePod(out, tgt);
+        if (!f2 || *reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
+            CopySimpleScopePod(out, cur);
+            ZeroScopeIdentity(out);
+            *reinterpret_cast<const void**>(out + 0x30u) = root;
+            *reinterpret_cast<const void**>(out + 0x40u) = cur;
+            return true;
+        }
+        if (!IsSimpleEventScope(f2)) return false;
+        CopySimpleScopePod(out, f2);
         *reinterpret_cast<const void**>(out + 0x30u) = root;
         *reinterpret_cast<const void**>(out + 0x40u) = cur;
         return true;
@@ -6080,7 +6093,9 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
         } else if (tok == g_rt_tok_from) {
             if (!cur_scope) return false;
             const uint8_t* frm = *reinterpret_cast<const uint8_t* const*>(cur_scope + 0x38u);
-            if (!frm || frm == cur_scope) {
+            if (!frm) return false;
+            if (frm == cur_scope) {
+                if (cur_link != link) return false;
                 cur_scope = nullptr;
                 cur_type  = 0ull;
                 cur_id    = 0u;
@@ -6093,23 +6108,23 @@ static inline bool TryExtractScopeIdentityFast(const uint8_t* link,
             }
         } else if (tok == g_rt_tok_fromfrom) {
             if (!cur_scope) return false;
-            const uint8_t* tgt = cur_scope;
-            bool empty = false;
-            for (int h = 0; h < 2; ++h) {
-                const uint8_t* nxt = *reinterpret_cast<const uint8_t* const*>(tgt + 0x38u);
-                if (!nxt || nxt == tgt) { empty = true; break; }
-                tgt = nxt;
+            const uint8_t* f1 = *reinterpret_cast<const uint8_t* const*>(cur_scope + 0x38u);
+            if (!f1) return false;
+            const uint8_t* f2 = nullptr;
+            if (*reinterpret_cast<const uint64_t*>(f1 + 0x08u) != 0ull) {
+                f2 = *reinterpret_cast<const uint8_t* const*>(f1 + 0x38u);
+                if (!f2) return false;
             }
-            if (empty) {
+            if (!f2 || *reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
                 cur_scope = nullptr;
                 cur_type  = 0ull;
                 cur_id    = 0u;
                 cur_dptr  = nullptr;
             } else {
-                cur_scope = tgt;
-                cur_type  = *reinterpret_cast<const uint64_t*>(tgt + 0x08u);
-                cur_id    = *reinterpret_cast<const uint32_t*>(tgt + 0x10u);
-                cur_dptr  = *reinterpret_cast<const uint8_t* const*>(tgt + 0x1Cu);
+                cur_scope = f2;
+                cur_type  = *reinterpret_cast<const uint64_t*>(f2 + 0x08u);
+                cur_id    = *reinterpret_cast<const uint32_t*>(f2 + 0x10u);
+                cur_dptr  = *reinterpret_cast<const uint8_t* const*>(f2 + 0x1Cu);
             }
         } else if (tok == g_rt_tok_prev ||
                    (g_rt_tok_prev2 != 0xFFFFFFFFu && tok >= g_rt_tok_prev2 && tok <= g_rt_tok_prev4)) {
@@ -7001,8 +7016,10 @@ uint8_t __fastcall DetourIsPlanetClassTrig(const uint8_t* self, const uint8_t* s
         self[0x218u] == 0u &&
         *reinterpret_cast<const int32_t*>(self + 0x214u) == 0 &&
         !IsPlanetClassDynamicToken(*reinterpret_cast<const uint32_t*>(self + 0xE8u))) {
-        const uint32_t pid = *reinterpret_cast<const uint32_t*>(scope + 0x10u);
-        const uint8_t* planet_obj = ResolvePool(g_planet_pool_slot, pid, 0x18u, g_null_planet_slot);
+        const uint8_t* dptr = *reinterpret_cast<const uint8_t* const*>(scope + 0x1Cu);
+        const uint8_t* planet_obj = dptr
+            ? dptr
+            : ResolvePool(g_planet_pool_slot, *reinterpret_cast<const uint32_t*>(scope + 0x10u), 0x18u, g_null_planet_slot);
         if (!planet_obj) return 0u;
         return (*reinterpret_cast<const void* const*>(planet_obj + 0x148u) ==
                 *reinterpret_cast<const void* const*>(self + 0x220u)) ? 1u : 0u;
@@ -7428,25 +7445,21 @@ static inline bool TryResolveHhtScopeLink(const uint8_t* link,
             if (!cur_scope) return false;
             const uint8_t* f1 = *reinterpret_cast<const uint8_t* const*>(cur_scope + 0x38u);
             if (!f1) return false;
-            if (f1 == cur_scope || *reinterpret_cast<const uint64_t*>(f1 + 0x08u) == 0ull) {
+            const uint8_t* f2 = nullptr;
+            if (*reinterpret_cast<const uint64_t*>(f1 + 0x08u) != 0ull) {
+                f2 = *reinterpret_cast<const uint8_t* const*>(f1 + 0x38u);
+                if (!f2) return false;
+            }
+            if (!f2 || *reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
                 cur_scope = nullptr;
                 cur_type  = 0ull;
                 cur_id    = 0u;
                 cur_dptr  = nullptr;
             } else {
-                const uint8_t* f2 = *reinterpret_cast<const uint8_t* const*>(f1 + 0x38u);
-                if (!f2) return false;
-                if (f2 == f1 || *reinterpret_cast<const uint64_t*>(f2 + 0x08u) == 0ull) {
-                    cur_scope = nullptr;
-                    cur_type  = 0ull;
-                    cur_id    = 0u;
-                    cur_dptr  = nullptr;
-                } else {
-                    cur_scope = f2;
-                    cur_type  = *reinterpret_cast<const uint64_t*>(f2 + 0x08u);
-                    cur_id    = *reinterpret_cast<const uint32_t*>(f2 + 0x10u);
-                    cur_dptr  = *reinterpret_cast<const uint8_t* const*>(f2 + 0x1Cu);
-                }
+                cur_scope = f2;
+                cur_type  = *reinterpret_cast<const uint64_t*>(f2 + 0x08u);
+                cur_id    = *reinterpret_cast<const uint32_t*>(f2 + 0x10u);
+                cur_dptr  = *reinterpret_cast<const uint8_t* const*>(f2 + 0x1Cu);
             }
         } else if (tok == g_hht_tok_owner) {
             uint32_t owner_id = 0xFFFFFFFFu;
@@ -10943,5 +10956,85 @@ uint32_t GetScopeTokenThis()  noexcept { return g_rt_tok_this;  }
 uint32_t GetScopeTokenRoot()  noexcept { return g_rt_tok_root;  }
 uint32_t GetScopeTokenFrom()  noexcept { return g_rt_tok_from;  }
 uint32_t GetScopeTokenOwner() noexcept { return g_rt_tok_owner; }
+
+bool VerifyScopeFromFromParityForTest() noexcept {
+    const uint32_t sv_rt_from     = g_rt_tok_from;
+    const uint32_t sv_rt_fromfrom = g_rt_tok_fromfrom;
+    const uint32_t sv_hht_from    = g_hht_tok_from;
+    const uint32_t sv_hht_ff      = g_hht_tok_fromfrom;
+    const uintptr_t sv_vt_a       = g_addr_scope_vtbl_a;
+    const uintptr_t sv_vt_b       = g_addr_scope_vtbl_b;
+
+    constexpr uint32_t kTokFrom     = 0x2C9Eu;
+    constexpr uint32_t kTokFromFrom = 0x2D22u;
+    g_rt_tok_from      = kTokFrom;
+    g_rt_tok_fromfrom  = kTokFromFrom;
+    g_hht_tok_from     = kTokFrom;
+    g_hht_tok_fromfrom = kTokFromFrom;
+    g_addr_scope_vtbl_a = 0x11110000u;
+    g_addr_scope_vtbl_b = 0x22220000u;
+
+    auto init_scope = [](uint8_t* s, uint64_t stype, uint32_t sid, const uint8_t* root, const uint8_t* frm) noexcept {
+        std::memset(s, 0, 0x170u);
+        *reinterpret_cast<uintptr_t*>(s + 0x00u)    = g_addr_scope_vtbl_a;
+        *reinterpret_cast<uint64_t*>(s + 0x08u)     = stype;
+        *reinterpret_cast<uint32_t*>(s + 0x10u)     = sid;
+        *reinterpret_cast<const void**>(s + 0x30u)  = root ? root : s;
+        *reinterpret_cast<const void**>(s + 0x38u)  = frm ? frm : s;
+        *reinterpret_cast<const void**>(s + 0x40u)  = s;
+        *reinterpret_cast<uintptr_t*>(s + 0x70u)    = g_addr_scope_vtbl_b;
+        *reinterpret_cast<void**>(s + 0x78u)        = s + 0x88u;
+        *reinterpret_cast<int32_t*>(s + 0x80u)      = 4;
+        *reinterpret_cast<int32_t*>(s + 0x84u)      = 0;
+    };
+    auto init_link = [](uint8_t* l, uint32_t tok, const uint8_t* nxt) noexcept {
+        std::memset(l, 0, 0x1A0u);
+        *reinterpret_cast<uint32_t*>(l + 0x68u)    = tok;
+        *reinterpret_cast<const void**>(l + 0x188u) = nxt;
+    };
+
+    alignas(16) uint8_t s_sys[0x170], s_issuer[0x170], s_leaf[0x170], s_empty[0x170], s_mid_empty[0x170], s_out[0x170];
+    alignas(16) uint8_t l_ff[0x1A0], l_f1[0x1A0], l_f2[0x1A0];
+    init_scope(s_sys,       0x80ull, 42u,  nullptr,  nullptr);
+    init_scope(s_issuer,    0x04ull, 1u,   nullptr,  s_sys);
+    init_scope(s_leaf,      0x02ull, 99u,  s_issuer, s_issuer);
+    init_scope(s_empty,     0x00ull, 0u,   nullptr,  nullptr);
+    init_scope(s_mid_empty, 0x04ull, 7u,   nullptr,  s_empty);
+    init_link(l_ff, kTokFromFrom, nullptr);
+    init_link(l_f2, kTokFrom,     nullptr);
+    init_link(l_f1, kTokFrom,     l_f2);
+
+    bool ok = true;
+    auto check_all3 = [&](const uint8_t* cur, const uint8_t* lnk, uint64_t exp_type, uint32_t exp_id) noexcept {
+        uint64_t t = 0; uint32_t id = 0; const uint8_t* dp = nullptr;
+        if (!TryResolveScopeLinkFast(lnk, s_out, cur) ||
+            *reinterpret_cast<const uint64_t*>(s_out + 0x08u) != exp_type ||
+            *reinterpret_cast<const uint32_t*>(s_out + 0x10u) != exp_id) ok = false;
+        if (!TryExtractScopeIdentityFast(lnk, cur, t, id, dp) || t != exp_type || id != exp_id) ok = false;
+        if (!TryResolveHhtScopeLink(lnk, cur, t, id, dp) || t != exp_type || id != exp_id) ok = false;
+    };
+
+    check_all3(s_issuer,    l_ff, 0x80ull, 42u);
+    check_all3(s_sys,       l_ff, 0x80ull, 42u);
+    check_all3(s_leaf,      l_ff, 0x80ull, 42u);
+    check_all3(s_empty,     l_ff, 0x00ull, 0u);
+    check_all3(s_mid_empty, l_ff, 0x00ull, 0u);
+    check_all3(s_sys,       l_f2, 0x00ull, 0u);
+
+    if (!TryResolveScopeLinkFast(l_f1, s_out, s_issuer) ||
+        *reinterpret_cast<const uint64_t*>(s_out + 0x08u) != 0x80ull ||
+        *reinterpret_cast<const uint32_t*>(s_out + 0x10u) != 42u) ok = false;
+    uint64_t ct = 0; uint32_t cid = 0; const uint8_t* cdp = nullptr;
+    if (TryExtractScopeIdentityFast(l_f1, s_issuer, ct, cid, cdp)) ok = false;
+    if (TryResolveHhtScopeLink(l_f1, s_issuer, ct, cid, cdp)) ok = false;
+
+    g_rt_tok_from       = sv_rt_from;
+    g_rt_tok_fromfrom   = sv_rt_fromfrom;
+    g_hht_tok_from      = sv_hht_from;
+    g_hht_tok_fromfrom  = sv_hht_ff;
+    g_addr_scope_vtbl_a = sv_vt_a;
+    g_addr_scope_vtbl_b = sv_vt_b;
+    return ok;
+}
 
 }

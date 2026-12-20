@@ -90,6 +90,7 @@ bool IsParForLauncherHooked(uint32_t rva) noexcept;
 void NotifyDailyTick() noexcept;
 void NotifySessionReset() noexcept;
 void NotifyModifierBarrier() noexcept;
+void NotifyHyperlaneInvalidate() noexcept;
 uint32_t GetSessionResetEpoch() noexcept;
 void ShutdownSimAccel(bool process_terminating) noexcept;
 SimAccelStats GetSimAccelStats() noexcept;
@@ -154,6 +155,8 @@ bool JzmcMayContainKey(const void* mod_owner, const int32_t* keys, int32_t count
 bool JzmcMayContainAny2(const void* owner, const int32_t* keys, int32_t count, int32_t k0, int32_t k1) noexcept;
 bool JzmcMayContainAny3(const void* owner, const int32_t* keys, int32_t count, int32_t k0, int32_t k1, int32_t k2) noexcept;
 void JzmcInvalidateOwner(const void* mod_owner) noexcept;
+bool JzmcVerifyBuildInvalidateRejectionForTest() noexcept;
+bool VerifyCModMutatorsBumpGenForTest() noexcept;
 
 int32_t ReaderVarFindIndexedForTest(const void* owner_arr, const uint8_t* data, int32_t count, int32_t var_id) noexcept;
 bool    DeferredRefMayContainForTest(const void* owner_arr, const uint8_t* data, int32_t count, uint64_t key) noexcept;

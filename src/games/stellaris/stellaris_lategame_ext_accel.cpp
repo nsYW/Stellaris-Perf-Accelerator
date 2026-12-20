@@ -58,7 +58,7 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
 
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
-    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
+    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetHostileEpoch());
     const uint64_t ep = (e1 << 32u) | e2;
     return ep ? ep : 1ull;
 }
@@ -487,7 +487,7 @@ struct Mod40BloomCache {
         uint64_t             epoch;
         const uint8_t*       arr;
         int32_t              count;
-        uint32_t             pad;
+        uint32_t             fl_sig;
         eng::algo::Bitset256 bloom;
     };
     static_assert(sizeof(Slot) == 64u, "Mod40BloomCache::Slot must remain 64 bytes");
@@ -2588,13 +2588,18 @@ uint8_t __fastcall DetourHasModifierTrigEval(const uint8_t* self, const uint8_t*
     if (count >= 16 && stellaris_deep::IsInReadOnlyParForContext()) {
         if (ExtTlsState* tls = GetExtTls()) {
             const uint64_t ep  = GetCacheEpoch();
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(arr + 8u));
+            const uintptr_t p1 = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(arr + 8u + static_cast<size_t>(count - 1) * 40u));
+            const uint64_t  fh = SplitMix64(p0 ^ (p1 * 0x9E3779B97F4A7C15ULL));
+            const uint32_t  fs = static_cast<uint32_t>(fh ^ (fh >> 32u));
             const size_t   idx = static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(arr))) & Mod40BloomCache::kMask;
             Mod40BloomCache::Slot& sl = tls->mod40_bloom.slots[idx];
 
-            if (sl.epoch != ep || sl.arr != arr || sl.count != count) {
-                sl.epoch = ep;
-                sl.arr   = arr;
-                sl.count = count;
+            if (sl.epoch != ep || sl.arr != arr || sl.count != count || sl.fl_sig != fs) {
+                sl.epoch  = ep;
+                sl.arr    = arr;
+                sl.count  = count;
+                sl.fl_sig = fs;
                 sl.bloom.Clear();
                 const uint8_t* p = arr + 8u;
                 for (int32_t i = 0; i < count; ++i) {

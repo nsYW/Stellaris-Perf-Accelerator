@@ -150,7 +150,10 @@ DeepAccelStats g_stats{};
 
 alignas(64) std::atomic<uint32_t> g_deep_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_opinion_epoch{1u};
+alignas(64) std::atomic<uint32_t> g_hostile_cache_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_session_reset_gen{1u};
+alignas(64) std::atomic<uint32_t> g_ro_parfor_depth{0u};
+alignas(64) std::atomic<FnSessionTransitionCb> g_session_transition_cb{nullptr};
 
 bool EmitRel32Jmp(uint8_t*& p, uintptr_t dst) noexcept {
     if (!perf_hook::EmitRel32Jmp(p, dst)) return false;
@@ -1407,6 +1410,8 @@ struct ShipHangarModValSlot {
     uint32_t       mod_count    = 0u;
     uint32_t       node_gen     = 0u;
     uint32_t       cmod_mut_gen = 0u;
+    uint32_t       session_gen  = 0u;
+    uint32_t       pad          = 0u;
     int64_t        val_bf       = 0LL;
     int64_t        mult_a       = 100000LL;
     int64_t        val_b        = 0LL;
@@ -1499,16 +1504,19 @@ __forceinline void LoadShipHangarModsFast(uint8_t* ship,
     ShipHangarModValSlot* slot = nullptr;
     uint32_t cur_node_gen = 0u;
     uint32_t cur_cmod_gen = 0u;
+    uint32_t cur_sess_gen = 0u;
     bool     can_cache    = false;
     if (ship != null_sh && stellaris_ultra::IsModNodeGenTrackingReady()) {
         const int32_t node_id = *reinterpret_cast<const int32_t*>(ship + 0xB40u);
         if (node_id >= 0 && ship[0xC40u] == 0u) {
+            cur_sess_gen = g_session_reset_gen.load(std::memory_order_acquire);
             cur_node_gen = stellaris_ultra::GetModNodeContentGen(static_cast<uint32_t>(node_id));
             cur_cmod_gen = stellaris_lategame::GetCModMutGen(mod);
             can_cache    = true;
             if (ShipHangarModValSlot* tbl = wtls.EnsureValCache()) {
                 slot = &tbl[ship_id & ShipWepFlatTls::kValMask];
                 if (slot->ship_id == ship_id &&
+                    slot->session_gen == cur_sess_gen &&
                     slot->mod_count == static_cast<uint32_t>(count) &&
                     slot->mod_keys_ptr == keys &&
                     slot->mod_vals_ptr == vals &&
@@ -1645,6 +1653,7 @@ __forceinline void LoadShipHangarModsFast(uint8_t* ship,
 
     if (can_cache && slot) {
         slot->ship_id      = ship_id;
+        slot->session_gen  = cur_sess_gen;
         slot->mod_count    = static_cast<uint32_t>(count);
         slot->mod_keys_ptr = keys;
         slot->mod_vals_ptr = vals;
@@ -2554,11 +2563,13 @@ __forceinline void OpinionL2Store(uint32_t h, const void* a, const void* b, uint
 struct OpinionMainRoGuard {
     OpinionMainRoGuard() noexcept {
         g_opinion_epoch.fetch_add(1u, std::memory_order_release);
+        g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
         ++t_opinion_main_ro_depth;
     }
     ~OpinionMainRoGuard() noexcept {
         --t_opinion_main_ro_depth;
         g_opinion_epoch.fetch_add(1u, std::memory_order_release);
+        g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     }
 };
 
@@ -2575,24 +2586,27 @@ uint64_t __fastcall DetourAiStratWar(void* a1, uint64_t a2, uint64_t a3, uint64_
 uint64_t __fastcall DetourFocusFinishCard(void* a1, void* a2, uint64_t a3, uint64_t a4) {
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     const uint64_t r = g_orig_focus_finish_card(a1, a2, a3, a4);
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     return r;
 }
 
 uint64_t __fastcall DetourFocusRefreshCards(void* a1, void* a2, uint64_t a3, uint64_t a4) {
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     const uint64_t r = g_orig_focus_refresh_cards(a1, a2, a3, a4);
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     return r;
 }
 
 int32_t __fastcall DetourGetOpinionOf(const void* a, const void* b, void* tooltip_or_null) {
-    if (tooltip_or_null != nullptr || !a || !b ||
-        (GetCurrentThreadId() == g_main_tid && t_parfor_mt_depth == 0u && t_opinion_main_ro_depth == 0u)) {
+    if (tooltip_or_null != nullptr || !a || !b || !IsInOpinionReadOnlyContext()) {
         return g_orig_get_opinion_of(a, b, tooltip_or_null);
     }
     const uint32_t ep = g_opinion_epoch.load(std::memory_order_acquire);
@@ -2779,7 +2793,7 @@ struct DirtyHashCacheSlot {
     uint32_t    node_gen     = 0u;
     uint32_t    cmod_mut_gen = 0u;
     uint32_t    hash         = 0u;
-    uint32_t    pad          = 0u;
+    uint32_t    session_gen  = 0u;
 };
 
 struct DirtyHashTls {
@@ -2817,6 +2831,7 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
     DirtyHashCacheSlot* slot = nullptr;
     uint32_t cur_node_gen = 0u;
     uint32_t cur_cmod_gen = 0u;
+    uint32_t cur_sess_gen = 0u;
     int32_t  node_id      = -1;
     uint64_t fq0 = 0ULL, fq1 = 0ULL, lq0 = 0ULL, lq1 = 0ULL;
     bool     can_cache = false;
@@ -2824,6 +2839,7 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
     if (stellaris_ultra::IsModNodeGenTrackingReady()) {
         node_id = *reinterpret_cast<const int32_t*>(obj + 0x10B0u);
         if (node_id >= 0 && obj[0x11B0u] == 0u) {
+            cur_sess_gen = g_session_reset_gen.load(std::memory_order_acquire);
             cur_node_gen = stellaris_ultra::GetModNodeContentGen(static_cast<uint32_t>(node_id));
             cur_cmod_gen = stellaris_lategame::GetCModMutGen(obj + 0x10F8u);
             const auto* q = reinterpret_cast<const uint64_t*>(ptr);
@@ -2838,6 +2854,7 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
                 const uint32_t fleet_id = *reinterpret_cast<const uint32_t*>(obj + 0x30u);
                 slot = &tbl[fleet_id & DirtyHashTls::kMask];
                 if (old_cnt == cnt &&
+                    slot->session_gen == cur_sess_gen &&
                     slot->fleet_ptr == obj &&
                     slot->entries_ptr == ptr &&
                     slot->node_id == node_id &&
@@ -2871,6 +2888,7 @@ void __fastcall HelperDirtyHash16B(uint8_t* obj) noexcept {
         slot->node_gen     = cur_node_gen;
         slot->cmod_mut_gen = cur_cmod_gen;
         slot->hash         = new_h;
+        slot->session_gen  = cur_sess_gen;
     }
 }
 
@@ -4860,10 +4878,12 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
 void NotifyDailyTick() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 void NotifyParForBarrierDone() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     if (t_opinion_main_ro_depth == 0u && (!g_ai_par_active_flag || *g_ai_par_active_flag == 0u)) {
         g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     }
@@ -4872,6 +4892,7 @@ void NotifyParForBarrierDone() noexcept {
 void NotifySessionReset() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     g_opinion_epoch.fetch_add(1u, std::memory_order_release);
+    g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
     g_session_reset_gen.fetch_add(1u, std::memory_order_release);
 
     // Safely reclaim retired snapshot buffers at session teardown (main thread, zero active workers)
@@ -4904,6 +4925,10 @@ uint32_t GetOpinionEpoch() noexcept {
     return g_opinion_epoch.load(std::memory_order_acquire);
 }
 
+uint32_t GetHostileEpoch() noexcept {
+    return g_hostile_cache_epoch.load(std::memory_order_acquire);
+}
+
 uint32_t GetMainThreadId() noexcept {
     return static_cast<uint32_t>(g_main_tid);
 }
@@ -4916,12 +4941,33 @@ void LeaveMainParForScope() noexcept {
     if (t_parfor_mt_depth > 0u) --t_parfor_mt_depth;
 }
 
+void EnterReadOnlyParForScope() noexcept {
+    g_ro_parfor_depth.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void LeaveReadOnlyParForScope() noexcept {
+    uint32_t cur = g_ro_parfor_depth.load(std::memory_order_acquire);
+    while (cur > 0u && !g_ro_parfor_depth.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
 bool IsInReadOnlyParForContext() noexcept {
-    return (GetCurrentThreadId() != g_main_tid) || (t_parfor_mt_depth > 0u);
+    if (g_ai_par_active_flag && *g_ai_par_active_flag != 0u) return true;
+    return g_ro_parfor_depth.load(std::memory_order_acquire) != 0u;
 }
 
 bool IsInOpinionReadOnlyContext() noexcept {
     return IsInReadOnlyParForContext() || (t_opinion_main_ro_depth > 0u);
+}
+
+void RegisterSessionTransitionCallback(FnSessionTransitionCb cb) noexcept {
+    g_session_transition_cb.store(cb, std::memory_order_release);
+}
+
+void PollSessionTransition() noexcept {
+    if (const auto cb = g_session_transition_cb.load(std::memory_order_acquire)) {
+        cb();
+    }
 }
 
 int32_t __fastcall FindEconModKeyFast(const uint8_t* mod, int32_t target_id) noexcept {

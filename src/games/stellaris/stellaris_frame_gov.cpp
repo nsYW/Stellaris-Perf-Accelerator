@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <intrin.h>
 #include "stellaris_frame_gov.h"
+#include "stellaris_deep_accel.h"
 #include "stellaris_sigs.h"
 #include "frame_governor_core.h"
 #include "hook_util.h"
@@ -183,6 +184,7 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
 }
 
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
+    stellaris_deep::PollSessionTransition();
     g_present_calls.fetch_add(1u, std::memory_order_relaxed);
     if (!d3d_dev || !g_cfg.startup_skip_vsync || g_off_present_vsync == 0u) {
         return g_orig_present(d3d_dev);
@@ -272,6 +274,7 @@ void __fastcall DetourPumpMidTickFrame(void* a1, void* a2) {
 }
 
 void __fastcall DetourAppDoRender(void* app, uint8_t check_fps) {
+    stellaris_deep::PollSessionTransition();
     if (g_cfg.fg_speed5_decouple) {
         const double now_ms = g_gov.NowMs();
         if (ShouldSkipVisualFrame(now_ms)) {
@@ -295,6 +298,7 @@ void __fastcall DetourAppDoRender(void* app, uint8_t check_fps) {
 }
 
 void __fastcall DetourFastFwdRender(void* rcx, void* rdx, uint32_t r8d, uint8_t force_flag) {
+    stellaris_deep::PollSessionTransition();
     if (force_flag == 0u && g_loading_screen_slot && *g_loading_screen_slot != nullptr &&
         g_qpc_freq_hz > 0) {
         const int64_t last_qpc = g_last_fastfwd_render_qpc.load(std::memory_order_relaxed);

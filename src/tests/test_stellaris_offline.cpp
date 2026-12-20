@@ -42,12 +42,14 @@
 #include "sig_engine.h"
 #include <intrin.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -5386,6 +5388,78 @@ int main(int argc, char** argv) {
               !stellaris_sim_deep::IsScopeBstDispatchOpcode(kGoodCall),
               "IsScopeBstDispatchOpcode unit check failed");
         std::printf("[PASS] CEventScope::GetOwner BST 0xBA (AstralRift bit 31) & post-trace safety guard verified\n");
+    }
+    CHECK(stellaris_worker2322::VerifyScopeFromFromParityForTest(),
+          "W4 ScopeLink fromfrom / chained from parity failed");
+    std::printf("[PASS] W4 ResolveScopeLink fromfrom (self-loop 1-hop/0-hop/2-hop/empty) & chained from parity verified\n");
+    {
+        int64_t fv = 0LL;
+        CHECK(stellaris_io::ParseFixed1e5Fast("010", &fv) == -1, "ParseFixed1e5Fast(\"010\") must fall back (-1)");
+        CHECK(stellaris_io::ParseFixed1e5Fast("08", &fv) == -1, "ParseFixed1e5Fast(\"08\") must fall back (-1)");
+        CHECK(stellaris_io::ParseFixed1e5Fast("-010", &fv) == -1, "ParseFixed1e5Fast(\"-010\") must fall back (-1)");
+        CHECK(stellaris_io::ParseFixed1e5Fast("00.5", &fv) == -1, "ParseFixed1e5Fast(\"00.5\") must fall back (-1)");
+        CHECK(stellaris_io::ParseFixed1e5Fast("0", &fv) == 1 && fv == 0LL, "ParseFixed1e5Fast(\"0\") failed");
+        CHECK(stellaris_io::ParseFixed1e5Fast("0.5", &fv) == 1 && fv == 50000LL, "ParseFixed1e5Fast(\"0.5\") failed");
+        CHECK(stellaris_io::ParseFixed1e5Fast("-0.5", &fv) == 1 && fv == -50000LL, "ParseFixed1e5Fast(\"-0.5\") failed");
+
+        CHECK(stellaris_sim::JzmcVerifyBuildInvalidateRejectionForTest(),
+              "J-ZMC concurrent build-vs-invalidate rejection failed");
+
+        {
+            alignas(64) uint8_t race_mod[128]{};
+            int32_t race_keys[64]{};
+            for (int32_t i = 0; i < 64; ++i) race_keys[i] = 2000 + i;
+            std::atomic<bool> stop{false};
+            std::atomic<bool> race_fail{false};
+            std::thread inv_thr([&]() {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    stellaris_sim::JzmcInvalidateOwner(race_mod);
+                }
+            });
+            for (int iter = 0; iter < 5000; ++iter) {
+                const int32_t k = 2000 + (iter & 63);
+                if (!stellaris_sim::JzmcMayContainKey(race_mod, race_keys, 64, k)) {
+                    race_fail.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            stop.store(true, std::memory_order_relaxed);
+            inv_thr.join();
+            CHECK(!race_fail.load(std::memory_order_relaxed),
+                  "J-ZMC multi-threaded build-vs-invalidate returned false negative");
+        }
+
+        CHECK(stellaris_sim::VerifyCModMutatorsBumpGenForTest(),
+              "CModifier mutators (KeysPush/AddSingle/AddScaled) must bump CModMutGen");
+
+        {
+            bool plain_worker_ro = true;
+            std::thread plain_worker([&]() {
+                plain_worker_ro = stellaris_deep::IsInReadOnlyParForContext();
+            });
+            plain_worker.join();
+            CHECK(!plain_worker_ro,
+                  "IsInReadOnlyParForContext() must return false on plain worker threads");
+
+            stellaris_deep::EnterReadOnlyParForScope();
+            bool scoped_worker_ro = false;
+            std::thread scoped_worker([&]() {
+                scoped_worker_ro = stellaris_deep::IsInReadOnlyParForContext();
+            });
+            scoped_worker.join();
+            const uint32_t h_ep0 = stellaris_deep::GetHostileEpoch();
+            stellaris_deep::NotifyParForBarrierDone();
+            const uint32_t h_ep1 = stellaris_deep::GetHostileEpoch();
+            stellaris_deep::LeaveReadOnlyParForScope();
+            CHECK(scoped_worker_ro,
+                  "IsInReadOnlyParForContext() must return true inside verified read-only ParFor scope");
+            CHECK(h_ep1 != h_ep0,
+                  "GetHostileEpoch() must bump unconditionally on NotifyParForBarrierDone()");
+            CHECK(!stellaris_deep::IsInReadOnlyParForContext(),
+                  "IsInReadOnlyParForContext() must return false after LeaveReadOnlyParForScope()");
+        }
+
+        std::printf("[PASS] P0 MP OOS regression suite (octal ParseFixed1e5Fast, J-ZMC race rejection, CModMutGen mutators, RO ParFor & HostileEpoch)\n");
     }
     if (argc >= 4 && argv[1] && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;

@@ -82,7 +82,7 @@ __forceinline uint64_t GetCacheEpoch() noexcept {
 
 __forceinline uint64_t GetHostileCacheEpoch() noexcept {
     const uint64_t e1 = static_cast<uint64_t>(g_local_epoch.load(std::memory_order_acquire));
-    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetOpinionEpoch());
+    const uint64_t e2 = static_cast<uint64_t>(stellaris_deep::GetHostileEpoch());
     const uint64_t ep = (e1 << 32u) | e2;
     return ep ? ep : 1ull;
 }
@@ -6261,6 +6261,7 @@ void __fastcall DetourModRecalcWorker(uint8_t* ctx) noexcept {
             *reinterpret_cast<uint64_t*>(node + 0x158u) = 0u;
 
             g_modnode_content_gen[node_id & 65535u].fetch_add(1u, std::memory_order_release);
+            stellaris_lategame::BumpCModMutGen(node + 0x50u);
         }
 
         if (end == total) break;
@@ -6280,6 +6281,7 @@ void __fastcall DetourModNodeEnsureUpToDate(uint8_t* node) noexcept {
     }
     g_orig_modnode_ensure_upd(node);
     g_modnode_content_gen[static_cast<uint32_t>(nid) & 65535u].fetch_add(1u, std::memory_order_release);
+    stellaris_lategame::BumpCModMutGen(node + 0x50u);
 }
 
 void __fastcall DetourModNodeAddNode(uint8_t* dst,
@@ -6289,6 +6291,7 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     if (!dst || !src || !g_u9_modmgr_slot || !g_u9_mod_def_db_slot ||
         !g_u9_fn_cmod_add_mod || !g_u9_fn_add_dep) {
         g_orig_modnode_add_node(dst, src, scale, allow_mask);
+        if (dst) stellaris_lategame::BumpCModMutGen(dst + 0x50u);
         return;
     }
 
@@ -6298,10 +6301,11 @@ void __fastcall DetourModNodeAddNode(uint8_t* dst,
     }
 
     const int32_t dst_id = *reinterpret_cast<const int32_t*>(dst + 8u);
-    auto bump_dst_gen = [dst_id]() noexcept {
+    auto bump_dst_gen = [dst, dst_id]() noexcept {
         if (dst_id != -1) {
             g_modnode_content_gen[static_cast<uint32_t>(dst_id) & 65535u].fetch_add(1u, std::memory_order_release);
         }
+        stellaris_lategame::BumpCModMutGen(dst + 0x50u);
     };
 
     const uint8_t* modmgr = *reinterpret_cast<const uint8_t* const*>(g_u9_modmgr_slot);

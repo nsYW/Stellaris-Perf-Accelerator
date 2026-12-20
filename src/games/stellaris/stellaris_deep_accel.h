@@ -58,11 +58,17 @@ DeepAccelStats GetDeepAccelStats() noexcept;
 
 uint32_t GetDeepEpoch() noexcept;
 uint32_t GetOpinionEpoch() noexcept;
+uint32_t GetHostileEpoch() noexcept;
 uint32_t GetMainThreadId() noexcept;
 void     EnterMainParForScope() noexcept;
 void     LeaveMainParForScope() noexcept;
+void     EnterReadOnlyParForScope() noexcept;
+void     LeaveReadOnlyParForScope() noexcept;
 bool     IsInReadOnlyParForContext() noexcept;
 bool     IsInOpinionReadOnlyContext() noexcept;
+using    FnSessionTransitionCb = void(*)() noexcept;
+void     RegisterSessionTransitionCallback(FnSessionTransitionCb cb) noexcept;
+void     PollSessionTransition() noexcept;
 int32_t __fastcall FindEconModKeyFast(const uint8_t* mod, int32_t target_id) noexcept;
 void     PopulateForceVisibleStorms(uint8_t* country) noexcept;
 void     GetStormForceVisIds(const uint32_t*& out_ptr, size_t& out_count) noexcept;

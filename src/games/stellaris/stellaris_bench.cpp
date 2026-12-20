@@ -50,11 +50,107 @@ void   (*g_on_first_tick)()   = nullptr;
 std::unique_ptr<ckit::oos::MerkleOosLocator> g_merkle_oos;
 ckit::oos::DayMerkleSnapshot                 g_last_merkle_snap{};
 
-double   g_plugin_init_ms  = 0.0;
-double   g_first_tick_ms   = 0.0;
-double   g_prev_tick_end   = 0.0;
-void*    g_last_gs_ptr     = nullptr;
-int32_t  g_last_date_days  = -1;
+double              g_plugin_init_ms      = 0.0;
+double              g_first_tick_ms       = 0.0;
+double              g_prev_tick_end       = 0.0;
+const void* const*  g_gamestate_slot      = nullptr;
+const void* const*  g_loading_screen_slot = nullptr;
+const void*         g_last_gs_ptr         = nullptr;
+int32_t             g_last_daily_days     = -1;
+int32_t             g_last_seen_days      = -1;
+bool                g_saw_loading_screen  = false;
+bool                g_session_initialized = false;
+std::atomic<uint32_t> g_reset_reentry{0u};
+
+void TriggerAllSessionResets() noexcept {
+    if (g_reset_reentry.exchange(1u, std::memory_order_acquire) != 0u) return;
+    stellaris_sim::NotifySessionReset();
+    stellaris_lategame::NotifySessionReset();
+    stellaris_deep::NotifySessionReset();
+    stellaris_engine::NotifySessionReset();
+    stellaris_sim_deep::NotifySessionReset();
+    stellaris_main2322::NotifySessionReset();
+    stellaris_worker2322::NotifySessionReset();
+    stellaris_lgext::NotifySessionReset();
+    stellaris_ultra::NotifySessionReset();
+    stellaris_frame::NotifySessionReset();
+    stellaris_io::NotifySessionReset();
+    if (g_merkle_oos) {
+        g_merkle_oos->Reset();
+        g_last_merkle_snap = ckit::oos::DayMerkleSnapshot{};
+    }
+    g_reset_reentry.store(0u, std::memory_order_release);
+}
+
+int32_t CheckSessionTransition(const void* gs_override, bool from_daily_tick) noexcept {
+    const uint32_t main_tid = stellaris_deep::GetMainThreadId();
+    if (!from_daily_tick && main_tid != 0u && GetCurrentThreadId() != main_tid) {
+        return -1;
+    }
+
+    const void* cur_gs = gs_override;
+    if (!cur_gs && g_gamestate_slot) {
+        cur_gs = *g_gamestate_slot;
+    }
+    const bool in_loading = (g_loading_screen_slot != nullptr && *g_loading_screen_slot != nullptr);
+
+    int32_t date_days = -1;
+    if (cur_gs) {
+        if (from_daily_tick) {
+            date_days = *reinterpret_cast<const int32_t*>(
+                reinterpret_cast<const uint8_t*>(cur_gs) + 0xC4u);
+        } else {
+            int32_t tmp_days = -1;
+            if (eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(cur_gs) + 0xC4u, &tmp_days, sizeof(tmp_days))) {
+                date_days = tmp_days;
+            }
+        }
+    }
+
+    bool need_reset = false;
+    if (in_loading != g_saw_loading_screen) {
+        g_saw_loading_screen = in_loading;
+        need_reset = true;
+    }
+    if (cur_gs != g_last_gs_ptr) {
+        need_reset = true;
+    } else if (cur_gs != nullptr && date_days >= 0) {
+        if (from_daily_tick) {
+            if (!g_session_initialized ||
+                (g_last_daily_days >= 0 && date_days != g_last_daily_days + 1)) {
+                need_reset = true;
+            }
+        } else {
+            if (g_last_seen_days >= 0 &&
+                (date_days < g_last_seen_days || date_days > g_last_seen_days + 1)) {
+                need_reset = true;
+            }
+        }
+    }
+
+    if (need_reset) {
+        TriggerAllSessionResets();
+        g_last_gs_ptr         = cur_gs;
+        g_last_daily_days     = -1;
+        g_last_seen_days      = (cur_gs != nullptr) ? date_days : -1;
+        g_session_initialized = (cur_gs != nullptr);
+    }
+
+    if (cur_gs != nullptr) {
+        if (from_daily_tick) {
+            g_last_daily_days     = date_days;
+            g_last_seen_days      = date_days;
+            g_session_initialized = true;
+        } else if (g_last_seen_days < 0 && date_days >= 0) {
+            g_last_seen_days = date_days;
+        }
+    }
+    return date_days;
+}
+
+void PollSessionTransitionCb() noexcept {
+    CheckSessionTransition(nullptr, false);
+}
 
 std::atomic<uint64_t> g_total_days{0};
 double   g_total_work_ms   = 0.0;
@@ -81,31 +177,7 @@ void __fastcall DetourDailyUpdate(void* game_state) {
         eng::log::StartBackgroundDrainThread();
     }
 
-    int32_t date_days = -1;
-    if (game_state) {
-        date_days = *reinterpret_cast<const int32_t*>(
-            reinterpret_cast<const uint8_t*>(game_state) + 0xC4u);
-        if ((g_last_gs_ptr && g_last_gs_ptr != game_state) ||
-            (g_last_date_days >= 0 && date_days >= 0 && date_days != g_last_date_days + 1)) {
-            stellaris_sim::NotifySessionReset();
-            stellaris_lategame::NotifySessionReset();
-            stellaris_deep::NotifySessionReset();
-            stellaris_engine::NotifySessionReset();
-            stellaris_sim_deep::NotifySessionReset();
-            stellaris_main2322::NotifySessionReset();
-            stellaris_worker2322::NotifySessionReset();
-            stellaris_lgext::NotifySessionReset();
-            stellaris_ultra::NotifySessionReset();
-            stellaris_frame::NotifySessionReset();
-            stellaris_io::NotifySessionReset();
-            if (g_merkle_oos) {
-                g_merkle_oos->Reset();
-                g_last_merkle_snap = ckit::oos::DayMerkleSnapshot{};
-            }
-        }
-        g_last_gs_ptr    = game_state;
-        g_last_date_days = date_days;
-    }
+    const int32_t date_days = CheckSessionTransition(game_state, true);
 
     const double t0 = stellaris_frame::NowMs();
     eng::fpu::EnsureDeterministicMxcsr();
@@ -216,6 +288,13 @@ bool InitDailyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_i
     }
 
     const auto& s = stellaris_sigs::g_sigs;
+    if (s.rva_gamestate_ptr) {
+        g_gamestate_slot = reinterpret_cast<const void* const*>(host_base + s.rva_gamestate_ptr);
+    }
+    if (s.rva_loading_screen_ptr) {
+        g_loading_screen_slot = reinterpret_cast<const void* const*>(host_base + s.rva_loading_screen_ptr);
+    }
+    stellaris_deep::RegisterSessionTransitionCallback(&PollSessionTransitionCb);
     if (!s.rva_daily_update || s.near_daily_update < 5u) return false;
 
     const uintptr_t addr = host_base + s.rva_daily_update;

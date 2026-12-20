@@ -54,5 +54,6 @@ uint8_t HasKnownObjBitsetForTest(const int32_t* types, const uint32_t* ids, int3
                                  int32_t query_type, uint32_t query_id) noexcept;
 int64_t UpdateRegenMathExactForTest(int64_t max_val, int64_t pct_mult, int64_t flat_val) noexcept;
 int32_t CountMutualRivalsBitsetForTest(const uint64_t* a_words, const uint64_t* b_words, size_t n_words) noexcept;
+bool VerifyScopeFromFromParityForTest() noexcept;
 
 }

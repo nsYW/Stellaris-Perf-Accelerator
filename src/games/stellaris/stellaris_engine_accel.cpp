@@ -2394,13 +2394,9 @@ FnSysBlocksSensors g_orig_sys_blocks_sensors = nullptr;
 FnGetRuleTrigger   g_fn_sbs_get_rule         = nullptr;
 uint32_t           g_sbs_rule_id             = 0u;
 
-uintptr_t g_addr_sbs_resolve_link = 0u;
-uintptr_t g_addr_sbs_get_country  = 0u;
-uintptr_t g_addr_sbs_scope_copy   = 0u;
 uintptr_t g_addr_sbs_scope_change = 0u;
 uintptr_t g_addr_sbs_has_flag     = 0u;
 uintptr_t g_addr_sbs_has_mod      = 0u;
-uintptr_t g_addr_sbs_dyn_flag     = 0u;
 
 struct SensorRuleCacheSlot {
     const void* rules   = nullptr;
@@ -2446,9 +2442,7 @@ uint64_t __fastcall DetourParForMtPump(void* a1, void* a2, void* a3, void* a4) {
     }
     ++t_parfor_local_depth;
     g_parfor_mt_active.fetch_add(1, std::memory_order_acq_rel);
-    stellaris_deep::EnterMainParForScope();
     const uint64_t r = g_orig_parfor_mt_pump(a1, a2, a3, a4);
-    stellaris_deep::LeaveMainParForScope();
     g_parfor_mt_active.fetch_sub(1, std::memory_order_acq_rel);
     if (--t_parfor_local_depth == 0u) {
         stellaris_lategame::NotifyParForBarrierDone();
@@ -2468,9 +2462,9 @@ uint64_t __fastcall DetourAsyncAiDispatch(void* a1, void* a2) {
     }
     ++t_parfor_local_depth;
     g_parfor_mt_active.fetch_add(1, std::memory_order_acq_rel);
-    stellaris_deep::EnterMainParForScope();
+    stellaris_deep::EnterReadOnlyParForScope();
     const uint64_t r = g_orig_async_ai_dispatch(a1, a2);
-    stellaris_deep::LeaveMainParForScope();
+    stellaris_deep::LeaveReadOnlyParForScope();
     g_parfor_mt_active.fetch_sub(1, std::memory_order_acq_rel);
     if (--t_parfor_local_depth == 0u) {
         stellaris_lategame::NotifyParForBarrierDone();
@@ -2584,30 +2578,32 @@ bool DecodeSbsRuleLookup(uintptr_t sbs_va) noexcept {
     return false;
 }
 
-bool CheckSbsLeafCodePureThis(uintptr_t eval_va) noexcept {
-    uint8_t code[0x180]{};
-    if (!perf_hook::SafeReadBytes(eval_va, code, sizeof(code))) return false;
-    size_t pos = 0u;
-    while (pos < sizeof(code)) {
-        if (code[pos] == 0xCCu) break;
-        auto info = sig_x64::DecodeInsn(code + pos, sizeof(code) - pos);
-        if (info.len == 0u) return false;
-        if (code[pos] == 0xE8u && info.len == 5u) {
-            int32_t rel = 0;
-            std::memcpy(&rel, code + pos + 1u, 4u);
-            const uintptr_t tgt = static_cast<uintptr_t>(
-                static_cast<int64_t>(eval_va + pos + 5u) + rel);
-            if ((g_addr_sbs_resolve_link && tgt == g_addr_sbs_resolve_link) ||
-                (g_addr_sbs_get_country  && tgt == g_addr_sbs_get_country)  ||
-                (g_addr_sbs_scope_copy   && tgt == g_addr_sbs_scope_copy)   ||
-                (g_addr_sbs_dyn_flag     && tgt == g_addr_sbs_dyn_flag)) {
-                return false;
-            }
-        }
-        pos += info.len;
+struct SbsRootPairSlot {
+    const void* rules     = nullptr;
+    uint64_t    root_type = 0ULL;
+    uint32_t    epoch     = 0u;
+    uint32_t    root_id   = 0xFFFFFFFFu;
+    uint32_t    sys_idx   = 0xFFFFFFFFu;
+    uint8_t     val       = 0u;
+    uint8_t     pad[3]{};
+};
+
+struct SbsRootPairTls {
+    static constexpr uint32_t kSlots = 4096u;
+    static constexpr uint32_t kMask  = kSlots - 1u;
+    SbsRootPairSlot* slots = nullptr;
+
+    ~SbsRootPairTls() noexcept {
+        delete[] slots;
+        slots = nullptr;
     }
-    return true;
-}
+
+    __forceinline SbsRootPairSlot* Ensure() noexcept {
+        if (!slots) slots = new (std::nothrow) SbsRootPairSlot[kSlots]();
+        return slots;
+    }
+};
+thread_local SbsRootPairTls t_sbs_root_tls;
 
 bool CheckSbsTriggerPureThis(const uint8_t* trig, uint32_t depth, uint32_t& visited) noexcept {
     if (!trig || depth > 5u || ++visited > 64u) return false;
@@ -2631,13 +2627,7 @@ bool CheckSbsTriggerPureThis(const uint8_t* trig, uint32_t depth, uint32_t& visi
     if (g_addr_sbs_has_flag && v3 == g_addr_sbs_has_flag) {
         return (*reinterpret_cast<const uint64_t*>(trig + 0x248u) == 0ULL);
     }
-    uintptr_t ev = 0u, opt = 0u;
-    uint64_t mask = 0ULL;
-    if (!stellaris_sim::TryGetLeafTriggerJitInfo(const_cast<uint8_t*>(trig), ev, mask, opt)) {
-        return false;
-    }
-    if ((mask & 0x80ULL) == 0ULL || !ev) return false;
-    return CheckSbsLeafCodePureThis(ev);
+    return false;
 }
 
 bool IsSbsRulePureThis(const void* rules) noexcept {
@@ -2669,12 +2659,45 @@ uint8_t __fastcall DetourSystemBlocksSensors(const void* rules, const uint8_t* s
         *reinterpret_cast<const void* const*>(scope + 0x40u) != scope) {
         return g_orig_sys_blocks_sensors(rules, scope);
     }
-    const bool root_self = (*reinterpret_cast<const void* const*>(scope + 0x30u) == scope);
+    const uint32_t sys_idx = *reinterpret_cast<const uint32_t*>(scope + 0x10u) & 0x00FFFFFFu;
+    const uint8_t* const root = *reinterpret_cast<const uint8_t* const*>(scope + 0x30u);
+    const bool root_self = (root == scope);
+
     if (!root_self && !IsSbsRulePureThis(rules)) {
+        if (!root ||
+            !stellaris_common::IsSimpleEventScopeFast(root) ||
+            *reinterpret_cast<const uint64_t*>(root + 0x14u) != 0ULL ||
+            *reinterpret_cast<const uint64_t*>(root + 0x1Cu) != 0ULL ||
+            *reinterpret_cast<const void* const*>(root + 0x30u) != root ||
+            *reinterpret_cast<const void* const*>(root + 0x38u) != root ||
+            *reinterpret_cast<const void* const*>(root + 0x40u) != root) {
+            return g_orig_sys_blocks_sensors(rules, scope);
+        }
+        const uint32_t ep        = stellaris_deep::GetDeepEpoch();
+        const uint64_t root_type = *reinterpret_cast<const uint64_t*>(root + 0x08u);
+        const uint32_t root_id   = *reinterpret_cast<const uint32_t*>(root + 0x10u);
+        if (SbsRootPairSlot* tbl = t_sbs_root_tls.Ensure()) {
+            const uint64_t h = ErrMix64(
+                (static_cast<uint64_t>(root_id) * 0x9E3779B97F4A7C15ULL) ^
+                (static_cast<uint64_t>(sys_idx) * 0xBF58476D1CE4E5B9ULL) ^
+                root_type);
+            SbsRootPairSlot& sl = tbl[static_cast<uint32_t>(h) & SbsRootPairTls::kMask];
+            if (sl.epoch == ep && sl.rules == rules &&
+                sl.root_type == root_type && sl.root_id == root_id && sl.sys_idx == sys_idx) {
+                return sl.val;
+            }
+            const uint8_t res = g_orig_sys_blocks_sensors(rules, scope);
+            sl.rules     = rules;
+            sl.root_type = root_type;
+            sl.epoch     = ep;
+            sl.root_id   = root_id;
+            sl.sys_idx   = sys_idx;
+            sl.val       = res;
+            return res;
+        }
         return g_orig_sys_blocks_sensors(rules, scope);
     }
 
-    const uint32_t sys_idx = *reinterpret_cast<const uint32_t*>(scope + 0x10u) & 0x00FFFFFFu;
     if (sys_idx >= kSbsMaxSys) {
         return g_orig_sys_blocks_sensors(rules, scope);
     }
@@ -3421,13 +3444,9 @@ bool InitEngineAccel(uintptr_t host_base, const EngineAccelConfig& cfg) {
     }
 
     if (cfg.sensor_rules_tls_cache) {
-        if (s.rva_resolve_scope_link_fn)  g_addr_sbs_resolve_link = host_base + s.rva_resolve_scope_link_fn;
-        if (s.rva_scope_get_country_fn)   g_addr_sbs_get_country  = host_base + s.rva_scope_get_country_fn;
-        if (s.rva_event_scope_copyctor_fn) g_addr_sbs_scope_copy  = host_base + s.rva_event_scope_copyctor_fn;
         if (s.rva_scope_change_eval_fn)   g_addr_sbs_scope_change = host_base + s.rva_scope_change_eval_fn;
         if (s.rva_has_flag_base_eval)     g_addr_sbs_has_flag     = host_base + s.rva_has_flag_base_eval;
         if (s.rva_has_modifier_trig_fn)   g_addr_sbs_has_mod      = host_base + s.rva_has_modifier_trig_fn;
-        if (s.rva_resolve_dyn_flag_fn)    g_addr_sbs_dyn_flag     = host_base + s.rva_resolve_dyn_flag_fn;
 
         uint32_t cnt = 0u;
         if (s.rva_parfor_mt_pump_fn) {

@@ -94,17 +94,23 @@ FnParForLauncher      g_orig_parfor_launchers[kMaxParForLaunchers]{};
 uint32_t              g_parfor_launcher_rvas[kMaxParForLaunchers]{};
 uint32_t              g_parfor_launchers_hooked = 0u;
 uint32_t              g_async_ai_dispatch_rva   = 0u;
+uint32_t              g_ai_par_update_rva       = 0u;
 thread_local uint32_t t_parfor_launcher_depth   = 0u;
 
 template <size_t Idx>
 uint64_t __fastcall DetourParForLauncher(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                          uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    if (t_parfor_launcher_depth == 0u) {
+        stellaris_deep::PollSessionTransition();
+    }
     const bool track_mt = (g_async_ai_dispatch_rva != 0u && g_parfor_launcher_rvas[Idx] == g_async_ai_dispatch_rva);
+    const bool is_ro_ai = track_mt ||
+                          (g_ai_par_update_rva != 0u && g_parfor_launcher_rvas[Idx] == g_ai_par_update_rva);
     ++t_parfor_launcher_depth;
     if (track_mt) stellaris_engine::EnterParForMtScope();
-    stellaris_deep::EnterMainParForScope();
+    if (is_ro_ai) stellaris_deep::EnterReadOnlyParForScope();
     const uint64_t r = g_orig_parfor_launchers[Idx](a1, a2, a3, a4, a5, a6, a7, a8);
-    stellaris_deep::LeaveMainParForScope();
+    if (is_ro_ai) stellaris_deep::LeaveReadOnlyParForScope();
     if (track_mt) stellaris_engine::LeaveParForMtScope();
     if (--t_parfor_launcher_depth == 0u) {
         NotifyModifierBarrier();
@@ -371,8 +377,10 @@ struct alignas(64) JzmcShadowSlot {
 static_assert(sizeof(JzmcShadowSlot) == 128u, "JzmcShadowSlot must be 128 bytes");
 
 alignas(64) std::atomic<uint32_t> g_jzmc_epoch{1u};
+alignas(64) std::atomic<uint64_t> g_jzmc_inval_seq{1ULL};
 alignas(64) std::atomic<uint32_t> g_session_reset_epoch{1u};
 alignas(64) std::atomic<uint32_t> g_cmod_barrier_gen{1u};
+alignas(64) std::atomic<uint64_t> g_hl_sssp_epoch{1ULL};
 
 bool g_sim_has_avx2 = false;
 
@@ -428,14 +436,14 @@ template <typename TestFn>
 __forceinline bool JzmcCheckOrBuild(const void* mod_owner,
                                     const int32_t* keys,
                                     int32_t count,
-                                    TestFn&& test_fn) noexcept {
+                                    TestFn&& test_fn,
+                                    void (*mid_build_hook)(const void*) = nullptr) noexcept {
     if (!mod_owner || !keys || count <= 0) return false;
     const uintptr_t owner_u = reinterpret_cast<uintptr_t>(mod_owner);
-    const uint32_t  epoch   = g_jzmc_epoch.load(std::memory_order_relaxed);
+    const uint32_t  epoch   = g_jzmc_epoch.load(std::memory_order_acquire);
     const int32_t   last_k  = keys[count - 1];
     auto& slot = g_jzmc_slots[JzmcSlotIndex(mod_owner)];
 
-    // Single seqlock read path (acquire fences on BOTH sides of payload reads)
     const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
     if ((s0 & 1u) == 0u) {
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -454,20 +462,36 @@ __forceinline bool JzmcCheckOrBuild(const void* mod_owner,
         }
     }
 
-    uint32_t s = s0;
+    const uint64_t inval_seq0 = g_jzmc_inval_seq.load(std::memory_order_acquire);
+    const uint32_t epoch0     = g_jzmc_epoch.load(std::memory_order_acquire);
+    uint64_t bl[kJzmcBloomWords]{};
+    for (int32_t i = 0; i < count; ++i) {
+        JzmcBloomSet(bl, static_cast<uint32_t>(keys[i]));
+    }
+    if (mid_build_hook) mid_build_hook(mod_owner);
+
+    if (g_jzmc_inval_seq.load(std::memory_order_acquire) != inval_seq0 ||
+        g_jzmc_epoch.load(std::memory_order_acquire) != epoch0) {
+        return true;
+    }
+
+    uint32_t s = slot.seq.load(std::memory_order_relaxed);
     if ((s & 1u) == 0u &&
         slot.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
         slot.owner.store(0u, std::memory_order_relaxed);
-        uint64_t bl[kJzmcBloomWords]{};
-        for (int32_t i = 0; i < count; ++i) {
-            JzmcBloomSet(bl, static_cast<uint32_t>(keys[i]));
-        }
         for (uint32_t wi = 0u; wi < kJzmcBloomWords; ++wi) slot.bloom[wi] = bl[wi];
-        slot.epoch     = epoch;
+        slot.epoch     = epoch0;
         slot.count     = count;
         slot.keys_ptr  = keys;
         slot.snap_last = last_k;
-        slot.owner.store(owner_u, std::memory_order_relaxed);
+        slot.owner.store(owner_u, std::memory_order_seq_cst);
+        if (g_jzmc_inval_seq.load(std::memory_order_seq_cst) != inval_seq0 ||
+            g_jzmc_epoch.load(std::memory_order_seq_cst) != epoch0) {
+            slot.owner.store(0u, std::memory_order_relaxed);
+            slot.count = 0;
+            slot.seq.store(s + 2u, std::memory_order_release);
+            return true;
+        }
         slot.seq.store(s + 2u, std::memory_order_release);
         return test_fn(bl);
     }
@@ -476,27 +500,36 @@ __forceinline bool JzmcCheckOrBuild(const void* mod_owner,
 
 int32_t* __fastcall DetourCModKeysPush(uint8_t* arr, const int32_t* val) {
     int32_t* ret = g_orig_cmod_keys_push(arr, val);
-    if (arr) JzmcInvalidateOwner(arr - 8u);
+    if (arr) {
+        uint8_t* mod = arr - 8u;
+        JzmcInvalidateOwner(mod);
+        stellaris_lategame::BumpCModMutGen(mod);
+    }
     return ret;
 }
 
 void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
     if (!mod || !entry || !g_mod_def_db_slot) {
-        if (mod) JzmcInvalidateOwner(mod);
         g_orig_cmod_add_single(mod, entry);
+        if (mod) {
+            JzmcInvalidateOwner(mod);
+            stellaris_lategame::BumpCModMutGen(mod);
+        }
         return;
     }
     const uint8_t* db = *g_mod_def_db_slot;
     if (!db) {
-        JzmcInvalidateOwner(mod);
         g_orig_cmod_add_single(mod, entry);
+        JzmcInvalidateOwner(mod);
+        stellaris_lategame::BumpCModMutGen(mod);
         return;
     }
     const auto* ent = reinterpret_cast<const uint8_t*>(entry);
     const int32_t mod_id = *reinterpret_cast<const int32_t*>(ent + 8u);
     if (mod_id < 0 || (g_mod_def_cnt_slot && mod_id >= *g_mod_def_cnt_slot)) {
-        JzmcInvalidateOwner(mod);
         g_orig_cmod_add_single(mod, entry);
+        JzmcInvalidateOwner(mod);
+        stellaris_lategame::BumpCModMutGen(mod);
         return;
     }
 
@@ -516,6 +549,7 @@ void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
                 *reinterpret_cast<int64_t*>(vals + static_cast<size_t>(idx) * 16u) +=
                     *reinterpret_cast<const int64_t*>(ent);
                 JzmcInvalidateOwner(mod);
+                stellaris_lategame::BumpCModMutGen(mod);
                 return;
             }
         }
@@ -541,16 +575,21 @@ void __fastcall DetourCModAddSingle(uint8_t* mod, const void* entry) {
             *flags_ptr |= 0x20000000u;
         }
         JzmcInvalidateOwner(mod);
+        stellaris_lategame::BumpCModMutGen(mod);
         return;
     }
 
-    JzmcInvalidateOwner(mod);
     g_orig_cmod_add_single(mod, entry);
+    JzmcInvalidateOwner(mod);
+    stellaris_lategame::BumpCModMutGen(mod);
 }
 
 void __fastcall DetourCModAddScaled(uint8_t* mod, const void* entry, int64_t scale) {
     g_orig_cmod_add_scaled(mod, entry, scale);
-    if (mod) JzmcInvalidateOwner(mod);
+    if (mod) {
+        JzmcInvalidateOwner(mod);
+        stellaris_lategame::BumpCModMutGen(mod);
+    }
 }
 
 __forceinline void BatchInc64(std::atomic<uint64_t>& dst, uint32_t& local) noexcept {
@@ -1718,16 +1757,20 @@ void __fastcall HelperPtrArrayRemoveFast(uint8_t* reg, const void* target) noexc
 constexpr int64_t kHyperlaneUnreachable = -100000LL;
 
 struct HyperlaneSsspTls {
-    int32_t                       cached_V          = 0;
-    int32_t                       cached_start_id   = -1;
-    int32_t                       cached_last_goal  = -1;
-    const void*                   cached_dist_mat   = nullptr;
-    const int64_t*                cached_dist_data  = nullptr;
-    const void*                   cached_jumps_mat  = nullptr;
-    const uint16_t*               cached_jumps_data = nullptr;
-    uint64_t                      cached_tsc        = 0ULL;
-    uint64_t                      probe_idx         = ~0ULL;
-    int64_t                       probe_val         = kHyperlaneUnreachable;
+    int32_t                       cached_V              = 0;
+    int32_t                       cached_start_id       = -1;
+    int32_t                       cached_last_goal      = -1;
+    uint32_t                      cached_db_cap         = 0u;
+    int32_t                       cached_start_edge_cnt = 0;
+    const void*                   cached_db_slots       = nullptr;
+    const void*                   cached_start_edges    = nullptr;
+    const void*                   cached_dist_mat       = nullptr;
+    const int64_t*                cached_dist_data      = nullptr;
+    const void*                   cached_jumps_mat      = nullptr;
+    const uint16_t*               cached_jumps_data     = nullptr;
+    uint64_t                      cached_sim_epoch      = 0ULL;
+    uint64_t                      probe_idx             = ~0ULL;
+    int64_t                       probe_val             = kHyperlaneUnreachable;
 
     algo_core::CsrDijkstraScratch dijkstra{};
     std::vector<const uint8_t*>   star_ptrs;
@@ -1742,7 +1785,6 @@ struct HyperlaneSsspTls {
 };
 
 thread_local HyperlaneSsspTls t_hl_sssp;
-uint64_t g_hl_cache_ttl_tsc = 150000000ULL;
 
 __forceinline size_t TriMatrixIdx(const uint32_t* row_off, int32_t a, int32_t b) noexcept {
     const uint32_t lo = static_cast<uint32_t>((a < b) ? a : b);
@@ -2000,17 +2042,24 @@ int64_t* __fastcall DetourHyperlaneAStar(int64_t* out_ret,
     }
 
     auto& st = t_hl_sssp;
-    const uint64_t now_tsc = __rdtsc();
+    const uint64_t cur_sim_ep    = g_hl_sssp_epoch.load(std::memory_order_acquire);
+    const uint32_t cur_db_cap    = *reinterpret_cast<const uint32_t*>(db + 0x20u);
+    const void*    cur_db_slots  = *reinterpret_cast<const void* const*>(db + 0x18u);
+    const int32_t  cur_edge_cnt  = *reinterpret_cast<const int32_t*>(start + 0x65Cu);
+    const void*    cur_edges_ptr = *reinterpret_cast<const void* const*>(start + 0x650u);
     bool cache_valid = (st.dijkstra.epoch != 0u &&
+                        st.cached_sim_epoch == cur_sim_ep &&
                         st.cached_start_id == start_id &&
                         st.cached_V == num_stars &&
+                        st.cached_db_cap == cur_db_cap &&
+                        st.cached_db_slots == cur_db_slots &&
+                        st.cached_start_edge_cnt == cur_edge_cnt &&
+                        st.cached_start_edges == cur_edges_ptr &&
                         st.cached_dist_mat == dist_mat &&
                         st.cached_dist_data == dist_data &&
                         st.cached_jumps_mat == jumps_mat &&
                         st.cached_jumps_data == jumps_data &&
-                        goal_id > st.cached_last_goal &&
-                        now_tsc >= st.cached_tsc &&
-                        (now_tsc - st.cached_tsc) <= g_hl_cache_ttl_tsc);
+                        goal_id > st.cached_last_goal);
     if (cache_valid && st.probe_idx != ~0ULL && dist_data[st.probe_idx] != st.probe_val) {
         cache_valid = false;
     }
@@ -2022,15 +2071,19 @@ int64_t* __fastcall DetourHyperlaneAStar(int64_t* out_ret,
             return g_orig_hyperlane_astar(out_ret, start, goal, out_dist, dist_mat, heur_mat, jumps_mat);
         }
 
-        st.cached_V          = num_stars;
-        st.cached_start_id   = start_id;
-        st.cached_dist_mat   = dist_mat;
-        st.cached_dist_data  = dist_data;
-        st.cached_jumps_mat  = jumps_mat;
-        st.cached_jumps_data = jumps_data;
-        st.cached_tsc        = now_tsc;
-        st.probe_idx         = ~0ULL;
-        st.probe_val         = kHyperlaneUnreachable;
+        st.cached_V              = num_stars;
+        st.cached_start_id       = start_id;
+        st.cached_db_cap         = cur_db_cap;
+        st.cached_db_slots       = cur_db_slots;
+        st.cached_start_edge_cnt = cur_edge_cnt;
+        st.cached_start_edges    = cur_edges_ptr;
+        st.cached_dist_mat       = dist_mat;
+        st.cached_dist_data      = dist_data;
+        st.cached_jumps_mat      = jumps_mat;
+        st.cached_jumps_data     = jumps_data;
+        st.cached_sim_epoch      = cur_sim_ep;
+        st.probe_idx             = ~0ULL;
+        st.probe_val             = kHyperlaneUnreachable;
         g_hyperlane_sssp_runs.fetch_add(1u, std::memory_order_relaxed);
     } else {
         thread_local uint32_t t_hc = 0u;
@@ -6878,7 +6931,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             if (us > 10.0 && t1 > t0) {
                 const uint64_t pu = static_cast<uint64_t>(static_cast<double>(t1 - t0) / us);
                 g_parfor_tsc_per_us = std::clamp<uint64_t>(pu, 1000ULL, 10000ULL);
-                g_hl_cache_ttl_tsc  = g_parfor_tsc_per_us * 50000ULL;
             }
         }
     }
@@ -7483,6 +7535,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         add_unique_launcher(s.rva_ai_par_update_fn, s.near_ai_par_update_fn);
 
         g_async_ai_dispatch_rva = s.rva_async_ai_dispatch_fn;
+        g_ai_par_update_rva     = s.rva_ai_par_update_fn;
         uint32_t lh = 0u;
         for (uint32_t k = 0u; k < uniq_cnt; ++k) {
             const uintptr_t addr = host_base + seen_rvas[k];
@@ -7609,9 +7662,10 @@ int64_t Mul1e5Exact(int64_t a, int64_t b) noexcept {
 void JzmcInvalidateOwner(const void* mod_owner) noexcept {
     if (!mod_owner) return;
     g_cmod_mut_stripes[CModStripeIndex(mod_owner)].ver.fetch_add(1u, std::memory_order_release);
+    g_jzmc_inval_seq.fetch_add(1ULL, std::memory_order_seq_cst);
     auto& slot = g_jzmc_slots[JzmcSlotIndex(mod_owner)];
     const uintptr_t owner_u = reinterpret_cast<uintptr_t>(mod_owner);
-    if (slot.owner.load(std::memory_order_relaxed) != owner_u) {
+    if (slot.owner.load(std::memory_order_seq_cst) != owner_u) {
         return;
     }
     for (uint32_t tries = 0u; tries < 64u; ++tries) {
@@ -7626,12 +7680,104 @@ void JzmcInvalidateOwner(const void* mod_owner) noexcept {
                 return;
             }
         }
-        if (slot.owner.load(std::memory_order_relaxed) != owner_u) {
+        if (slot.owner.load(std::memory_order_acquire) != owner_u) {
             return;
         }
         _mm_pause();
     }
     g_jzmc_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+bool JzmcVerifyBuildInvalidateRejectionForTest() noexcept {
+    alignas(64) uint8_t fake_mod[128]{};
+    int32_t keys[64]{};
+    for (int32_t i = 0; i < 64; ++i) keys[i] = 100 + i;
+    const int32_t probe_key = 9999;
+
+    JzmcInvalidateOwner(fake_mod);
+    auto& slot = g_jzmc_slots[JzmcSlotIndex(fake_mod)];
+    const uintptr_t owner_u = reinterpret_cast<uintptr_t>(fake_mod);
+
+    const bool res = JzmcCheckOrBuild(
+        fake_mod, keys, 64,
+        [probe_key](const uint64_t bl[kJzmcBloomWords]) noexcept {
+            return JzmcBloomTest(bl, static_cast<uint32_t>(probe_key));
+        },
+        &JzmcInvalidateOwner);
+    if (!res) return false;
+    if (slot.owner.load(std::memory_order_acquire) == owner_u) return false;
+
+    keys[63] = probe_key;
+    if (!JzmcMayContainKey(fake_mod, keys, 64, probe_key)) return false;
+    return true;
+}
+
+bool VerifyCModMutatorsBumpGenForTest() noexcept {
+    alignas(64) uint8_t fake_mod[0xC0]{};
+    int32_t keys_buf[8]{};
+    uint8_t vals_buf[8 * 16]{};
+    uint8_t fake_db[4 * 0xB0]{};
+    const uint8_t* db_ptr = fake_db;
+    const int32_t db_cnt  = 4;
+    *reinterpret_cast<uint32_t*>(fake_db + 1 * 0xB0u + 0x9Cu) = 0x1u;
+    *reinterpret_cast<uint32_t*>(fake_mod + 0xACu) = 0x1u;
+    *reinterpret_cast<int32_t**>(fake_mod + 0x10u) = keys_buf;
+    *reinterpret_cast<int32_t*>(fake_mod + 0x18u)  = 8;
+    *reinterpret_cast<int32_t*>(fake_mod + 0x1Cu)  = 0;
+    *reinterpret_cast<uint8_t**>(fake_mod + 0x38u) = vals_buf;
+    *reinterpret_cast<int32_t*>(fake_mod + 0x40u)  = 8;
+    *reinterpret_cast<int32_t*>(fake_mod + 0x44u)  = 0;
+
+    static auto noop_push = [](uint8_t* a, const int32_t*) -> int32_t* { return reinterpret_cast<int32_t*>(a); };
+    static auto noop_single = [](uint8_t*, const void*) {};
+    static auto noop_scaled = [](uint8_t*, const void*, int64_t) {};
+
+    const auto saved_push   = g_orig_cmod_keys_push;
+    const auto saved_single = g_orig_cmod_add_single;
+    const auto saved_scaled = g_orig_cmod_add_scaled;
+    const auto saved_db     = g_mod_def_db_slot;
+    const auto saved_cnt    = g_mod_def_cnt_slot;
+
+    g_orig_cmod_keys_push  = +noop_push;
+    g_orig_cmod_add_single = +noop_single;
+    g_orig_cmod_add_scaled = +noop_scaled;
+    g_mod_def_db_slot      = &db_ptr;
+    g_mod_def_cnt_slot     = &db_cnt;
+
+    bool ok = true;
+    int32_t dummy_val = 1;
+    uint8_t ent[16]{};
+    *reinterpret_cast<int64_t*>(ent + 0u) = 100000LL;
+    *reinterpret_cast<int32_t*>(ent + 8u) = 1;
+
+    const uint32_t g0 = stellaris_lategame::GetCModMutGen(fake_mod);
+    DetourCModKeysPush(fake_mod + 8u, &dummy_val);
+    const uint32_t g1 = stellaris_lategame::GetCModMutGen(fake_mod);
+    if (g1 == g0) ok = false;
+
+    DetourCModAddSingle(fake_mod, ent);
+    const uint32_t g2 = stellaris_lategame::GetCModMutGen(fake_mod);
+    if (g2 == g1) ok = false;
+
+    DetourCModAddSingle(fake_mod, ent);
+    const uint32_t g3 = stellaris_lategame::GetCModMutGen(fake_mod);
+    if (g3 == g2) ok = false;
+
+    g_mod_def_db_slot = nullptr;
+    DetourCModAddSingle(fake_mod, ent);
+    const uint32_t g4 = stellaris_lategame::GetCModMutGen(fake_mod);
+    if (g4 == g3) ok = false;
+
+    DetourCModAddScaled(fake_mod, ent, 200000LL);
+    const uint32_t g5 = stellaris_lategame::GetCModMutGen(fake_mod);
+    if (g5 == g4) ok = false;
+
+    g_orig_cmod_keys_push  = saved_push;
+    g_orig_cmod_add_single = saved_single;
+    g_orig_cmod_add_scaled = saved_scaled;
+    g_mod_def_db_slot      = saved_db;
+    g_mod_def_cnt_slot     = saved_cnt;
+    return ok;
 }
 
 bool JzmcMayContainKey(const void* mod_owner, const int32_t* keys, int32_t count, int32_t mod_id) noexcept {
@@ -7828,6 +7974,11 @@ void VarValUafResetForTest() noexcept {
 
 void NotifyModifierBarrier() noexcept {
     g_cmod_barrier_gen.fetch_add(1u, std::memory_order_release);
+    g_hl_sssp_epoch.fetch_add(1ULL, std::memory_order_release);
+}
+
+void NotifyHyperlaneInvalidate() noexcept {
+    g_hl_sssp_epoch.fetch_add(1ULL, std::memory_order_release);
 }
 
 void NotifyDailyTick() noexcept {
@@ -7847,6 +7998,7 @@ void NotifySessionReset() noexcept {
     g_loc_add_idx.Invalidate();
     g_loc_dup_buckets.Invalidate();
     g_hl_allpairs_engine.InvalidateCache();
+    g_jzmc_inval_seq.fetch_add(1ULL, std::memory_order_seq_cst);
     g_jzmc_epoch.fetch_add(1u, std::memory_order_release);
     ResetTrigJitForSession();
 }

@@ -1113,6 +1113,9 @@ int ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
     if (*p < '0' || *p > '9') {
         return 0;
     }
+    if (*p == '0' && p[1] >= '0' && p[1] <= '9') {
+        return -1;
+    }
     uint64_t ip = 0ULL;
     int digits = 0;
     while (*p >= '0' && *p <= '9') {
