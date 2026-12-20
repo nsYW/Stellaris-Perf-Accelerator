@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 .vs/
 out/
+dist/
+release/
