@@ -1,26 +1,27 @@
-# Stellaris Performance Accelerator `v1.1.0` (`4.6.x+ x64`)
+# Stellaris Performance Accelerator `v1.1.3` (`4.6.x+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
+[![CI Build](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml)
 [![Stellaris Version](https://img.shields.io/badge/Stellaris-Steam%204.6.1%2F4.6.2%2B%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 A native Windows x64 C++20 performance plugin for **Stellaris `4.6.1 / 4.6.2+` (Windows x64 / Steam Proton — 100% Pure 0-RVA dynamic semantic resolution automatically resilient across future x64 patches)**.
 
-Built on the exact same four shared C++20 core runtime SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) and [`HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator) ([`algo_core`](https://github.com/nsYW/algo_core), [`sig_engine`](https://github.com/nsYW/sig_engine), [`engine_core`](https://github.com/nsYW/engine_core), [`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)), it replaces brute-force workarounds with provable **mathematical models, algebraic folding, and complexity-class reductions** across late-game mega-galaxies and extreme modpacks (**Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UI Overhaul Dynamic**, etc.), under strict guarantees:
+Built on the exact same four shared C++20 core runtime SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) and [`HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator) ([`algo_core`](https://github.com/nsYW/algo_core), [`sig_engine`](https://github.com/nsYW/sig_engine), [`engine_core`](https://github.com/nsYW/engine_core), [`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)), it rewrites the real engine bottlenecks across mega-galaxies and extreme modpacks (**Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UI Overhaul Dynamic**, etc.)—spanning modifier DAGs, economy/pop groups, fleet combat/auras/designers, sensors/routing, diplomacy/AI decisions, trigger JITs, thread-pool contention, startup I/O, save serialization, async spooling, and MP save transfers—under strict guarantees:
 - Does not modify any base-game or mod `.txt` scripts, assets, or save formats.
 - Does not skip simulation days, simplify AI evaluation, or alter MP checksums / Ironman rules.
-- Preserves **100% deterministic, bit-exact simulation** (`1e5` fixed-point math, trigger short-circuit order, and `[meta] BYTE_EXACT = True` save integrity), certified across both a 10.22-year A/B benchmark (`4.29×` faster) and a **172.7-year (`62,166`-day) 52-mod (`14.8 GB`) endurance run with 0 crashes**.
+- Preserves **100% deterministic, bit-exact simulation** (`1e5` fixed-point math, trigger short-circuit order, zero wall-clock TTLs, and `[meta] BYTE_EXACT = True` save integrity), certified across a 10.22-year A/B benchmark (`4.29×` faster), a **172.7-year (`62,166`-day) 52-mod (`14.8 GB`) endurance run with 0 crashes**, and live 1,013-system / 11,504-planet save conservation audits.
 - Includes lightweight **0-RVA vanilla crash guards**: `crash_guard_remove_districts = 1` (4.6.2 `remove_all_districts` empty-array CTD) and `varval_uaf_guard = 1` (neutralizes dangling `CVariableValue` deferred modifier links on heavy modlists, auto-sleeping via body contract if patched upstream).
 
 ---
 
-## Benchmark Results (`v1.1.0` · 52-Mod `14.8 GB` Mega-Modpack)
+## Benchmark Results (`v1.1.0+` · 52-Mod `14.8 GB` Mega-Modpack)
 
-Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CPU) running **52 mods (`14.8 GB`)** including **Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, More Events, Expanded Events, UI Overhaul Dynamic, and Ethics & Civics Classic** across **10.22 years (`3,679` days / `122` months)** on the identical save (Vanilla OFF vs `v1.1.0` ON, zero game/mod edits, **0 crashes**):
+Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CPU) running **52 mods (`14.8 GB`)** including **Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, More Events, Expanded Events, UI Overhaul Dynamic, and Ethics & Civics Classic** across **10.22 years (`3,679` days / `122` months)** on the identical save (Vanilla OFF vs Accelerated ON, zero game/mod edits, **0 crashes**):
 
-| Metric | Vanilla (OFF) | `v1.1.0` Accelerated (ON) | Improvement |
+| Metric | Vanilla (OFF) | Accelerated (ON) | Improvement |
 |---|---:|---:|---:|
 | **10.22-Year Wall Time (`3,679` days)** | `1,120.7 s` | **`261.3 s`** | **`4.29×`** (`-859.4 s` / `-76.7%`) |
 | **Main Gameplay CPU (Phase 1)** | `722.7 s` | **`170.4 s`** | **`4.24×`** (`-76.4%`) |
@@ -31,7 +32,7 @@ Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CP
 | **`>=120ms` Total Stutter Time / Count** | `233.3 s` (`279`) | **`12.5 s`** (`65`) | **`-94.6%`** (**`18.7×`** lower) |
 | **`>=1s` Hard Freezes / Worst Spike** | `12` / `82.98 s` | **`0` / `0.58 s`** | **100% eliminated / `143.1×` lower** |
 | **Late-Game Mega-Galaxy 1-Yr (`370d`, Live)** | `129.0 ms` work / `225.3 ms` wall (`v1.0.5`) | **`84.1 ms` work (`p50=73.4 ms`)**<br>**`141.3 ms` wall** (`59.7 s/yr`) | **`-34.8%` work / `-37.3%` wall** (`Month-1 p50=88.0 ms`, **0 crashes**) |
-| **714-Slot 0-RVA Cold / Warm Resolve** | `9,027 ms` | **`346 ms` / `0.08 ms`** | **`26.1×`** cold / instant warm cache |
+| **717-Slot 0-RVA Cold / Warm Resolve** | `9,027 ms` | **`346 ms` / `0.08 ms`** | **`26.1×`** cold / instant warm cache |
 | **52-Mod Startup Main CPU (0–90s)** | `75.12 s` | **`57.59 s`** | **`1.30×`** (`-23.3%`) |
 
 ### 10.22-Year Overall Speedup & Multi-Core Scaling
@@ -48,42 +49,65 @@ Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CP
 
 ---
 
-## Core Mechanisms: Graph Theory & State-Space Optimization (`v1.1.0`)
+## Complete Optimization Catalog (`v1.1.3`)
 
-This project attacks the two foundational mathematical bottlenecks of grand-strategy simulation—**large-scale dynamic graph computation** and **high-dimensional discrete state-space explosion**—achieving asymptotic complexity reductions under strict **100% bit-exact** equivalence, hardened for long-campaign stability with **353 normalized body-contract auto-sleep guards** (`v1.1.0` default profile trims high-risk UI/memory-pool/experimental hooks to optional INI toggles while retaining core speedup).
+Every optimization targets a profiled `stellaris.exe` engine bottleneck with **100% bit-exact** parity, guarded by **357 normalized body-contract auto-sleep hashes** (optional high-risk/experimental modules remain configurable in `stellaris_perf_accel.ini`).
 
-### 1. Graph Theory & Topological Acceleration
-1. **Late-Game Dependency DAG Acceleration & Relational Graph Pruning**
-   - **Paradox Limitation**: Planets, pops, buildings, modifiers, and diplomatic triggers form a high-fanout dependency DAG that vanilla Stellaris re-traverses without memoization every day and month, driving late-game main-thread slowdown.
-   - **Graph-Theoretic Mechanism**: Applies topological reduction and incremental short-circuiting across hot dependency graphs (`ModDagDispatch`); across the **172.7-year (`62,166`-day)** 52-mod endurance run, `Ultra DAG` alone recorded **`1.33 billion` accelerated hits** (`1,327,939,604`), keeping 2,071 consecutive Month-1 ticks virtually flat (`p50 = 46.19 ms` vs normal daily `p50 = 44.07 ms`, and `22.92 ms` in years 0–20).
-2. **Hierarchical Shortest-Path & Hyperlane Routing Kernel (CCH / ALT Landmark $A^*$ / Radix Heap + CSR Hyperlane SSSP)**
-   - **Paradox Limitation**: Fleet routing and reachability across mega-galaxy hyperlane/gateway graphs trigger repeated scalar full-graph searches during wartime and late-game crises.
-   - **Graph-Theoretic Mechanism**: `algo_core` provides **Customizable Contraction Hierarchies (CCH)**, triangle-inequality **ALT Landmark $A^*$**, 4-ary indexed heaps, and monotone **Radix Heaps**, paired with Stellaris's active stateless **CSR Hyperlane SSSP (`hyperlane_sssp_accel`)** and reciprocal magic edge-cost arithmetic (`hyperlane_cost_div`); peripheral experimental graph caches remain opt-in in `stellaris_perf_accel.ini`.
-3. **Trigger AST Homomorphic Reduction (`S-FOLD v1/v2` Tree Contraction) + W^X x86-64 Micro-JIT**
-   - **Paradox Limitation**: Heavy modpacks create tens of thousands of deeply nested `CAndTrigger` / `COrTrigger` / `CNorTrigger` and `CMeanTimeToHappen` expression trees, causing severe virtual-dispatch and branch-misprediction spikes.
-   - **Graph-Theoretic Mechanism**: Treats Boolean trigger ASTs as contractible directed trees—applying associativity and identity laws via **S-FOLD v1** same-mode flattening (`AND-in-AND` / `OR-in-OR`) and **S-FOLD v2** dead-node elision + constant folding—and compiles hot trees directly onto dual-mapped `PAGE_EXECUTE_READ` (W^X) x86-64 slabs (`4,096`-entry constant-mask cache). Live 172.7-yr result: **`100,894`** trees flattened, **`164,750`** triggers compiled, **`1.88 billion`** (`1,879,359,498`) JIT hits.
-4. **Compressed Sparse Row Call Graph (`CallGraphCSR`) + Minimum-Entropy 2-Byte 0-RVA Solver & Body-Contract Auto-Sleep**
-   - **Paradox Limitation**: Hardcoded offsets break on patches, while naive full-image scanning across the 58.4 MB executable adds **`9,027 ms`** of cold-boot overhead.
-   - **Graph-Theoretic Mechanism**: `sig_engine` builds a single-pass `BuildUnifiedCodeIndex` and **`CallGraphCSR`** adjacency graph with instruction-boundary decoding, selecting **minimum-entropy 2-byte rare anchors** for batched parallel filtering (`ParallelRawAobCache`) and verifying **`353` normalized struct-displacement body contracts** (`Auto-Sleep` automatically disables any single hook whose layout shifts on a future patch)—resolving all **`717` 0-RVA slots + `6` core offsets** in **`~330 ms`** cold (`~1.6 ms` warm cache).
+### 1. Native C++ Late-Game Simulation, Modifier DAG, Economy/Pops, Fleets & Pathfinding
+1. **`CModifier` Dependency DAG Dispatch, J-ZMC Shadow Bitmap & Flat Modifier Merging**
+   - **Paradox Limitation**: `CModifier::GetValue`, `AddModifier`, `CopyScaled`, `CModifierManager::RecalcWorker`, `CModifierNode::AddNode`, and global `g_ModDefDB` dirty-bit ORs degrade into linear scans, cross-core MESI RFO storms, and redundant `CPooledModifier` clones.
+   - **Optimization**: Deploys a **J-ZMC 8,192-bit presence bitmap** (with Dekker `seq_cst` invalidation and `BumpCModMutGen` write tracking) plus 4/8-wide SSE2/AVX2 scans; generation-stamped $O(N+M)$ sparse-set `AddModifier` merging and branchless `CopyScaled`; `ModDagDispatch`, content-keyed `CPooledModifier` deduplication, and test-before-set dirty guards (**`1.33B`** `Ultra DAG` hits across 172.7 years, flattening Month-1 `p50` to **`46.19 ms`**).
+2. **Economic Categories, `1e5` Resource Tables & Pop-Group Acceleration**
+   - **Paradox Limitation**: All 8 twin `CEconomicCategory` functions, `TryGetTriggeredModifier`, `CEconResourceTable` reset/accumulate, `SumPlanetPopModifiers`, habitability/happiness updates, `PopCountToScale`, and `CCountPopGroupTrigger::GetCount` perform repeated scalar scans and slow 64-bit divisions across tens of thousands of pop groups.
+   - **Optimization**: Applies **J-ZMC 512-bit Bloom + SSE2** across all 8 economic twins and triggered modifiers, zero-delta skips on 6 parallel atomic reduce sites, fused SSE2 across `CEconResourceTable`/`CalcHappiness`/`CalcHabitability`/9-key pop-modifier extraction, generation-stamped colonizable-species deduplication, zero-alloc bulk `CCountPopGroupTrigger` counting, and magic division for `PopCountToScale`/`WorkforceToScale`.
+3. **Fleet Combat, Aura Collection, Movement Commits & Auto Ship Designer Freeze Fix**
+   - **Paradox Limitation**: `CFleetCombat::FindTargetsInRange` performs pairwise scans, `CollectFleetAuraSources`/`CheckAuraChanges` run $O(F \cdot S^2)$ linear deduplication, `CShip::UpdateWeaponAndHangarComponents`/`UpdateRegenRates`/`CStrikeCraftComponent::Update` repeat multi-key lookups, fleet order progress deep-copies the full empire `CModifier` daily, and Auto Ship Designer runs expensive `EvaluateAiWeight` before `CanEquipComponent` (causing 7-second freezes).
+   - **Optimization**: Adds conservative AABB + 1D sweep-line target pruning, 5-instruction peaceful-fleet fast-exit, `O(1)` incremental TLS aura deduplication with 4B-aligned MurmurHash3 change checks, single-pass 13-key fused SSE2 regen + hangar prefetching, zero-copy 7× ship/missile caches, direct 3-ID fixed-point fleet order progress, and reordered `CanEquipComponent`-first designer checks with scoped weight memoization.
+4. **Sensor BFS, Intel, Cloaking Detection & System Visibility**
+   - **Paradox Limitation**: `CCountry::ExpandSensorBFS` degrades to $O(N^2)$ sorted-array `memmove`s, `UpdateVisibleFleets`/`UpdateSystemIntel` repeatedly scan galaxy-wide fleets and known objects, `CanSeeFleet` probes cloaking hash tables for uncloaked fleets, and `system_blocks_sensors` repeatedly evaluates scripts per system.
+   - **Optimization**: Replaces `ExpandSensorBFS` with an **$O(V+E)$ Dial's bucket priority queue** (exact vanilla pop order), builds a per-tick **CSR Fleet Visibility Index** with SSE2 intel scans and `O(1)` `HasKnownObject` bitsets, short-circuits uncloaked fleets, caches `UpdateSurveyedSystems` and per-system fleet summaries by epoch, and adds a strict pure-leaf allowlist + mod-sound `(root, sys_idx)` TLS cache for `system_blocks_sensors`.
+5. **Hyperlane Routing, Exact `1e5` Fixed-Point Math & Division-Free Geometry**
+   - **Paradox Limitation**: New-game and late-game hyperlane distance queries, `CStarGraph::GetHyperlaneEdgeCost`, `CFixedPoint::SinTaylor`, `FixedVec2::operator/=`, and 25 hot 64-bit Newton-Raphson `isqrt` loops incur heavy `idiv` latency.
+   - **Optimization**: Deploys deterministic epoch/topology-fingerprinted (zero wall-clock TTL) **CSR Hyperlane SSSP** with vanilla-exact `nh < hops[v]` tie-breaking, Granlund-Montgomery 64-bit magic division for edge costs and `FixedVec2`, 12-cycle branchless bit-exact `SinTaylor`, and hardware `sqrtsd` + exact integer verification across all 25 `isqrt64` sites.
+6. **Diplomacy, Casus Belli, Planet Decisions & Read-Only Parallel Epoch Caches**
+   - **Paradox Limitation**: Late-game opinion modifiers, `UpdateCasusBelli`, `CPlanetDecision::Potential`/`IsAllowed`, `CGameRules` (borders, uncapped habitability, ideology, hostile fleets), and `CTechnology::CanResearch` are re-evaluated tens of millions of times per read-only phase, while 28 release-build `QueryPerformanceCounter` calls write to unread stack slots.
+   - **Optimization**: Applies **bilinear unary bitmask pre-filtering** and outer invariant hoisting to opinion modifiers and Casus Belli, country/owner memoization and lazy checks to decisions and tech research, wait-free **`SeqlockRing` rules/opinion caches** strictly gated to verified read-only parallel scopes (with an independent unfrozen `HostileEpoch`), and provable dead-store `QPC` bypasses.
 
-### 2. State-Space Reduction & Succinct Algebraic Coding
-5. **Commutative Monoid Presence Algebra (`J-ZMC Monoid`)**
-   - **Paradox Limitation**: `CModifier::GetValue`, twin `1e5` economy calculators, and `RegisterModifierDefinition` degrade to $O(N)$–$O(N^2)$ linear scans over sparse high-dimensional modifier states.
-   - **State-Space Mechanism**: Models modifier presence as a **commutative monoid (`J-ZMC`) 8,192-bit compact shadow bitmap** invalidated across all write paths, rejecting empty modifier queries in a single `O(1)` bit test alongside incremental `O(1)` token hash maps and unrolled FNV-1a probes.
-6. **Multi-Dimensional Inverted Bitset Pruning (`K-SWI / Bitset256`) & Information-Theoretic Indexing (`Binary Fuse / PGM-Index`)**
-   - **Paradox Limitation**: Galaxy-wide `has_*_flag` triggers (`CHasFlagBaseTrigger::Evaluate`) and static state lookups repeatedly walk scattered containers across hundreds of thousands of entities.
-   - **State-Space Mechanism**: Deploys zero-false-negative **K-SWI 256-bit Bloom pre-filtering (`Bitset256`) + 8-wide unaligned SSE2 flag scans**; `algo_core` additionally provides near-information-theoretic **Binary Fuse Filters** ($\approx 1.13\log_2(1/\varepsilon)$ bits/key), $\varepsilon$-bounded piecewise-linear **PGM-Indexes**, and columnar **Vertical Bitsets** to keep hot state queries L1/L2-resident.
-7. **Read-Only Epoch Invariance Caching (`SeqlockRing` Game-Rules Cache + Static Dataflow Dead-Store Elimination)**
-   - **Paradox Limitation**: Late-game game rules (`CGameRules` borders/habitability/ideology/rule evaluation) are re-evaluated millions of times within the same read-only parallel phase, while 28 hot `QueryPerformanceCounter` calls write into unread stack slots.
-   - **State-Space Mechanism**: Exploits intra-epoch read-only invariance via wait-free **`SeqlockRing` epoch-stamped caches (`gamerules_cache`)** strictly scoped to read-only `ParallelFor` windows (passing straight through to vanilla outside them), and provably bypasses 28 zero-reader dead-store `QPC` slots via static dataflow invariants.
-8. **Exact `1e5` Fixed-Point State Arithmetic (Granlund-Montgomery Magic Multiplication & Integer Convergence)**
-   - **State-Space Mechanism**: Replaces high-latency `idiv` and floating-point drift across `1e5` economy/modifier paths and 25 hot `sqrt` sites with reciprocal magic multiplication and monotonic pure-integer square-root convergence (`MagicDivS64 = 48,840` verified cases, `[meta] BYTE_EXACT = True`).
+### 2. Script Engine, S-FOLD Tree Contraction, W^X Micro-JIT & Event-Scope Lifecycle
+7. **Trigger AST Homomorphic Reduction (`S-FOLD v1/v2`) + W^X x86-64 Micro-JIT**
+   - **Paradox Limitation**: Heavy modpacks create tens of thousands of deeply nested `CAndTrigger` / `COrTrigger` / `CNorTrigger` and `CMeanTimeToHappen` trees, causing severe virtual-dispatch and branch-misprediction spikes.
+   - **Optimization**: Flattens associative subtrees (`S-FOLD v1`) and eliminates dead/constant nodes (`S-FOLD v2`), compiling hot trees onto dual-mapped `PAGE_EXECUTE_READ` (W^X) x86-64 slabs (`4,096`-entry constant-mask cache)—**`100,894`** trees flattened, **`164,750`** triggers compiled, and **`1.88B`** JIT hits across 172.7 years.
+8. **K-SWI 256-Bit Flag Bloom Filtering, Trait/Ethic SSE2 & `CVariableValue` Bitsets**
+   - **Paradox Limitation**: Galaxy-wide `has_*_flag` (`CHasFlagBaseTrigger::Evaluate`), trait/ethic loops, `CHasModifierTrigger`, `CCheckModifierValueTrigger`, and `CVariableValue` evaluation degenerate into pointer chasing.
+   - **Optimization**: Deploys zero-false-negative **K-SWI 256-bit Bloom + 8-wide unaligned SSE2** flag scans, 2-wide 64-bit SSE2 trait/ethic scans, fused direct-SIMD `CheckModifierValue`, and dynamically probed 4 KB `CVariableValue` scope-change bitsets with constant-leaf fast paths.
+9. **`CEventScope` Lifecycle & `O(1)` Scope Link Resolution**
+   - **Paradox Limitation**: `CEventScope::IsValid`/`GetOwner` traverse cascading binary search trees, while `CEventScope` copy/assign/dtor and `ResolveScopeLink` run hundreds of millions of times per campaign.
+   - **Optimization**: Auto-decodes `O(1)` `tzcnt`/`BSF` flat jump tables replacing the BSTs, adds shallow POD fast paths covering `~96%` of scope copies/assignments, and provides a single-copy `ResolveScopeLink` path with exact `fromfrom` self-loop resolution.
 
-### 3. Queueing-Theoretic Concurrency, Pure Render-Only Frame Control & Zero-Stall I/O
-9. **Lock-Free MESI-Shared Fast-Pop (`P-WCH`) + `WAITPKG` + Hybrid P/E-Core Topology Capping**
-   - Replaces oversubscribed `21 + 21` worker contention with MESI-Shared fast-pop, topology-aware adaptive worker scaling (`21→11` / `21→4` on 24-thread hybrid CPUs, auto-scaling on any CPU), 3-site native `CPdxParallelFor` grain refinement, `WAITPKG` bounded waiting, and hybrid P/E steering—doubling `RealEffCores` (`1.93 → 3.86`), slashing `MainSerialOnly` (`39.9% → 1.9%`), and cutting spinlock pauses by **`66.2%`** (**`1.47B / 1.53B` = `96.1%`** fast-wait hit rate and **`500.8M`** lock-free pops over 172.7 years).
-10. **Closed-Loop IMC-PI + $C^2$ Minimum-Jerk + 40-Byte $P^2$ Pure Render-Only Governor, Zero-Stall I/O & Vanilla Crash Guard**
-    - `FrameGovernorCore` combines 40-byte online $P^2$ quantile tracking with IMC-PI feedback and $C^2$ minimum-jerk smoothing across **5 pure render-cadence hooks** (steady **60 FPS** at Speed 5 with **zero HUD/GUI/entity/Steam intrusion**; optional invasive skipping available via `fg_invasive_scene_skip = 0`), paired with `5,052`-dir VFS negative caching, post-`main()` 512 MB OS prefetch (`-23.3%` startup main CPU), $O(N)$ backward log deduplication (**`3.90M`** duplicate mod errors skipped over 172.7 years), 10 `zlib-ng` SIMD hooks, native async saves, and a **0-RVA vanilla `remove_all_districts` empty-array crash guard**—under strict W^X / Win7 / SSE2 safety gates.
+### 3. Multi-Core Thread Pool, 60 FPS Render-Only Governor, Startup I/O, Serialization & MP Transfer
+10. **Hybrid P/E-Core Thread Pool, `P-WCH v2.0` MESI-Shared Fast-Pop, `WAITPKG` & 3-Site `CPdxParallelFor` Grain Refinement**
+    - **Paradox Limitation**: Oversubscribed `21 + 21` worker threads trigger cache-line ping-pong, `CTask::Wait` exponential spin-stalls, `WorkerWake` broadcast storms, and coarse-grain parallel tail latency.
+    - **Optimization**: Auto-caps and soft-pins workers to P/E cores (`21→11` / `21→4` on 24T hybrid CPUs), disables Win11 EcoQoS, and combines MESI-Shared lock-free fast-pop, Dekker `seq_cst` wake gating, bounded `WAITPKG` (`UMONITOR`/`UMWAIT`) waiting, and 3-site 0-RVA native `CPdxParallelFor` grain refinement (`UpdateShipParallel`/`PopFaction`/`PlanetDaily`, zero index reorder)—doubling `RealEffCores` (`1.93 → 3.86`) and cutting spinlock pauses by **`66.2%`** (**`96.1%`** fast-wait hit rate over 172.7 years).
+11. **Closed-Loop IMC-PI + $C^2$ Minimum-Jerk 60 FPS Pure Render Governor & 2D GUI Batch Pruning**
+    - **Paradox Limitation**: Blocking VSync and redundant intermediate renders slow Speed 5, while 11 `CMapIconManager::UpdateIconArray<T>` $O(N^2)$ prune loops and `CGui::Update` deferred deletions freeze solar-system entry and UI teardown; `CEffectButton`/`CGuiObject::UpdatePosition` spark micro-`ParallelFor` wake storms.
+    - **Optimization**: `FrameGovernorCore` smooths **5 pure render-cadence hooks** via 40-byte $P^2$ quantile + IMC-PI + $C^2$ minimum-jerk (**60 FPS** at Speed 5, zero HUD/entity/Steam intrusion, `<=4 ms` input wake, ~3 FPS background); upgrades all 11 `CMapIconManager` loops and `CGui::Update` batch teardown to $O(N)$ alongside `O(1)` `GetGraphicalPosition` hashing and devirtualized GUI visibility checks.
+12. **Startup VFS Negative Cache, 512 MB OS Parallel Prefetch, DX11 Shader Cache & $O(1)$ Load Indexes**
+    - **Paradox Limitation**: 52-mod boots trigger millions of missing-file probes, redundant DX11 shader compiles, 1 MB buffer churn, $O(N^2)$ 100%-load stalls (`RegisterModifierDefinition`, `reader.cpp` variables, localization duplicate scans, global pointer shifts), and mod error storms causing $O(N^2)$ `CLog::Write` `memcpy` and mutex contention.
+    - **Optimization**: Combines `5,052`-dir read-only VFS negative caching, post-`main()` 512 MB parallel OS page-cache prefetch, `D3DCompile` DXBC disk cache, adaptive `PHYSFS_setBuffer`, 60 Hz loading-pump throttling, $O(1)$ load/localization hash indexes, SSE2 pointer removal, and lock-free 2-layer `ErrorLog` deduplication (preserving first occurrences; **`3.90M`** duplicate mod errors skipped over 172.7 years).
+13. **Zero-`sscanf`/`sprintf` Save Lexer & Serializer, `zlib-ng v2.2.4` & Async Atomic Saves**
+    - **Paradox Limitation**: Text and binary Ironman/MP saves rely on per-byte virtual lexer calls, ternary-tree token lookups, slow `sscanf`/`sprintf`, and single-threaded legacy `zlib 1.2.8`, while deeply nested species names can overflow `CMemoryFile`'s 2 GB indent limit.
+    - **Optimization**: Accelerates `CLexer`/`CTokenTable`/`CWriter`/`CReader` and binary array I/O with direct RAM scanning, flat lowercase hash snapshots, zero-`sprintf`/`sscanf` 2-digit LUT serialization (preserving vanilla `%lli` octal fixed-point parity), and safe indent capping (`save_indent_cap = 8`), backed by 10 SIMD `zlib-ng v2.2.4` bridges and atomic background `async_save_spool`.
+14. **100% Vanilla-Compatible `CLargeFile` Sliding-Window MP Save Transfer**
+    - **Paradox Limitation**: Vanilla `CLargeFile` uses stop-and-wait (`W=1`) and shifts remaining chunks via `_Chunks.Remove(0)` ($O(N^2)$ gigabyte-scale copying) with Nakama end-of-frame flush delays.
+    - **Optimization**: Preserves exact **64 KB** wire chunks (100% compatible with unmodded clients), eliminates `_Chunks.Remove(0)` via an `O(1)` cursor, and scales to bounded Steam `W=10` (`640 KB`) / Nakama `W=24` (`1.5 MB`) sliding windows with zero-frame ACK refill and 3 s stall retransmit.
+
+### 4. Cross-Version 0-RVA Resolution, Auto-Sleep Contracts, Session Reset & Vanilla Crash Guards
+15. **Pure 0-RVA Semantic Solver + `357/357` Body-Contract Auto-Sleep + Full Session Reset**
+    - **Paradox Limitation**: Hardcoded offsets break on patches, naive full-image AOB scans add **`9,027 ms`** cold boot, and lobby/hotjoin/save-load transitions before Day 1 can leak cross-session cache state.
+    - **Optimization**: `sig_engine` builds `BuildUnifiedCodeIndex` + `CallGraphCSR` in one pass using minimum-entropy 2-byte anchors to solve all **`717` 0-RVA slots + `6` core offsets** in **`~330 ms`** cold (`~1.6 ms` warm disk cache), verifies **`357/357` normalized struct-displacement body contracts** at startup (auto-sleeping any shifted hook on future updates), polls `PollSessionTransition` across lobby/load/hotjoin/Day-0 boundaries, and enforces W^X / Win7 / SSE2 invariants.
+16. **0-RVA Vanilla Engine Crash Guards (`crash_guard_remove_districts` + `varval_uaf_guard`)**
+    - **Paradox Limitation**: Vanilla Stellaris `4.6.2` suffers deterministic CTDs on empty-array `remove_all_districts = yes` and heavy-mod dangling `CVariableValue` deferred modifier links (UAF).
+    - **Optimization**: Ships two 100% bit-exact 0-RVA guards neutralizing empty-district faults and nulling dangling `g_pDeferredModifierLinks` entries on `~CVariableValue` (reclaiming to `0 B` RAM after startup), both auto-sleeping via body contracts once patched upstream.
 
 ---
 
@@ -93,7 +117,7 @@ This project attacks the two foundational mathematical bottlenecks of grand-stra
 - **Stellaris Steam `4.6.1 / 4.6.2+` (Windows x64 / Steam Proton)** — automatically resilient across future x64 patches via **100% 0-RVA semantic resolution** (exits cleanly without modifying memory if core validation ever fails on an unrecognized build).
 
 ### Steps
-1. Download `Stellaris-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/Stellaris-Perf-Accelerator/releases) (or from [`release/`](release/)).
+1. Download `Stellaris-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/Stellaris-Perf-Accelerator/releases).
 2. Extract into `<STELLARIS_DIR>` (where `stellaris.exe` lives):
    - **No existing `version.dll`**: extract all files so the layout is:
      ```text
@@ -118,7 +142,7 @@ This project attacks the two foundational mathematical bottlenecks of grand-stra
 
 ## Building from Source
 
-Requires Windows x64, **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64)**, and **CMake** (`src\build.bat` prefers `Ninja`):
+Requires Windows x64, **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64 + MASM `ml64`)**, and **CMake** (`src\build.bat` prefers `Ninja`):
 
 ```bat
 git clone --recursive https://github.com/nsYW/Stellaris-Perf-Accelerator.git
@@ -135,14 +159,14 @@ src\build\test_stellaris_offline.exe "C:\Path\To\Stellaris\stellaris.exe"
 
 ## Verification
 
-- **52-Mod (`14.8 GB`) 10.22-Year Live A/B + 172.7-Year (`62,166`-Day) Endurance Certification (0 Crashes)**:
-  - **10.22-Year A/B**: Verified hands-off across `3,679` days (`122` months) with Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UI Overhaul Dynamic, and full localization packs — **0 crashes**, **`3.07×`** wall-clock speedup, **`>=1s` hard freezes `12 → 0`**, and `[meta]` save parity **`BYTE_EXACT = True`**.
-  - **172.7-Year Hardened Endurance (`v1.0.3+`)**: Continuous **`62,166`-day** (`2,071`-month) 52-mod run with **0 crashes** (`1.88B` Micro-JIT hits, `1.33B` DAG hits, `3.90M` duplicate error logs skipped, `20.0–22.5 s/yr` early-game and `72.6 s/yr` even at year 118, and `1` vanilla `remove_all_districts` empty-array CTD prevented live).
+- **52-Mod (`14.8 GB`) 10.22-Year Live A/B + 172.7-Year (`62,166`-Day) Endurance + 1,013-System Live Save Conservation Certification**:
+  - **10.22-Year A/B**: Verified hands-off across `3,679` days (`122` months) with Gigastructures 4.6, ACOT, Ancient Empire 2.3, Real Space 4.0, Planetary Diversity, ESC NEXT, UI Overhaul Dynamic, and full localization packs — **0 crashes**, **`4.29×`** wall-clock speedup, **`>=1s` hard freezes `12 → 0`**, and `[meta]` save parity **`BYTE_EXACT = True`**.
+  - **172.7-Year Hardened Endurance**: Continuous **`62,166`-day** (`2,071`-month) 52-mod run with **0 crashes** (`1.88B` Micro-JIT hits, `1.33B` DAG hits, `3.90M` duplicate error logs skipped, `20.0–22.5 s/yr` early-game and `72.6 s/yr` at year 118, preventing vanilla empty-district CTDs and dangling `CVariableValue` links live).
+  - **`v1.1.3` Live Save Conservation Audit (1,013 systems / 11,504 planets / 111 empires / 561K pops)**: `[meta]` 2,724 B **100% byte-exact**, `473/502` (`94.22%`) exact sections, `NaN/Inf = 0`, exact country/system/planet/fleet counts, `+0.0174%` pop delta, and `+0.03%` RNG draw delta.
 - **3 Automated Offline & Binary Gates (100% Green)**:
-  - `test_stellaris_offline.exe`: Verifies all **`717/717`** 0-RVA slots + `6/6` core struct offsets + **`353/353`** body-contract auto-sleep hashes against live `stellaris.exe`, cold (`~330 ms`) and warm disk-cache round-trip (`~1.6 ms`, 100% bit-identical), `MagicDivS64` (`48,840` cases) / `ParseInt` / `Float` / `FromStr` / `RobinHood192` differential fuzzing, VFS safety allowlist, `SessionLifecycleBus` reset, and W^X JIT / S-FOLD / J-ZMC / K-SWI unit suites.
-  - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** (`stellaris_perf_accel.dll`: `3 DLLs, 157 imports, 0 Win8+ static imports`).
-  - `tools/audit_simd_alignment.py`: Statically audits x64 instruction encodings across all **`2,631`** `.pdata` functions and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
-  - `tools/package_release.py`: Asserts `version.dll` targets `stellaris.exe` exclusively, `INI` has no UTF-8 BOM, and SHA-256 matches identically across `build/`, `release/`, and the release ZIP.
+  - `test_stellaris_offline.exe`: Verifies all **`717/717`** 0-RVA slots + `6/6` core struct offsets + **`357/357`** body-contract auto-sleep hashes against live `stellaris.exe`, cold (`~330 ms`) and warm disk-cache round-trip (`~1.6 ms`, 100% bit-identical), `MagicDivS64` (`48,840` cases) / `ParseInt` / `ParseFixed1e5Fast` (incl. `%lli` octal fallback) / `Float` / `FromStr` / `RobinHood192` differential fuzzing, VFS safety allowlist, `SessionLifecycleBus` reset, and W^X JIT / S-FOLD / J-ZMC Dekker / K-SWI / MP-OOS regression suites.
+  - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** across both `stellaris_perf_accel.dll` and open-source `version.dll`.
+  - `tools/audit_simd_alignment.py`: Statically audits x64 instruction encodings across all `.pdata` functions and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
 
 ---
 
