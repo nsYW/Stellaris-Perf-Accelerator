@@ -9960,6 +9960,7 @@ struct VoronoiSysRle {
 
 struct VoronoiRleTable {
     const uint32_t*                                grid_ptr  = nullptr;
+    uint32_t                                       grid_len  = 0u;
     int32_t                                        width     = 0;
     uint32_t                                       sys_cnt   = 0u;
     uint32_t                                       reset_gen = 0u;
@@ -9976,8 +9977,8 @@ FnBorderAddSys          g_orig_border_add_sys          = nullptr;
 FnBorderIntelUpd        g_orig_border_intel_upd        = nullptr;
 FnC9cU32Insert          g_c9c_fn_u32_insert            = nullptr;
 FnC9cUnionRect          g_c9c_fn_union_rect            = nullptr;
-const uint32_t*         g_c9c_voronoi_grid_sys_cnt_ptr = nullptr;
-const uint32_t*         g_c9c_voronoi_bbox_cnt_ptr     = nullptr;
+const uint32_t*         g_c9c_voronoi_grid_sys_cnt_ptr = nullptr; // s_voronoi_grid.size (width * width pixels)
+const uint32_t*         g_c9c_voronoi_bbox_cnt_ptr     = nullptr; // s_voronoi_bboxes.size (num_systems)
 const C9cBBox* const*   g_c9c_voronoi_bboxes_ptr       = nullptr;
 const uint32_t* const*  g_c9c_voronoi_grid_ptr         = nullptr;
 const int32_t*          g_c9c_core_sys_cnt_ptr         = nullptr;
@@ -9986,36 +9987,64 @@ const int32_t*          g_c9c_core_rect_ptr            = nullptr;
 const uint8_t* const*   g_c9c_galobj_db_slot           = nullptr;
 const uint8_t* const*   g_c9c_null_galobj_slot         = nullptr;
 
+__forceinline bool IsVoronoiRectInBounds(int32_t min_x,
+                                         int32_t min_y,
+                                         int32_t max_x,
+                                         int32_t max_y,
+                                         int32_t width,
+                                         uint32_t grid_len) noexcept {
+    if (width <= 0 || min_x < 0 || min_y < 0 || max_x < min_x || max_y < min_y) return false;
+    if (max_x >= width) return false;
+    const uint64_t last_idx = static_cast<uint64_t>(max_y) * static_cast<uint64_t>(width) +
+                              static_cast<uint64_t>(max_x);
+    return last_idx < static_cast<uint64_t>(grid_len);
+}
+
 const VoronoiSysRle* GetOrBuildVoronoiSysRle(const uint32_t* grid,
+                                             uint32_t grid_len,
                                              int32_t width,
-                                             uint32_t sys_cnt,
+                                             const C9cBBox* bboxes,
+                                             uint32_t bbox_cnt,
                                              uint32_t sys_idx,
                                              uint32_t sys_id,
                                              const C9cBBox& bb) noexcept {
-    if (!grid || width <= 0 || sys_idx >= sys_cnt || sys_cnt > 65536u) return nullptr;
+    if (!grid || !bboxes || width <= 0 || bbox_cnt == 0u || sys_idx >= bbox_cnt || bbox_cnt > 65536u) {
+        return nullptr;
+    }
+    if (static_cast<uint64_t>(width) > static_cast<uint64_t>(grid_len)) {
+        return nullptr;
+    }
+    const bool bb_nonempty = (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y);
+    if (bb_nonempty && !IsVoronoiRectInBounds(bb.min_x, bb.min_y, bb.max_x, bb.max_y, width, grid_len)) {
+        return nullptr;
+    }
+
     const uint32_t rgen = g_u11_cb_reset_gen.load(std::memory_order_acquire);
     uint64_t tbl_fp = MixHash64(static_cast<uint64_t>(grid[0]) | (static_cast<uint64_t>(grid[width - 1]) << 32u));
-    if (g_c9c_voronoi_bboxes_ptr && *g_c9c_voronoi_bboxes_ptr && sys_cnt > 0u) {
-        const C9cBBox& b0 = (*g_c9c_voronoi_bboxes_ptr)[0];
-        const C9cBBox& b1 = (*g_c9c_voronoi_bboxes_ptr)[sys_cnt - 1u];
+    {
+        const C9cBBox& b0 = bboxes[0];
+        const C9cBBox& b1 = bboxes[bbox_cnt - 1u];
         tbl_fp ^= MixHash64((static_cast<uint64_t>(static_cast<uint32_t>(b0.min_x)) << 32u) | static_cast<uint32_t>(b0.max_y));
         tbl_fp ^= MixHash64((static_cast<uint64_t>(static_cast<uint32_t>(b1.max_x)) << 32u) | static_cast<uint32_t>(b1.min_y)) * 0xBF58476D1CE4E5B9ULL;
     }
 
     const VoronoiRleTable* tbl = g_voronoi_rle_tbl.load(std::memory_order_acquire);
-    if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
+    if (!tbl || tbl->grid_ptr != grid || tbl->grid_len != grid_len || tbl->width != width ||
+        tbl->sys_cnt != bbox_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
         if (g_voronoi_rle_lock.exchange(1u, std::memory_order_acquire) != 0u) return nullptr;
         tbl = g_voronoi_rle_tbl.load(std::memory_order_relaxed);
-        if (!tbl || tbl->grid_ptr != grid || tbl->width != width || tbl->sys_cnt != sys_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
+        if (!tbl || tbl->grid_ptr != grid || tbl->grid_len != grid_len || tbl->width != width ||
+            tbl->sys_cnt != bbox_cnt || tbl->reset_gen != rgen || tbl->tbl_fp != tbl_fp) {
             try {
                 auto nt = std::make_unique<VoronoiRleTable>();
                 nt->grid_ptr  = grid;
+                nt->grid_len  = grid_len;
                 nt->width     = width;
-                nt->sys_cnt   = sys_cnt;
+                nt->sys_cnt   = bbox_cnt;
                 nt->reset_gen = rgen;
                 nt->tbl_fp    = tbl_fp;
-                nt->sys_rles  = std::make_unique<std::atomic<const VoronoiSysRle*>[]>(sys_cnt);
-                for (uint32_t i = 0u; i < sys_cnt; ++i) {
+                nt->sys_rles  = std::make_unique<std::atomic<const VoronoiSysRle*>[]>(bbox_cnt);
+                for (uint32_t i = 0u; i < bbox_cnt; ++i) {
                     nt->sys_rles[i].store(nullptr, std::memory_order_relaxed);
                 }
                 const VoronoiRleTable* pub = nt.get();
@@ -10031,7 +10060,7 @@ const VoronoiSysRle* GetOrBuildVoronoiSysRle(const uint32_t* grid,
     }
 
     uint64_t cur_gfp = 0ULL;
-    if (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y && bb.min_x >= 0 && bb.min_y >= 0) {
+    if (bb_nonempty) {
         const int32_t mx = bb.min_x + ((bb.max_x - bb.min_x) >> 1);
         const int32_t my = bb.min_y + ((bb.max_y - bb.min_y) >> 1);
         const uint64_t r0 = static_cast<uint64_t>(static_cast<int64_t>(bb.min_y) * width);
@@ -10057,7 +10086,7 @@ const VoronoiSysRle* GetOrBuildVoronoiSysRle(const uint32_t* grid,
         built->sys_id  = sys_id;
         built->bb      = bb;
         built->grid_fp = cur_gfp;
-        if (bb.min_x <= bb.max_x && bb.min_y <= bb.max_y) {
+        if (bb_nonempty) {
             built->spans.reserve(static_cast<size_t>(bb.max_y - bb.min_y + 1));
             for (int32_t y = bb.min_y; y <= bb.max_y; ++y) {
                 const uint32_t row_off = static_cast<uint32_t>(static_cast<int64_t>(y) * static_cast<int64_t>(width));
@@ -10140,11 +10169,21 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
         return;
     }
 
-    const uint32_t sys_id      = *reinterpret_cast<const uint32_t*>(gal_obj + 0x08u);
-    const uint32_t sys_idx     = sys_id & 0xFFFFFFu;
-    const uint32_t grid_sys_cnt = *g_c9c_voronoi_grid_sys_cnt_ptr;
-    if (sys_idx >= grid_sys_cnt) return;
-    if (sys_idx >= *g_c9c_voronoi_bbox_cnt_ptr) return;
+    const uint32_t sys_id   = *reinterpret_cast<const uint32_t*>(gal_obj + 0x08u);
+    const uint32_t sys_idx  = sys_id & 0xFFFFFFu;
+    const uint32_t grid_len = *g_c9c_voronoi_grid_sys_cnt_ptr;
+    if (sys_idx >= grid_len) return;
+    const uint32_t bbox_cnt = *g_c9c_voronoi_bbox_cnt_ptr;
+    if (sys_idx >= bbox_cnt) return;
+
+    const C9cBBox*  bboxes = *g_c9c_voronoi_bboxes_ptr;
+    const uint32_t* grid   = *g_c9c_voronoi_grid_ptr;
+    uint8_t*        pix    = *reinterpret_cast<uint8_t**>(tex + 0x10u);
+    const int32_t   width  = *reinterpret_cast<const int32_t*>(tex + 0x20u);
+    if (!bboxes) {
+        g_orig_border_add_sys(tex, gal_obj, force_repaint);
+        return;
+    }
 
     const uint32_t* arr = *reinterpret_cast<const uint32_t* const*>(tex + 0x50u);
     const int32_t   cnt = *reinterpret_cast<const int32_t*>(tex + 0x5Cu);
@@ -10164,16 +10203,13 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
         g_c9c_fn_u32_insert(tex + 0x48u, ins_idx, &id_copy);
     }
 
-    const C9cBBox* bboxes = *g_c9c_voronoi_bboxes_ptr;
-    const C9cBBox  bb     = bboxes[sys_idx];
-    const uint32_t* grid  = *g_c9c_voronoi_grid_ptr;
-    uint8_t*        pix   = *reinterpret_cast<uint8_t**>(tex + 0x10u);
-    const int32_t   width = *reinterpret_cast<const int32_t*>(tex + 0x20u);
-
-    if (const VoronoiSysRle* rle = GetOrBuildVoronoiSysRle(grid, width, grid_sys_cnt, sys_idx, sys_id, bb)) {
-        RasterizeVoronoiRleSse2(pix, *rle);
-    } else {
-        BorderRasterRowMajorForTest(grid, pix, width, bb.min_x, bb.min_y, bb.max_x, bb.max_y, sys_id);
+    const C9cBBox bb = bboxes[sys_idx];
+    if (pix && grid && width > 0) {
+        if (const VoronoiSysRle* rle = GetOrBuildVoronoiSysRle(grid, grid_len, width, bboxes, bbox_cnt, sys_idx, sys_id, bb)) {
+            RasterizeVoronoiRleSse2(pix, *rle);
+        } else if (IsVoronoiRectInBounds(bb.min_x, bb.min_y, bb.max_x, bb.max_y, width, grid_len)) {
+            BorderRasterRowMajorForTest(grid, pix, width, bb.min_x, bb.min_y, bb.max_x, bb.max_y, sys_id);
+        }
     }
 
     ++(*reinterpret_cast<int32_t*>(tex + 0x30u));
@@ -10201,8 +10237,8 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
 
     if (*reinterpret_cast<const uint8_t*>(tex + 0x60u) == 0u) {
         const int32_t core_cnt = *g_c9c_core_sys_cnt_ptr;
-        if (core_cnt > 0) {
-            const uint32_t* core_ids = *g_c9c_core_sys_arr_ptr;
+        const uint32_t* core_ids = (core_cnt > 0) ? *g_c9c_core_sys_arr_ptr : nullptr;
+        if (core_cnt > 0 && core_ids) {
             bool in_core = false;
             for (int32_t i = 0; i < core_cnt; ++i) {
                 if (core_ids[i] == sys_id) {
@@ -10227,7 +10263,10 @@ void __fastcall DetourBorderAddSystem(uint8_t* tex, const uint8_t* gal_obj, uint
                     const int32_t cy = g_c9c_core_rect_ptr[1];
                     const int32_t cw = g_c9c_core_rect_ptr[2];
                     const int32_t ch = g_c9c_core_rect_ptr[3];
-                    BorderRasterRowMajorForTest(grid, pix, width, cx, cy, cx + cw, cy + ch, 0xFFFFFFFFu);
+                    if (pix && grid && cw >= 0 && ch >= 0 &&
+                        IsVoronoiRectInBounds(cx, cy, cx + cw, cy + ch, width, grid_len)) {
+                        BorderRasterRowMajorForTest(grid, pix, width, cx, cy, cx + cw, cy + ch, 0xFFFFFFFFu);
+                    }
                     g_c9c_fn_union_rect(reinterpret_cast<int32_t*>(tex + 0x34u), g_c9c_core_rect_ptr);
                     *reinterpret_cast<uint8_t*>(tex + 0x60u) = 1u;
                 }
@@ -14222,7 +14261,7 @@ void BorderRasterRowMajorForTest(const uint32_t* grid,
                                  int32_t max_x,
                                  int32_t max_y,
                                  uint32_t target_id) noexcept {
-    if (!grid || !pixels || width <= 0 || min_x > max_x || min_y > max_y) return;
+    if (!grid || !pixels || width <= 0 || min_x < 0 || min_y < 0 || min_x > max_x || min_y > max_y) return;
 
     const __m128i v_target  = _mm_set1_epi32(static_cast<int32_t>(target_id));
     const int32_t x_vec_end = max_x - 3;
@@ -14264,6 +14303,24 @@ void BorderRasterRowMajorForTest(const uint32_t* grid,
             }
         }
     }
+}
+
+bool VoronoiRleRasterizeForTest(const uint32_t* grid,
+                                uint32_t grid_len,
+                                uint8_t* pixels,
+                                int32_t width,
+                                const VoronoiBBoxForTest* bboxes,
+                                uint32_t bbox_cnt,
+                                uint32_t sys_idx,
+                                uint32_t sys_id) noexcept {
+    if (!bboxes || !pixels || sys_idx >= bbox_cnt) return false;
+    static_assert(sizeof(VoronoiBBoxForTest) == sizeof(C9cBBox), "VoronoiBBoxForTest layout mismatch");
+    const auto* c9_bboxes = reinterpret_cast<const C9cBBox*>(bboxes);
+    const C9cBBox bb = c9_bboxes[sys_idx];
+    const VoronoiSysRle* rle = GetOrBuildVoronoiSysRle(grid, grid_len, width, c9_bboxes, bbox_cnt, sys_idx, sys_id, bb);
+    if (!rle) return false;
+    RasterizeVoronoiRleSse2(pixels, *rle);
+    return true;
 }
 
 }

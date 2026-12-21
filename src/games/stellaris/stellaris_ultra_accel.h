@@ -228,4 +228,20 @@ void BorderRasterRowMajorForTest(const uint32_t* grid,
                                  int32_t max_y,
                                  uint32_t target_id) noexcept;
 
+struct VoronoiBBoxForTest {
+    int32_t min_x;
+    int32_t min_y;
+    int32_t max_x;
+    int32_t max_y;
+};
+
+bool VoronoiRleRasterizeForTest(const uint32_t* grid,
+                                uint32_t grid_len,
+                                uint8_t* pixels,
+                                int32_t width,
+                                const VoronoiBBoxForTest* bboxes,
+                                uint32_t bbox_cnt,
+                                uint32_t sys_idx,
+                                uint32_t sys_id) noexcept;
+
 }

@@ -4001,6 +4001,79 @@ void TestUltraKernelsParity() {
             CHECK(pix_sse == pix_ref, "C9c BorderRasterRowMajor mismatch tc=%d", tc);
             ++c9c_cases;
         }
+        {
+            // Issue #6 guard-page regression: s_voronoi_grid.size = 256*256 = 65536 while
+            // s_voronoi_bboxes.size = 600. Place bboxes flush against a PAGE_NOACCESS page so
+            // any OOB read past bboxes[599] (such as old bboxes[65535]) deterministically faults.
+            constexpr int32_t  kW        = 256;
+            constexpr uint32_t kGridLen  = static_cast<uint32_t>(kW * kW);
+            constexpr uint32_t kBBoxCnt  = 600u;
+            constexpr size_t   kPageSize = 4096u;
+            auto alloc_guarded = [](size_t bytes) -> std::pair<void*, uint8_t*> {
+                const size_t data_pages = (bytes + kPageSize - 1u) / kPageSize;
+                const size_t total = (data_pages + 1u) * kPageSize;
+                void* base = VirtualAlloc(nullptr, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!base) return {nullptr, nullptr};
+                DWORD old_prot = 0;
+                VirtualProtect(static_cast<uint8_t*>(base) + data_pages * kPageSize, kPageSize, PAGE_NOACCESS, &old_prot);
+                return {base, static_cast<uint8_t*>(base) + data_pages * kPageSize - bytes};
+            };
+
+            const auto [bb_base, bb_ptr]   = alloc_guarded(kBBoxCnt * sizeof(stellaris_ultra::VoronoiBBoxForTest));
+            const auto [gr_base, gr_ptr]   = alloc_guarded(kGridLen * sizeof(uint32_t));
+            const auto [px_base, px_ptr]   = alloc_guarded(kGridLen * sizeof(uint8_t));
+            CHECK(bb_base && gr_base && px_base, "C9c guard-page VirtualAlloc failed");
+
+            auto* bboxes = reinterpret_cast<stellaris_ultra::VoronoiBBoxForTest*>(bb_ptr);
+            auto* grid   = reinterpret_cast<uint32_t*>(gr_ptr);
+            auto* pix    = px_ptr;
+            std::memset(grid, 0xFF, kGridLen * sizeof(uint32_t));
+            std::memset(pix, 0, kGridLen);
+            for (uint32_t i = 0u; i < kBBoxCnt; ++i) {
+                const int32_t x0 = static_cast<int32_t>((i * 7u) % 240u);
+                const int32_t y0 = static_cast<int32_t>((i * 11u) % 240u);
+                bboxes[i] = {x0, y0, x0 + 15, y0 + 15};
+            }
+            // Populate system 599 pixels inside its bbox and verify exact RLE rasterization
+            const uint32_t test_idx = kBBoxCnt - 1u;
+            const uint32_t test_sid = 0x01000000u | test_idx;
+            const auto bb = bboxes[test_idx];
+            std::vector<uint8_t> expected(kGridLen, 0u);
+            for (int32_t y = bb.min_y; y <= bb.max_y; ++y) {
+                for (int32_t x = bb.min_x; x <= bb.max_x; ++x) {
+                    if (((x + y) & 1) == 0) {
+                        const size_t idx = static_cast<size_t>(y) * kW + static_cast<size_t>(x);
+                        grid[idx] = test_sid;
+                        expected[idx] = 0xFFu;
+                    }
+                }
+            }
+            CHECK(stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, test_idx, test_sid),
+                  "C9c guarded VoronoiRleRasterizeForTest(599) returned false");
+            CHECK(std::memcmp(pix, expected.data(), kGridLen) == 0,
+                  "C9c guarded VoronoiRleRasterizeForTest pixel mismatch");
+
+            // Empty bbox (min_x > max_x) must succeed with 0 writes; OOB bbox / negative bbox must return false safely
+            bboxes[0] = {10, 10, 5, 10};
+            CHECK(stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, 0u, 0x01000000u),
+                  "C9c empty bbox should succeed cleanly");
+            bboxes[1] = {-1, 0, 5, 5};
+            CHECK(!stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, 1u, 0x01000001u),
+                  "C9c negative bbox must be rejected");
+            bboxes[2] = {0, 0, kW, 5};
+            CHECK(!stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, 2u, 0x01000002u),
+                  "C9c max_x >= width bbox must be rejected");
+            bboxes[3] = {0, 0, 5, kW};
+            CHECK(!stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, 3u, 0x01000003u),
+                  "C9c max_y OOB bbox must be rejected");
+            CHECK(!stellaris_ultra::VoronoiRleRasterizeForTest(grid, kGridLen, pix, kW, bboxes, kBBoxCnt, kBBoxCnt, 0x01000258u),
+                  "C9c sys_idx >= bbox_cnt must be rejected");
+
+            VirtualFree(bb_base, 0, MEM_RELEASE);
+            VirtualFree(gr_base, 0, MEM_RELEASE);
+            VirtualFree(px_base, 0, MEM_RELEASE);
+            ++c9c_cases;
+        }
         std::vector<int32_t> keys(300);
         for (int32_t i = 0; i < 300; ++i) keys[static_cast<size_t>(i)] = (i * 17) + 5;
         int dummy_owner = 0;
