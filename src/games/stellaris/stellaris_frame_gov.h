@@ -11,8 +11,9 @@ struct FrameGovConfig {
     double fg_speed5_midtick_render_ms    = 50.0;
     double fg_input_grace_ms              = 300.0;
     double bg_render_interval_ms          = 350.0;
-    bool   startup_skip_vsync             = true;
-    bool   enable_fastfwd_render_throttle = true;
+    bool     startup_skip_vsync             = true;
+    bool     enable_fastfwd_render_throttle = true;
+    uint32_t menu_fps_cap                   = 60u;
 };
 
 struct FrameGovStats {

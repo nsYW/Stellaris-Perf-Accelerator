@@ -38,6 +38,7 @@ int64_t              g_qpc_freq_hz           = 0;
 std::atomic<int64_t> g_last_fastfwd_render_qpc{0};
 
 std::atomic<bool> g_seen_first_tick{false};
+std::atomic<bool> g_in_active_game{false};
 alignas(64) std::atomic<uint64_t> g_present_calls{0};
 alignas(64) std::atomic<uint64_t> g_present_vsync_skipped{0};
 alignas(64) std::atomic<uint64_t> g_frames_skipped{0};
@@ -47,6 +48,7 @@ alignas(64) std::atomic<uint64_t> g_fastfwd_render_skips{0};
 double   g_last_render_start_ms = 0.0;
 double   g_last_render_done_ms  = 0.0;
 double   g_last_interactive_ms  = 0.0;
+double   g_last_menu_present_ms = 0.0;
 uint64_t g_renders_completed    = 0ULL;
 
 bool     g_tsc_invariant = false;
@@ -183,20 +185,44 @@ bool ShouldSkipMidTickVisualFrame(double now_ms, double* out_rem_ms = nullptr) n
     return false;
 }
 
+void PaceMainMenuFrame(double target_ms) noexcept {
+    if (target_ms <= 0.0) return;
+    double now_ms = g_gov.NowMs();
+    if (g_last_menu_present_ms > 0.0) {
+        const double elapsed_ms = now_ms - g_last_menu_present_ms;
+        if (elapsed_ms >= 0.0 && elapsed_ms < target_ms) {
+            const double rem_ms = target_ms - elapsed_ms;
+            if (rem_ms > 2.0) {
+                const DWORD sleep_ms = static_cast<DWORD>(rem_ms - 1.5);
+                if (sleep_ms > 0u) {
+                    Sleep(sleep_ms);
+                }
+            }
+            for (;;) {
+                now_ms = g_gov.NowMs();
+                if ((now_ms - g_last_menu_present_ms) >= target_ms) break;
+                _mm_pause();
+            }
+        }
+    }
+    g_last_menu_present_ms = now_ms;
+}
+
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
     stellaris_deep::PollSessionTransition();
     g_present_calls.fetch_add(1u, std::memory_order_relaxed);
-    if (!d3d_dev || !g_cfg.startup_skip_vsync || g_off_present_vsync == 0u) {
+    if (!d3d_dev) {
         return g_orig_present(d3d_dev);
     }
 
     const double now_ms = g_gov.NowMs();
-    const bool in_startup = !g_seen_first_tick.load(std::memory_order_relaxed);
-    const bool in_fast_sim = !in_startup &&
+    const bool in_loading = (g_loading_screen_slot != nullptr && *g_loading_screen_slot != nullptr);
+    const bool in_game    = g_in_active_game.load(std::memory_order_relaxed);
+    const bool in_fast_sim = in_game &&
                              g_cadence.IsSpeed5Active() &&
                              g_gov.IsSimRecentlyActive(now_ms, 4000.0);
 
-    if (in_startup || in_fast_sim) {
+    if (g_cfg.startup_skip_vsync && g_off_present_vsync != 0u && (in_loading || in_fast_sim)) {
         auto* vsync_byte = reinterpret_cast<uint8_t*>(d3d_dev) + g_off_present_vsync;
         const uint8_t saved = *vsync_byte;
         if (saved != 0u) {
@@ -204,8 +230,22 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
             const uint8_t ret = g_orig_present(d3d_dev);
             *vsync_byte = saved;
             g_present_vsync_skipped.fetch_add(1u, std::memory_order_relaxed);
+            g_last_menu_present_ms = 0.0;
             return ret;
         }
+    }
+
+    if (!in_loading && !in_game && g_cfg.menu_fps_cap > 0u) {
+        const bool vsync_on = (g_off_present_vsync != 0u) &&
+                              (*reinterpret_cast<const uint8_t*>(
+                                   reinterpret_cast<const uint8_t*>(d3d_dev) + g_off_present_vsync) != 0u);
+        if (!vsync_on) {
+            PaceMainMenuFrame(1000.0 / static_cast<double>(g_cfg.menu_fps_cap));
+        } else {
+            g_last_menu_present_ms = 0.0;
+        }
+    } else {
+        g_last_menu_present_ms = 0.0;
     }
 
     return g_orig_present(d3d_dev);
@@ -336,8 +376,14 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     } else if (g_cfg.fg_speed5_midtick_render_ms > 250.0) {
         g_cfg.fg_speed5_midtick_render_ms = 250.0;
     }
+    if (g_cfg.menu_fps_cap > 0u && g_cfg.menu_fps_cap < 15u) {
+        g_cfg.menu_fps_cap = 15u;
+    } else if (g_cfg.menu_fps_cap > 1000u) {
+        g_cfg.menu_fps_cap = 1000u;
+    }
     g_decouple_hooks        = 0u;
     g_fastfwd_render_hooked = false;
+    g_last_menu_present_ms  = 0.0;
     g_cadence.Reset();
     {
         LARGE_INTEGER freq{};
@@ -358,8 +404,11 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     if (s.off_present_vsync) {
         g_off_present_vsync = s.off_present_vsync;
     }
+    if (s.rva_loading_screen_ptr) {
+        g_loading_screen_slot = reinterpret_cast<const void* const*>(host_base + s.rva_loading_screen_ptr);
+    }
 
-    if (cfg.startup_skip_vsync &&
+    if ((cfg.startup_skip_vsync || g_cfg.menu_fps_cap > 0u) &&
         HookFrameRva("STELLARIS_D3D11_Present", host_base, s.rva_swapchain_present,
                      s.near_swapchain_present, &DetourSwapChainPresent, &g_orig_present)) {
         g_present_hooked = true;
@@ -380,8 +429,7 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
         }
     }
 
-    if (cfg.enable_fastfwd_render_throttle && s.rva_loading_screen_ptr) {
-        g_loading_screen_slot = reinterpret_cast<const void* const*>(host_base + s.rva_loading_screen_ptr);
+    if (cfg.enable_fastfwd_render_throttle && g_loading_screen_slot != nullptr) {
         if (HookFrameRva("STELLARIS_FG_FastFwdRender", host_base, s.rva_fastfwd_render_fn,
                          s.near_fastfwd_render_fn, &DetourFastFwdRender, &g_orig_fastfwd_render)) {
             g_fastfwd_render_hooked = true;
@@ -397,6 +445,7 @@ double NowMs() noexcept {
 
 void NotifyDailyTick(double tick_start_ms, double tick_end_ms) noexcept {
     g_seen_first_tick.store(true, std::memory_order_relaxed);
+    g_in_active_game.store(true, std::memory_order_relaxed);
     g_gov.NotifySimActiveAt(tick_end_ms);
     MaybeCalibrateTsc(tick_end_ms);
 
@@ -408,10 +457,12 @@ void NotifyDailyTick(double tick_start_ms, double tick_end_ms) noexcept {
 }
 
 void NotifySessionReset() noexcept {
+    g_in_active_game.store(false, std::memory_order_relaxed);
     g_cadence.Reset();
     ClearMidTickTscFastPath();
     g_last_render_start_ms = 0.0;
     g_last_render_done_ms  = 0.0;
+    g_last_menu_present_ms = 0.0;
 }
 
 bool IsSkippingVisualFrame() noexcept {
