@@ -1,4 +1,4 @@
-# Stellaris Performance Accelerator `v1.1.3` (`4.6.x+ x64`)
+# Stellaris Performance Accelerator `v1.1.4` (`4.6.x+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -49,7 +49,7 @@ Measured hands-off at Speed 5 on **Stellaris `v4.6.2`** (24-thread hybrid P+E CP
 
 ---
 
-## Complete Optimization Catalog (`v1.1.3`)
+## Complete Optimization Catalog (`v1.1.4`)
 
 Every optimization targets a profiled `stellaris.exe` engine bottleneck with **100% bit-exact** parity, guarded by **357 normalized body-contract auto-sleep hashes** (optional high-risk/experimental modules remain configurable in `stellaris_perf_accel.ini`).
 

@@ -48,7 +48,6 @@ const uint8_t* const* g_tech_tier_db_slot  = nullptr;
 const uint8_t* const* g_null_tier_slot     = nullptr;
 const uint8_t* const* g_country_pool_slot  = nullptr;
 const uint8_t* const* g_null_country_slot  = nullptr;
-const uint8_t*        g_ai_par_active_flag = nullptr;
 
 using FnRebuildDesigns   = void(__fastcall*)(void* country, uint32_t a2, uint8_t a3, uint32_t a4);
 using FnAutoFillDesign   = void(__fastcall*)(void* designer, void* design, uint32_t a3, uint64_t a4);
@@ -4393,21 +4392,6 @@ bool InitDeepAccel(uintptr_t host_base, const DeepAccelConfig& cfg) {
     if (s.rva_country_pool_ptr)     g_country_pool_slot = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_country_pool_ptr);
     if (s.rva_null_country_ptr)     g_null_country_slot = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_null_country_ptr);
 
-    if (s.rva_ai_par_update_fn) {
-        const uintptr_t ai_va = host_base + s.rva_ai_par_update_fn;
-        uint8_t ai_b[0x50u]{};
-        if (perf_hook::SafeReadBytes(ai_va, ai_b, sizeof(ai_b))) {
-            for (size_t i = 0x20u; i + 7u <= sizeof(ai_b); ++i) {
-                if (ai_b[i] == 0xC6u && ai_b[i + 1u] == 0x05u && ai_b[i + 6u] == 0x01u) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, ai_b + i + 2u, 4u);
-                    g_ai_par_active_flag = reinterpret_cast<const uint8_t*>(ai_va + i + 7u + static_cast<intptr_t>(rel));
-                    break;
-                }
-            }
-        }
-    }
-
     if (s.rva_can_force_see_fn)     g_fn_can_force_see    = reinterpret_cast<FnCanForceSee>(host_base + s.rva_can_force_see_fn);
     if (s.rva_force_vis_insert_fn)  g_fn_force_vis_insert = reinterpret_cast<FnForceVisInsert>(host_base + s.rva_force_vis_insert_fn);
     if (s.rva_econ_mod_twin)        g_fn_strike_craft_upd = reinterpret_cast<FnStrikeCraftUpd>(host_base + s.rva_econ_mod_twin);
@@ -4884,7 +4868,7 @@ void NotifyDailyTick() noexcept {
 void NotifyParForBarrierDone() noexcept {
     g_deep_epoch.fetch_add(1u, std::memory_order_release);
     g_hostile_cache_epoch.fetch_add(1u, std::memory_order_release);
-    if (t_opinion_main_ro_depth == 0u && (!g_ai_par_active_flag || *g_ai_par_active_flag == 0u)) {
+    if (t_opinion_main_ro_depth == 0u && g_ro_parfor_depth.load(std::memory_order_acquire) == 0u) {
         g_opinion_epoch.fetch_add(1u, std::memory_order_release);
     }
 }
@@ -4952,7 +4936,12 @@ void LeaveReadOnlyParForScope() noexcept {
 }
 
 bool IsInReadOnlyParForContext() noexcept {
-    if (g_ai_par_active_flag && *g_ai_par_active_flag != 0u) return true;
+    // Only trust the explicit RAII read-only ParFor depth counter.
+    // Do NOT read Stellaris's internal game-state readonly guard byte from
+    // CAIManager::ParallelUpdate (0x2A359C0 in 4.6.2): that byte is initialized
+    // to 1 in .data and remains 1 throughout startup / galaxy generation,
+    // causing RO caches (e.g. tech_check_potential) to freeze stale results
+    // while countries/arkships are still being initialized (Issue #8).
     return g_ro_parfor_depth.load(std::memory_order_acquire) != 0u;
 }
 

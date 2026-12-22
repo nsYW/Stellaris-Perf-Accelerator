@@ -5506,6 +5506,11 @@ int main(int argc, char** argv) {
               "CModifier mutators (KeysPush/AddSingle/AddScaled) must bump CModMutGen");
 
         {
+            CHECK(!stellaris_deep::IsInReadOnlyParForContext(),
+                  "IsInReadOnlyParForContext() must return false on main thread outside RO ParFor (galaxy gen / startup)");
+            CHECK(!stellaris_deep::IsInOpinionReadOnlyContext(),
+                  "IsInOpinionReadOnlyContext() must return false on main thread outside RO contexts");
+
             bool plain_worker_ro = true;
             std::thread plain_worker([&]() {
                 plain_worker_ro = stellaris_deep::IsInReadOnlyParForContext();
@@ -5521,15 +5526,23 @@ int main(int argc, char** argv) {
             });
             scoped_worker.join();
             const uint32_t h_ep0 = stellaris_deep::GetHostileEpoch();
+            const uint32_t o_ep0 = stellaris_deep::GetOpinionEpoch();
             stellaris_deep::NotifyParForBarrierDone();
             const uint32_t h_ep1 = stellaris_deep::GetHostileEpoch();
+            const uint32_t o_ep1 = stellaris_deep::GetOpinionEpoch();
             stellaris_deep::LeaveReadOnlyParForScope();
             CHECK(scoped_worker_ro,
                   "IsInReadOnlyParForContext() must return true inside verified read-only ParFor scope");
             CHECK(h_ep1 != h_ep0,
                   "GetHostileEpoch() must bump unconditionally on NotifyParForBarrierDone()");
+            CHECK(o_ep1 == o_ep0,
+                  "GetOpinionEpoch() must stay stable while nested inside RO ParFor scope");
             CHECK(!stellaris_deep::IsInReadOnlyParForContext(),
                   "IsInReadOnlyParForContext() must return false after LeaveReadOnlyParForScope()");
+            stellaris_deep::NotifyParForBarrierDone();
+            const uint32_t o_ep2 = stellaris_deep::GetOpinionEpoch();
+            CHECK(o_ep2 != o_ep1,
+                  "GetOpinionEpoch() must bump on NotifyParForBarrierDone() once outside RO ParFor scope");
         }
 
         std::printf("[PASS] P0 MP OOS regression suite (octal ParseFixed1e5Fast, J-ZMC race rejection, CModMutGen mutators, RO ParFor & HostileEpoch)\n");
