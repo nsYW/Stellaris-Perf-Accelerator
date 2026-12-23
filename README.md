@@ -130,6 +130,7 @@ Every optimization targets a profiled `stellaris.exe` engine bottleneck with **1
      ```
    - **Already using a third-party `version.dll` plugin loader**: keep your existing `version.dll` and copy only `plugins\stellaris_perf_accel.dll` and `plugins\stellaris_perf_accel.ini` into `<STELLARIS_DIR>\plugins\`.
 3. Launch Stellaris normally. Diagnostics and benchmarks are written to `plugins\stellaris_perf_accel.log` and `plugins\stellaris_perf_accel_summary.txt` (save edits to `stellaris_perf_accel.ini` as **UTF-8 without BOM**).
+4. **If no `.log` appears in `plugins\` on Windows (plugin not loading)**: right-click `stellaris.exe` → **Properties → Compatibility** and **untick "Disable fullscreen optimizations"** (as well as any compatibility mode). Windows AppCompat loads `System32\AcGenral.dll`, which imports `System32\version.dll` ahead of the game's directory and bypasses the local proxy `version.dll`.
 
 ### Linux / Steam Deck (Steam Proton)
 1. In Steam, open Stellaris **Properties → Compatibility**, force a **Proton** version for Windows x64 `stellaris.exe`, and extract the files above.

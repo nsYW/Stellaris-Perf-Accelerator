@@ -130,6 +130,7 @@
      ```
    - **已有第三方 `version.dll` 插件引导器**：保留原有 `version.dll` 不要覆盖，仅复制 `plugins\stellaris_perf_accel.dll` 与 `plugins\stellaris_perf_accel.ini` 进入 `<Stellaris 游戏根目录>\plugins\`。
 3. 正常启动游戏即可生效；诊断与性能统计输出在 `plugins\stellaris_perf_accel.log` 与 `plugins\stellaris_perf_accel_summary.txt`（编辑 `stellaris_perf_accel.ini` 时请保持 **UTF-8 无 BOM** 编码，任意子模块均可设为 `0` 单独开关）。
+4. **若 Windows 下 `plugins\` 未生成 `.log`（插件未加载）**：右键 `stellaris.exe` → **属性 → 兼容性**，**取消勾选「禁用全屏优化」**（以及兼容模式选项）。开启兼容性选项会触发 Windows 加载 `System32\AcGenral.dll`，该系统库会抢先导入 `System32\version.dll`，导致游戏根目录的代理 `version.dll` 被跳过。
 
 ### Linux / Steam Deck（Steam Proton）
 1. 在 Steam 中打开 Stellaris **属性 → 兼容性**，强制使用 **Proton** 运行 Windows x64 版 `stellaris.exe`，并按上方结构解压文件。
