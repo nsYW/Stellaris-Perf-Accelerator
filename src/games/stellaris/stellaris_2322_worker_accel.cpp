@@ -2812,13 +2812,18 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
             bool ok = true;
             if (prereq_cnt > 0) {
                 const uint8_t* const* prereqs = *reinterpret_cast<const uint8_t* const* const*>(dec + 0xC10u);
-                using FnPrereqCheck = uint8_t(__fastcall*)(const void*, const void*, void*, uint8_t);
-                for (int32_t i = 0; i < prereq_cnt; ++i) {
-                    const void* pr = prereqs[i];
-                    const uintptr_t pvt2 = *reinterpret_cast<const uintptr_t*>(pr);
-                    if (reinterpret_cast<FnPrereqCheck>(*reinterpret_cast<const uintptr_t*>(pvt2 + 0x08u))(pr, owner, nullptr, 1u) == 0u) {
-                        ok = false;
-                        break;
+                if (!prereqs) {
+                    ok = false;
+                } else {
+                    using FnPrereqCheck = uint8_t(__fastcall*)(const void*, const void*, void*, uint8_t);
+                    for (int32_t i = 0; i < prereq_cnt; ++i) {
+                        const void* pr = prereqs[i];
+                        if (!pr) { ok = false; break; }
+                        const uintptr_t pvt2 = *reinterpret_cast<const uintptr_t*>(pr);
+                        if (reinterpret_cast<FnPrereqCheck>(*reinterpret_cast<const uintptr_t*>(pvt2 + 0x08u))(pr, owner, nullptr, 1u) == 0u) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -2840,16 +2845,20 @@ uint8_t EvalDecPotentialInternal(const uint8_t* dec,
         const int32_t qcnt = *reinterpret_cast<const int32_t*>(bq + 0x2Cu);
         if (qcnt > 0) {
             const uint32_t* qids = *reinterpret_cast<const uint32_t* const*>(bq + 0x20u);
-            using FnItemGetDec = uint8_t(__fastcall*)(const void*, const void*, const void**);
-            const void* type_desc = reinterpret_cast<const void*>(g_dec_item_type_desc);
-            for (int32_t i = 0; i < qcnt; ++i) {
-                const uint8_t* item = ResolvePool(g_builditem_pool_slot, qids[i], 0x08u, g_null_builditem_slot);
-                const void* inner = *reinterpret_cast<const void* const*>(item + 0x18u);
-                const uintptr_t ivt = *reinterpret_cast<const uintptr_t*>(inner);
-                const void* out_dec = nullptr;
-                if (reinterpret_cast<FnItemGetDec>(*reinterpret_cast<const uintptr_t*>(ivt + 0xA0u))(inner, type_desc, &out_dec) != 0u &&
-                    out_dec == dec) {
-                    return 0u;
+            if (qids) {
+                using FnItemGetDec = uint8_t(__fastcall*)(const void*, const void*, const void**);
+                const void* type_desc = reinterpret_cast<const void*>(g_dec_item_type_desc);
+                for (int32_t i = 0; i < qcnt; ++i) {
+                    const uint8_t* item = ResolvePool(g_builditem_pool_slot, qids[i], 0x08u, g_null_builditem_slot);
+                    if (!item) continue;
+                    const void* inner = *reinterpret_cast<const void* const*>(item + 0x18u);
+                    if (!inner) continue;
+                    const uintptr_t ivt = *reinterpret_cast<const uintptr_t*>(inner);
+                    const void* out_dec = nullptr;
+                    if (reinterpret_cast<FnItemGetDec>(*reinterpret_cast<const uintptr_t*>(ivt + 0xA0u))(inner, type_desc, &out_dec) != 0u &&
+                        out_dec == dec) {
+                        return 0u;
+                    }
                 }
             }
         }
@@ -3438,9 +3447,11 @@ static void BuildEnactDecisionsPrefilter(EnactDecisionsTlsCtx& ectx,
         const int32_t prereq_cnt = *reinterpret_cast<const int32_t*>(d + 0xC1Cu);
         if (prereq_cnt > 0) {
             const uint8_t* const* prereqs = *reinterpret_cast<const uint8_t* const* const*>(d + 0xC10u);
+            if (!prereqs) continue;
             bool ok = true;
             for (int32_t pi = 0; pi < prereq_cnt; ++pi) {
                 const void* pr = prereqs[pi];
+                if (!pr) { ok = false; break; }
                 const uintptr_t pvt = *reinterpret_cast<const uintptr_t*>(pr);
                 if (reinterpret_cast<FnPrereqCheck>(*reinterpret_cast<const uintptr_t*>(pvt + 0x08u))(pr, country, nullptr, 1u) == 0u) {
                     ok = false;
@@ -3625,13 +3636,18 @@ static inline bool CheckForeignOwnerPotMemo(const uint8_t* d,
     bool ok = true;
     if (prereq_cnt > 0) {
         const uint8_t* const* prereqs = *reinterpret_cast<const uint8_t* const* const*>(d + 0xC10u);
-        using FnPrereqCheck = uint8_t(__fastcall*)(const void*, const void*, void*, uint8_t);
-        for (int32_t pi = 0; pi < prereq_cnt; ++pi) {
-            const void* pr = prereqs[pi];
-            const uintptr_t pvt2 = *reinterpret_cast<const uintptr_t*>(pr);
-            if (reinterpret_cast<FnPrereqCheck>(*reinterpret_cast<const uintptr_t*>(pvt2 + 0x08u))(pr, eff_owner, nullptr, 1u) == 0u) {
-                ok = false;
-                break;
+        if (!prereqs) {
+            ok = false;
+        } else {
+            using FnPrereqCheck = uint8_t(__fastcall*)(const void*, const void*, void*, uint8_t);
+            for (int32_t pi = 0; pi < prereq_cnt; ++pi) {
+                const void* pr = prereqs[pi];
+                if (!pr) { ok = false; break; }
+                const uintptr_t pvt2 = *reinterpret_cast<const uintptr_t*>(pr);
+                if (reinterpret_cast<FnPrereqCheck>(*reinterpret_cast<const uintptr_t*>(pvt2 + 0x08u))(pr, eff_owner, nullptr, 1u) == 0u) {
+                    ok = false;
+                    break;
+                }
             }
         }
     }
@@ -3817,20 +3833,24 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         const int32_t qcnt = *reinterpret_cast<const int32_t*>(bq_ptr + 0x2Cu);
         if (qcnt > 0) {
             const uint32_t* qids = *reinterpret_cast<const uint32_t* const*>(bq_ptr + 0x20u);
-            using FnItemGetDec = uint8_t(__fastcall*)(const void*, const void*, const void**);
-            const void* type_desc = reinterpret_cast<const void*>(g_dec_item_type_desc);
-            for (int32_t qi = 0; qi < qcnt; ++qi) {
-                const uint8_t* item = ResolvePool(g_builditem_pool_slot, qids[qi], 0x08u, g_null_builditem_slot);
-                const void* inner = *reinterpret_cast<const void* const*>(item + 0x18u);
-                const uintptr_t ivt = *reinterpret_cast<const uintptr_t*>(inner);
-                const void* out_dec = nullptr;
-                if (reinterpret_cast<FnItemGetDec>(*reinterpret_cast<const uintptr_t*>(ivt + 0xA0u))(inner, type_desc, &out_dec) != 0u &&
-                    out_dec != nullptr) {
-                    if (queued_cnt < 32) {
-                        queued_decs[queued_cnt++] = out_dec;
-                    } else {
-                        bq_overflow = true;
-                        break;
+            if (qids) {
+                using FnItemGetDec = uint8_t(__fastcall*)(const void*, const void*, const void**);
+                const void* type_desc = reinterpret_cast<const void*>(g_dec_item_type_desc);
+                for (int32_t qi = 0; qi < qcnt; ++qi) {
+                    const uint8_t* item = ResolvePool(g_builditem_pool_slot, qids[qi], 0x08u, g_null_builditem_slot);
+                    if (!item) continue;
+                    const void* inner = *reinterpret_cast<const void* const*>(item + 0x18u);
+                    if (!inner) continue;
+                    const uintptr_t ivt = *reinterpret_cast<const uintptr_t*>(inner);
+                    const void* out_dec = nullptr;
+                    if (reinterpret_cast<FnItemGetDec>(*reinterpret_cast<const uintptr_t*>(ivt + 0xA0u))(inner, type_desc, &out_dec) != 0u &&
+                        out_dec != nullptr) {
+                        if (queued_cnt < 32) {
+                            queued_decs[queued_cnt++] = out_dec;
+                        } else {
+                            bq_overflow = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -3922,10 +3942,13 @@ void __fastcall DetourEnactDecisionsLambda(uint8_t* ctx, uint64_t planet_target)
         const int32_t mod_cnt = *reinterpret_cast<const int32_t*>(d + 0xC4Cu);
         if (mod_cnt > 0) {
             void* const* mods = *reinterpret_cast<void* const* const*>(d + 0xC40u);
-            for (int32_t mi = 0; mi < mod_cnt; ++mi) {
-                void* m = mods[mi];
-                const uintptr_t mvt = *reinterpret_cast<const uintptr_t*>(m);
-                reinterpret_cast<FnApplyWeightMod>(*reinterpret_cast<const uintptr_t*>(mvt + 0x20u))(m, &w, sc_planet.bytes());
+            if (mods) {
+                for (int32_t mi = 0; mi < mod_cnt; ++mi) {
+                    void* m = mods[mi];
+                    if (!m) continue;
+                    const uintptr_t mvt = *reinterpret_cast<const uintptr_t*>(m);
+                    reinterpret_cast<FnApplyWeightMod>(*reinterpret_cast<const uintptr_t*>(mvt + 0x20u))(m, &w, sc_planet.bytes());
+                }
             }
         }
         if (w <= 0) continue;

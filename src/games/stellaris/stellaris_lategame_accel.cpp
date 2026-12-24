@@ -325,8 +325,10 @@ __forceinline uint8_t EvalTechCanResearchInline(const uint8_t* country,
     const int32_t pcnt = *reinterpret_cast<const int32_t*>(tech + 0x104u);
     if (pcnt > 0) {
         const uint8_t* const* const parr = *reinterpret_cast<const uint8_t* const* const*>(tech + 0xF8u);
+        if (!parr) return g_orig_tech_can_research(country, tech);
         for (int32_t i = 0; i < pcnt; ++i) {
             const uint8_t* const elem  = parr[i];
+            if (!elem) continue;
             const uintptr_t      vt    = *reinterpret_cast<const uintptr_t*>(elem);
             const uintptr_t      vfn10 = *reinterpret_cast<const uintptr_t*>(vt + 0x10u);
             if (IsTechPrereqCanPotFn(vt, vfn10)) {

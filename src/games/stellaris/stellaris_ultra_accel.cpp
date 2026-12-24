@@ -319,6 +319,99 @@ __forceinline void MarkModFlagBit29(uint8_t* mod_def_db, int32_t mod_id) noexcep
     }
 }
 
+uint32_t g_n5_voff_ship_mod     = 0u;
+int32_t  g_n5_mod_id_a          = 0;
+int32_t  g_n5_mod_id_b          = 0;
+int32_t  g_n5_default_target_id = 0;
+
+bool DecodeTwoCmpSib4ModIds(uintptr_t start_va, size_t span, int32_t& out_a, int32_t& out_b) noexcept {
+    out_a = out_b = 0;
+    if (!start_va || span == 0u || span > 0x180u) return false;
+    uint8_t buf[0x180]{};
+    if (!eng::patch::SafeReadBytes(start_va, buf, span)) return false;
+    int32_t found[3]{};
+    int cnt = 0;
+    size_t pos = 0u;
+    while (pos < span) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + pos, span - pos);
+        if (ins.len == 0u || pos + ins.len > span) break;
+        const uint8_t* p = buf + pos;
+        const uint8_t op = p[ins.opcode_off];
+        if ((op == 0x81u || op == 0x83u) && ins.modrm_off > 0u && ins.modrm_off + 1u < ins.len) {
+            const uint8_t modrm = p[ins.modrm_off];
+            const uint8_t reg   = (modrm >> 3u) & 7u;
+            const uint8_t mod   = (modrm >> 6u) & 3u;
+            const uint8_t rm    = modrm & 7u;
+            if (reg == 7u && mod != 3u && rm == 4u) {
+                const uint8_t sib = p[ins.modrm_off + 1u];
+                if (((sib >> 6u) & 3u) == 2u) {
+                    int32_t imm = 0;
+                    if (op == 0x81u && ins.imm_size == 4u) {
+                        std::memcpy(&imm, p + ins.imm_off, 4u);
+                    } else if (op == 0x83u && ins.imm_size == 1u) {
+                        imm = static_cast<int32_t>(p[ins.imm_off]);
+                    }
+                    if (imm > 0 && imm < 0x4000) {
+                        if (cnt < 3) found[cnt] = imm;
+                        ++cnt;
+                    }
+                }
+            }
+        }
+        pos += ins.len;
+    }
+    if (cnt < 2) return false;
+    out_a = found[0];
+    out_b = found[1];
+    return out_a > 0 && out_b > 0 && out_a != out_b;
+}
+
+bool DecodeN5VCallOffset(uintptr_t start_va, uint32_t& out_voff) noexcept {
+    out_voff = 0u;
+    uint8_t buf[0x24]{};
+    if (!eng::patch::SafeReadBytes(start_va, buf, sizeof(buf))) return false;
+    size_t pos = 0u;
+    while (pos < 0x1Cu) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + pos, sizeof(buf) - pos);
+        if (ins.len == 0u || pos + ins.len > sizeof(buf)) break;
+        const uint8_t* p = buf + pos;
+        if (p[ins.opcode_off] == 0xFFu && ins.modrm_off > 0u && ins.disp_size > 0u) {
+            const uint8_t modrm = p[ins.modrm_off];
+            if (((modrm >> 3u) & 7u) == 2u) {
+                const int32_t v = ins.disp32;
+                if (v > 0 && (v & 7) == 0 && v < 0x400) {
+                    out_voff = static_cast<uint32_t>(v);
+                    return true;
+                }
+            }
+        }
+        pos += ins.len;
+    }
+    return false;
+}
+
+bool DecodeN5DefaultTargetModId(uintptr_t calc_fn, int32_t& out_id) noexcept {
+    out_id = 0;
+    uint8_t buf[0x90]{};
+    if (!eng::patch::SafeReadBytes(calc_fn, buf, sizeof(buf))) return false;
+    size_t pos = 0x44u;
+    while (pos < 0x80u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + pos, sizeof(buf) - pos);
+        if (ins.len == 0u || pos + ins.len > sizeof(buf)) break;
+        const uint8_t* p = buf + pos;
+        if (p[ins.opcode_off] == 0xBAu && ins.imm_size == 4u) {
+            int32_t imm = 0;
+            std::memcpy(&imm, p + ins.imm_off, 4u);
+            if (imm > 0 && imm < 0x4000) {
+                out_id = imm;
+                return true;
+            }
+        }
+        pos += ins.len;
+    }
+    return false;
+}
+
 void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
     if (!order || !fleet || *reinterpret_cast<const uint8_t*>(order + 0x5D0u) == 0u) {
         g_orig_fleet_order_prog(order, fleet);
@@ -340,7 +433,7 @@ void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
         : nullptr;
 
     bool has_target = false;
-    int32_t target_id = 0x25F;
+    int32_t target_id = g_n5_default_target_id;
     const uint8_t* target_obj = *reinterpret_cast<const uint8_t* const*>(order + 0x30u);
     if (target_obj) {
         has_target = true;
@@ -360,10 +453,16 @@ void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
     }
 
     const int32_t ship_cnt = *reinterpret_cast<const int32_t*>(fleet + 0x32Cu);
+    const int32_t id_a = g_n5_mod_id_a;
+    const int32_t id_b = g_n5_mod_id_b;
     int64_t m_11c = 0;
     int64_t m_11d = 0;
-    if (ship_cnt != 0) {
+    if (ship_cnt > 0) {
         const uint32_t* ship_handles = *reinterpret_cast<const uint32_t* const*>(fleet + 0x320u);
+        if (!ship_handles) {
+            g_orig_fleet_order_prog(order, fleet);
+            return;
+        }
         const uint8_t* lead_ship = LookupPoolObject(g_n5_ship_pool_slot, g_n5_null_ship_slot, ship_handles[0], 0x18u);
         if (!lead_ship) {
             g_orig_fleet_order_prog(order, fleet);
@@ -372,21 +471,25 @@ void __fastcall DetourFleetOrderProg(uint8_t* order, uint8_t* fleet) noexcept {
         using FnGetShipMod = const uint8_t*(__fastcall*)(const void*);
         const uint8_t* sub40 = lead_ship + 0x40u;
         const auto* vtbl = *reinterpret_cast<void* const* const*>(sub40);
-        const uint8_t* ship_mod = reinterpret_cast<FnGetShipMod>(vtbl[0x90u / 8u])(sub40);
-        m_11c = LookupModClamped(ship_mod, 0x11C, mod_def_db);
-        m_11d = LookupModClamped(ship_mod, 0x11D, mod_def_db);
-        MarkModFlagBit29(mod_def_db, 0x11C);
-        MarkModFlagBit29(mod_def_db, 0x11D);
+        if (!vtbl) {
+            g_orig_fleet_order_prog(order, fleet);
+            return;
+        }
+        const uint8_t* ship_mod = reinterpret_cast<FnGetShipMod>(vtbl[g_n5_voff_ship_mod / 8u])(sub40);
+        m_11c = LookupModClamped(ship_mod, id_a, mod_def_db);
+        m_11d = LookupModClamped(ship_mod, id_b, mod_def_db);
+        MarkModFlagBit29(mod_def_db, id_a);
+        MarkModFlagBit29(mod_def_db, id_b);
     } else {
-        m_11c = LookupModClamped(country_mod, 0x11C, mod_def_db);
-        m_11d = LookupModClamped(country_mod, 0x11D, mod_def_db);
+        m_11c = LookupModClamped(country_mod, id_a, mod_def_db);
+        m_11d = LookupModClamped(country_mod, id_b, mod_def_db);
     }
 
     int64_t m_target = 0;
     if (has_target) {
-        if (ship_cnt != 0 && target_id == 0x11C) {
+        if (ship_cnt > 0 && target_id == id_a) {
             m_target = m_11c;
-        } else if (ship_cnt != 0 && target_id == 0x11D) {
+        } else if (ship_cnt > 0 && target_id == id_b) {
             m_target = m_11d;
         } else {
             m_target = LookupModClamped(country_mod, target_id, mod_def_db);
@@ -467,10 +570,27 @@ void InstallN5(uintptr_t host_base) noexcept {
         const uintptr_t h_ns = FindPatternInSpan(h_sp, 0x80u, p3, m3, sizeof(p3));
         if (!h_ns || !DecodeRel32Target(h_ns, 7u, 3u, &g_n5_null_ship_slot)) return;
 
-        static constexpr uint8_t p4[] = {
+        uint32_t voff_ship_mod = 0u;
+        int32_t  id_a = 0, id_b = 0;
+        int32_t  calc_a = 0, calc_b = 0;
+        int32_t  def_target_id = 0;
+        if (!DecodeN5VCallOffset(h_ns + 11u, voff_ship_mod)) return;
+        if (!DecodeTwoCmpSib4ModIds(h_ns + 0x10u, 0x90u, id_a, id_b)) return;
+        if (!DecodeTwoCmpSib4ModIds(calc_fn + 0xE0u, 0x80u, calc_a, calc_b)) return;
+        if (id_a != calc_a || id_b != calc_b) return;
+        if (!DecodeN5DefaultTargetModId(calc_fn, def_target_id)) return;
+
+        g_n5_voff_ship_mod     = voff_ship_mod;
+        g_n5_mod_id_a          = id_a;
+        g_n5_mod_id_b          = id_b;
+        g_n5_default_target_id = def_target_id;
+
+        uint8_t p4[] = {
             0x48u, 0x8Bu, 0x05u, 0, 0, 0, 0,
-            0x8Bu, 0x88u, 0xE8u, 0xC3u, 0x00u, 0x00u
+            0x8Bu, 0x88u, 0, 0, 0, 0
         };
+        const uint32_t disp_a = static_cast<uint32_t>(id_a) * 0xB0u + 0xA8u;
+        std::memcpy(p4 + 9u, &disp_a, 4u);
         static constexpr uint8_t m4[] = { 1,1,1,0,0,0,0, 1,1,1,1,1,1 };
         const uintptr_t h_db = FindPatternInSpan(h_ns, 0x100u, p4, m4, sizeof(p4));
         if (!h_db || !DecodeRel32Target(h_db, 7u, 3u, &g_n5_mod_def_db_slot)) return;
@@ -5193,15 +5313,19 @@ const void* __fastcall DetourIntelGetLevel(const uint8_t* db, int64_t intel) noe
     const int32_t cnt = *reinterpret_cast<const int32_t*>(db + 0x64u);
     if (cnt > 0) {
         const uint8_t* const* arr = *reinterpret_cast<const uint8_t* const* const*>(db + 0x58u);
-        const int32_t lvl = static_cast<int32_t>(intel / 100000LL);
-        for (int32_t i = 0; i < cnt; ++i) {
-            const uint8_t* e = arr[i];
-            if (*reinterpret_cast<const int32_t*>(e + 0x94u) == 2) {
-                const int32_t* mm = *reinterpret_cast<const int32_t* const*>(e + 0x88u);
-                const int32_t lo = mm[0];
-                const int32_t hi = mm[1];
-                if (lo <= hi && lvl >= lo && lvl <= hi) {
-                    return e;
+        if (arr) {
+            const int32_t lvl = static_cast<int32_t>(intel / 100000LL);
+            for (int32_t i = 0; i < cnt; ++i) {
+                const uint8_t* e = arr[i];
+                if (!e) continue;
+                if (*reinterpret_cast<const int32_t*>(e + 0x94u) == 2) {
+                    const int32_t* mm = *reinterpret_cast<const int32_t* const*>(e + 0x88u);
+                    if (!mm) continue;
+                    const int32_t lo = mm[0];
+                    const int32_t hi = mm[1];
+                    if (lo <= hi && lvl >= lo && lvl <= hi) {
+                        return e;
+                    }
                 }
             }
         }
@@ -11781,7 +11905,7 @@ __forceinline uint8_t EvalBorderFieldPixelCore(const uint8_t* field,
     if (seg_cnt > 0) {
         const uint16_t* const seg_ids = *reinterpret_cast<const uint16_t* const*>(field + cell_off + 0x38u);
         const uint8_t* const  segs    = *reinterpret_cast<const uint8_t* const*>(field + 0xC038u);
-        for (int32_t k = 0; k < seg_cnt; ++k) {
+        for (int32_t k = 0; seg_ids && segs && pts && k < seg_cnt; ++k) {
             const uint8_t* const seg = segs + static_cast<size_t>(seg_ids[k]) * 16u;
             const size_t i0 = static_cast<size_t>(*reinterpret_cast<const uint16_t*>(seg + 0u));
             const size_t i1 = static_cast<size_t>(*reinterpret_cast<const uint16_t*>(seg + 2u));

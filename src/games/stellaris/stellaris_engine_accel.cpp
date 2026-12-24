@@ -898,7 +898,7 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
         const int32_t bp_cnt = *reinterpret_cast<const int32_t*>(sys + 0x67Cu);
         if (bp_cnt > 0) {
             const uint32_t* bp_ids = *reinterpret_cast<const uint32_t* const*>(sys + 0x670u);
-            for (int32_t bi = 0; bi < bp_cnt; ++bi) {
+            for (int32_t bi = 0; bp_ids && bi < bp_cnt; ++bi) {
                 const uint8_t* bp = ResolvePoolObj(g_bypass_pool_slot, g_null_bypass_slot, bp_ids[bi], 8u);
                 if (!bp) continue;
                 const uint8_t* btype = *reinterpret_cast<const uint8_t* const*>(bp + 0x50u);
@@ -911,6 +911,7 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
                         if (seen_cnt <= 0) continue;
                         const uint8_t* const* seen_arr = *reinterpret_cast<const uint8_t* const* const*>(
                             country + 0x38B0u + g_country_hi_delta);
+                        if (!seen_arr) continue;
                         bool found_bt = false;
                         for (int32_t k = 0; k < seen_cnt; ++k) {
                             if (seen_arr[k] == btype) { found_bt = true; break; }
@@ -947,7 +948,7 @@ void __fastcall DetourExpandSensorBFS(const uint8_t* country, uint8_t* state, ui
                 const int32_t conn_cnt = *reinterpret_cast<const int32_t*>(bp + 0x4Cu);
                 if (conn_cnt > 0) {
                     const uint32_t* conn_ids = *reinterpret_cast<const uint32_t* const*>(bp + 0x40u);
-                    for (int32_t ci = 0; ci < conn_cnt; ++ci) {
+                    for (int32_t ci = 0; conn_ids && ci < conn_cnt; ++ci) {
                         const uint8_t* dst_bp = ResolvePoolObj(
                             g_bypass_pool_slot, g_null_bypass_slot, conn_ids[ci], 8u);
                         if (!dst_bp) continue;
@@ -993,7 +994,7 @@ uint8_t __fastcall DetourTechCanResearch(const uint8_t* tech, const uint8_t* cou
     const int32_t guar_cnt = *reinterpret_cast<const int32_t*>(country + 0x1B74u);
     if (guar_cnt > 0) {
         const uint8_t* const* guar_arr = *reinterpret_cast<const uint8_t* const* const*>(country + 0x1B68u);
-        for (int32_t i = 0; i < guar_cnt; ++i) {
+        for (int32_t i = 0; guar_arr && i < guar_cnt; ++i) {
             if (guar_arr[i] == tech) {
                 return g_fn_tech_check_pot(tech, country);
             }
@@ -2973,7 +2974,7 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
         const int32_t bp_cnt = *reinterpret_cast<const int32_t*>(sys + 0x67Cu);
         if (bp_cnt > 0) {
             const uint32_t* bp_ids = *reinterpret_cast<const uint32_t* const*>(sys + 0x670u);
-            for (int32_t bi = 0; bi < bp_cnt; ++bi) {
+            for (int32_t bi = 0; bp_ids && bi < bp_cnt; ++bi) {
                 const uint8_t* bp = ResolvePoolObj(g_bypass_pool_slot, g_null_bypass_slot, bp_ids[bi], 8u);
                 if (!bp) continue;
                 const uint8_t* btype = *reinterpret_cast<const uint8_t* const*>(bp + 0x50u);
@@ -2986,6 +2987,7 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
                         if (seen_cnt <= 0) continue;
                         const uint8_t* const* seen_arr = *reinterpret_cast<const uint8_t* const* const*>(
                             country + 0x38B0u + g_country_hi_delta);
+                        if (!seen_arr) continue;
                         bool found_bt = false;
                         for (int32_t k = 0; k < seen_cnt; ++k) {
                             if (seen_arr[k] == btype) { found_bt = true; break; }
@@ -3022,7 +3024,7 @@ void __fastcall DetourExpandSensorBFS2(const uint8_t* country,
                 const int32_t conn_cnt = *reinterpret_cast<const int32_t*>(bp + 0x4Cu);
                 if (conn_cnt > 0) {
                     const uint32_t* conn_ids = *reinterpret_cast<const uint32_t* const*>(bp + 0x40u);
-                    for (int32_t ci = 0; ci < conn_cnt; ++ci) {
+                    for (int32_t ci = 0; conn_ids && ci < conn_cnt; ++ci) {
                         const uint8_t* dst_bp = ResolvePoolObj(
                             g_bypass_pool_slot, g_null_bypass_slot, conn_ids[ci], 8u);
                         if (!dst_bp) continue;

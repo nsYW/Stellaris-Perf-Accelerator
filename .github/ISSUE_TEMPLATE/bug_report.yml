@@ -1,0 +1,82 @@
+name: "🐛 Bug 反馈 / Bug Report"
+description: "反馈崩溃、存读档/联机异常、数值/UI 异常或与其他 DLL 插件冲突 / Report crashes, save/load or MP issues, gameplay/UI anomalies, or DLL conflicts"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为便于我们快速定位问题（区分插件本身、原版引擎还是其他二进制插件冲突），请尽量完整填写以下信息，并附上 **日志（`plugins/stellaris_perf_accel.log`、`plugins/health.json`）、崩溃分诊/转储（`plugins/dumps/*.triage.txt`、`*.dmp` 或 `crashes/*/exception.txt`）与复现存档**。
+        Thank you for reporting! Please attach **`plugins/stellaris_perf_accel.log`**, **`plugins/health.json`**, any **`plugins/dumps/*.triage.txt` / `.dmp` / `exception.txt`**, and a reproduction `.sav` (zipped).
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "问题类型 / Issue Category"
+      options:
+        - "游戏崩溃 / 闪退 (Crash / CTD)"
+        - "存读档或联机传输异常 (Save / Load / MP Transfer Issue)"
+        - "画面、帧率或着色器异常 (Rendering / FPS / Shader Issue)"
+        - "数值、逻辑、AI 或 UI 异常 (Gameplay / Numerical / AI / UI Anomaly)"
+        - "与其他 DLL / 二进制补丁冲突 (Conflict with Another DLL / Binary Patch)"
+        - "插件未生效 / 性能退化 (Not Activating / Performance Regression)"
+        - "其他 (Other)"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: "插件版本 / Plugin Version"
+      placeholder: "v1.1.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stellaris_platform
+    attributes:
+      label: "Stellaris 版本与运行平台 / Stellaris Version & Platform"
+      options:
+        - "Steam 4.x x64 (Windows)"
+        - "GOG / Microsoft Store / 其他正版 (Windows)"
+        - "Linux / Steam Deck (Proton / Wine)"
+        - "其他版本（请在下方注明） / Other version"
+    validations:
+      required: true
+
+  - type: textarea
+    id: active_mods
+    attributes:
+      label: "启用的 Mod 与存档类型 / Active Mods & Save Type"
+      placeholder: |
+        - Mod 列表 / Mods: Vanilla / Gigastructural Engineering / ACOT / 游牧宇宙 / 汉化 ...
+        - 模式 / Mode: 单人普通 / 铁人 / 多人联机 (Normal / Ironman / Multiplayer)
+    validations:
+      required: true
+
+  - type: textarea
+    id: binary_plugins
+    attributes:
+      label: "其他二进制 / 内存修改插件 / Other Binary Plugins"
+      placeholder: "无 / None（或列出 version.dll/d3d11.dll/ReShade/汉化DLL 及链接）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题描述与复现步骤 / Problem Description & Steps to Reproduce"
+      placeholder: |
+        1. 现象 / What happened:
+        2. 复现步骤 / Steps to reproduce:
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ab_checks
+    attributes:
+      label: "最小 A/B 排查（强烈建议）/ Minimal A/B Verification"
+      options:
+        - label: "已测 `enabled = 0` 确认**仅在开启插件时**复现 / Confirmed issue ONLY reproduces with `enabled = 1`"
+        - label: "已附上 `plugins/stellaris_perf_accel.log` 与 `plugins/health.json`（及 `plugins/dumps/*.triage.txt` 如有） / Attached logs, `health.json`, and crash triage if present"
+        - label: "若使用全屏优化兼容性设置导致插件未加载，已确认取消勾选 `stellaris.exe` 属性中的“禁用全屏优化” / Verified 'Disable fullscreen optimizations' is unchecked if plugin didn't load"

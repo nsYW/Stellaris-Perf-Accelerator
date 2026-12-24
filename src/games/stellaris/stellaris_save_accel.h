@@ -4,8 +4,9 @@
 namespace stellaris_save {
 
 struct SaveAccelConfig {
-    bool async_save_spool     = true;
-    bool skip_set_buffer_hook = false;
+    bool   async_save_spool     = true;
+    bool   skip_set_buffer_hook = false;
+    bool (*is_mp_active_fn)() noexcept = nullptr;
 };
 
 struct SaveAccelStats {

@@ -1306,7 +1306,8 @@ bool ResolveStellarisSigs(uintptr_t host_base,
                           bool use_disk_cache,
                           const wchar_t* cache_dir_w,
                           ResolvedSigs& out_sigs,
-                          uint8_t body_contract_mode = 1u);
+                          uint8_t body_contract_mode = 1u,
+                          bool allow_parallel_live = false);
 
 bool ResolveStellarisSigsFromBuffer(const uint8_t* image_buf,
                                     size_t image_size,

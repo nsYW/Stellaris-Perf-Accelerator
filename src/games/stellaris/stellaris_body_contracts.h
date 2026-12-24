@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 
+// Auto-generated Normalized Body & Struct-Displacement Contracts for Stellaris.
+// Source PE: ts=0x6B12A621 img=0x3A68000
+// Refresh after any Stellaris game update via:
+//   test_stellaris_offline.exe --dump-contracts <path/to/stellaris.exe> <out_header.h>
+// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define STELLARIS_BODY_CONTRACT_SLOTS(X) \
     X("daily_update", rva_daily_update, near_daily_update, 0x35950FBA08348922ULL, 0x56ECEBFBDA1A3295ULL, 0xE1597E12F9A6EAB5ULL, 0x0000000000000000ULL) \
     X("task_wait", rva_task_wait, near_task_wait, 0x18203444291BBE80ULL, 0x01A26117BDF1C933ULL, 0xD089FA46851B8A2FULL, 0x0000000000000000ULL) \
@@ -360,4 +365,11 @@
     X("find_sys_fleet_act_fn", rva_find_sys_fleet_act_fn, near_find_sys_fleet_act_fn, 0x4F043F7692661884ULL, 0xD0A061C27CD6ABF5ULL, 0x49F257F51DADE8A7ULL, 0x0000000000000000ULL) \
     X("remove_all_districts_fn", rva_remove_all_districts_fn, near_remove_all_districts_fn, 0x399276083819A3F5ULL, 0xA1B7631373F8AA7BULL, 0x89C64C6743A5B5E5ULL, 0x0000000000000000ULL) \
     X("varval_dtor", rva_varval_dtor, near_varval_dtor, 0x6BB1617E6ECBC023ULL, 0xA1B3B85042B49991ULL, 0x1CA3388ECB143171ULL, 0x0000000000000000ULL) \
-    X("clear_deferred_varval_mod_links", rva_clear_deferred_varval_mod_links, near_clear_deferred_varval_mod_links, 0x4DEFA5C50652E656ULL, 0x836C66A920ABD732ULL, 0x926CC490C7251F61ULL, 0x0000000000000000ULL)
+    X("clear_deferred_varval_mod_links", rva_clear_deferred_varval_mod_links, near_clear_deferred_varval_mod_links, 0x4DEFA5C50652E656ULL, 0x836C66A920ABD732ULL, 0x926CC490C7251F61ULL, 0x0000000000000000ULL) \
+    X("swapchain_present", rva_swapchain_present, near_swapchain_present, 0x7237AFEEDB5183F5ULL, 0x0000000000000000ULL, 0xF50CC65DF1F6DC6FULL, 0x0000000000000000ULL) \
+    X("physfs_open_read", rva_physfs_open_read, near_physfs_open_read, 0x97D49CF50D85483DULL, 0x0000000000000000ULL, 0x6F357C2D499BBD7FULL, 0x0000000000000000ULL) \
+    X("physfs_platform_stat", rva_physfs_platform_stat, near_physfs_platform_stat, 0x7F1CEB4ABAB00488ULL, 0x0000000000000000ULL, 0xE7939431EDC533FDULL, 0x0000000000000000ULL) \
+    X("static_mod_find_by_name", rva_static_mod_find_by_name, near_static_mod_find_name, 0x0C1F90BFA55651C1ULL, 0x0000000000000000ULL, 0xADE095E76F2957F1ULL, 0x0000000000000000ULL) \
+    X("strip_cr_fn", rva_strip_cr_fn, near_strip_cr_fn, 0x28C5E3376C0E354BULL, 0x0000000000000000ULL, 0x1FEB8836153DFA3FULL, 0x0000000000000000ULL) \
+    X("steam_upd_fn", rva_steam_upd_fn, near_steam_upd_fn, 0x8E81F740A821E50EULL, 0x0000000000000000ULL, 0xF30538773100F401ULL, 0x0000000000000000ULL) \
+    X("steam_cloud_upd_fn", rva_steam_cloud_upd_fn, near_steam_cloud_upd_fn, 0xEDC108DC7B482A45ULL, 0x0000000000000000ULL, 0xA4F163B064657CF3ULL, 0x0000000000000000ULL)

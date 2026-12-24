@@ -9409,11 +9409,15 @@ bool ResolveStellarisSigs(uintptr_t host_base,
                           bool use_disk_cache,
                           const wchar_t* cache_dir_w,
                           ResolvedSigs& out_sigs,
-                          uint8_t body_contract_mode) {
+                          uint8_t body_contract_mode,
+                          bool allow_parallel_live) {
     out_sigs = ResolvedSigs{};
     sig_engine::PeView pe{};
     if (!pe.InitFromMappedImage(host_base, true)) {
         return false;
+    }
+    if (allow_parallel_live) {
+        pe.allow_parallel = true;
     }
     return ResolveOnPeViewWithCache(pe, use_disk_cache, cache_dir_w, out_sigs, body_contract_mode, true);
 }

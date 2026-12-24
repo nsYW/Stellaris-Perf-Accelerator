@@ -3,64 +3,29 @@
 Stellaris-Perf-Accelerator Release Packager & Integrity Gate.
 
 Verifies:
-  1. release/version.dll is Stellaris-only (UTF-16LE whitelist contains 'stellaris.exe'
+  1. Built version.dll is Stellaris-only (UTF-16LE whitelist contains 'stellaris.exe'
      and does NOT contain 'hoi4.exe' or 'eu4.exe').
   2. config/stellaris_perf_accel.ini has NO UTF-8 BOM.
-  3. Copies src/build/stellaris_perf_accel.dll and config/stellaris_perf_accel.ini to release/,
-     generates release/安装方法.txt, and creates release/Stellaris-Perf-Accelerator-win64.zip.
-  4. Asserts exact SHA-256 parity across build/, release/, and inside the zip archive.
+  3. Stages artifacts into --out-dir (default: src/build/dist, NEVER creating release/ inside repo),
+     reads config/安装方法.txt (synced with stellaris_version.h), and builds
+     Stellaris-Perf-Accelerator-win64.zip + SHA256SUMS.txt.
+  4. Asserts exact SHA-256 parity across build/, staged files, and inside the zip archive.
 """
 
 import argparse
 import hashlib
 import json
 import pathlib
+import re
 import shutil
 import sys
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BUILD_DLL = ROOT / "src" / "build" / "stellaris_perf_accel.dll"
+BUILD_DIR = ROOT / "src" / "build"
 CONFIG_INI = ROOT / "config" / "stellaris_perf_accel.ini"
-RELEASE_DIR = ROOT / "release"
-VERSION_DLL = RELEASE_DIR / "version.dll"
-RELEASE_DLL = RELEASE_DIR / "stellaris_perf_accel.dll"
-RELEASE_INI = RELEASE_DIR / "stellaris_perf_accel.ini"
-RELEASE_OVERRIDES = RELEASE_DIR / "stellaris_overrides.json"
-INSTALL_TXT = RELEASE_DIR / "安装方法.txt"
-ZIP_PATH = RELEASE_DIR / "Stellaris-Perf-Accelerator-win64.zip"
-
-INSTALL_GUIDE = """============================================================
-  Stellaris-Perf-Accelerator v1.1.1 安装与使用说明
-============================================================
-
-【一、安装步骤】
-1. 找到您的 Stellaris（群星）游戏根目录（即包含 stellaris.exe 的文件夹）。
-   例如：E:\\SteamLibrary\\steamapps\\common\\Stellaris\\
-2. 将压缩包内的全部文件直接解压到游戏根目录，解压后应满足以下路径：
-   - <游戏根目录>\\version.dll
-   - <游戏根目录>\\plugins\\stellaris_perf_accel.dll
-   - <游戏根目录>\\plugins\\stellaris_perf_accel.ini
-3. 正常启动游戏即可自动加载加速补丁。
-
-【二、如何确认生效】
-启动游戏并进入主菜单或读档后，打开：
-   <游戏根目录>\\plugins\\stellaris_perf_accel.log
-若看到各模块 [OK] 日志以及游戏运行后的 [BENCH] 每日/每月耗时统计，即表示已成功生效。
-
-【三、配置调整】
-可使用记事本（保存为 UTF-8 无 BOM 编码）编辑：
-   <游戏根目录>\\plugins\\stellaris_perf_accel.ini
-任意模块均可设为 0 单独关闭。
-注：physfs_freeze_config 保持为 0，以确保读写 .sav 存档时挂载正常。
-
-【四、卸载方法】
-关闭游戏后，删除以下文件即可完全还原：
-   - <游戏根目录>\\version.dll
-   - <游戏根目录>\\plugins\\stellaris_perf_accel.dll
-   - <游戏根目录>\\plugins\\stellaris_perf_accel.ini
-   - <游戏根目录>\\plugins\\stellaris_perf_accel.log
-"""
+CONFIG_INSTALL_TXT = ROOT / "config" / "安装方法.txt"
+VERSION_HEADER = ROOT / "src" / "games" / "stellaris" / "stellaris_version.h"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -69,6 +34,14 @@ def sha256_bytes(data: bytes) -> str:
 
 def sha256_file(path: pathlib.Path) -> str:
     return sha256_bytes(path.read_bytes())
+
+
+def read_version_str() -> str:
+    if VERSION_HEADER.is_file():
+        m = re.search(r'STELLARIS_PERF_VERSION_STR\s+"([^"]+)"', VERSION_HEADER.read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            return m.group(1)
+    return "0.0.0"
 
 
 def assert_version_dll_whitelist(path: pathlib.Path) -> None:
@@ -111,46 +84,74 @@ def _has_active_overrides(path: pathlib.Path) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package Stellaris-Perf-Accelerator release archive.")
     parser.add_argument("--dll", type=pathlib.Path, default=None, help="Path to built stellaris_perf_accel.dll")
+    parser.add_argument("--version-dll", type=pathlib.Path, default=None, help="Path to built version.dll")
+    parser.add_argument("--out-dir", type=pathlib.Path, default=BUILD_DIR / "dist", help="Staging output directory")
+    parser.add_argument("--overrides", type=pathlib.Path, default=None, help="Optional active stellaris_overrides.json")
     args = parser.parse_args()
 
-    build_dll = args.dll.resolve() if args.dll is not None else BUILD_DLL
+    build_dll = args.dll.resolve() if args.dll is not None else (BUILD_DIR / "stellaris_perf_accel.dll")
     if not build_dll.is_file():
-        alt_dll = ROOT / "src" / "build" / "Release" / "stellaris_perf_accel.dll"
+        alt_dll = BUILD_DIR / "Release" / "stellaris_perf_accel.dll"
         if args.dll is None and alt_dll.is_file():
             build_dll = alt_dll
         else:
             print(f"[FAIL] Build output missing: {build_dll}", file=sys.stderr)
             return 1
+
+    ver_dll = args.version_dll.resolve() if args.version_dll is not None else (BUILD_DIR / "version.dll")
+    if not ver_dll.is_file():
+        alt_ver = BUILD_DIR / "Release" / "version.dll"
+        if args.version_dll is None and alt_ver.is_file():
+            ver_dll = alt_ver
+        else:
+            print(f"[FAIL] Built version.dll missing: {ver_dll}", file=sys.stderr)
+            return 1
+
     if not CONFIG_INI.is_file():
         print(f"[FAIL] Config INI missing: {CONFIG_INI}", file=sys.stderr)
         return 1
 
-    RELEASE_DIR.mkdir(parents=True, exist_ok=True)
-    assert_version_dll_whitelist(VERSION_DLL)
+    ver_str = read_version_str()
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    assert_version_dll_whitelist(ver_dll)
     assert_ini_no_bom(CONFIG_INI)
 
-    shutil.copy2(build_dll, RELEASE_DLL)
-    shutil.copy2(CONFIG_INI, RELEASE_INI)
-    INSTALL_TXT.write_text(INSTALL_GUIDE, encoding="utf-8", newline="\r\n")
+    staged_ver = out_dir / "version.dll"
+    staged_dll = out_dir / "stellaris_perf_accel.dll"
+    staged_ini = out_dir / "stellaris_perf_accel.ini"
+    staged_txt = out_dir / "安装方法.txt"
+    zip_path = out_dir / "Stellaris-Perf-Accelerator-win64.zip"
 
-    include_overrides = _has_active_overrides(RELEASE_OVERRIDES)
+    shutil.copy2(ver_dll, staged_ver)
+    shutil.copy2(build_dll, staged_dll)
+    shutil.copy2(CONFIG_INI, staged_ini)
+    if CONFIG_INSTALL_TXT.is_file():
+        txt = CONFIG_INSTALL_TXT.read_text(encoding="utf-8-sig")
+        txt = re.sub(r"v\d+\.\d+\.\d+", f"v{ver_str}", txt)
+        staged_txt.write_text(txt, encoding="utf-8", newline="\r\n")
+    else:
+        staged_txt.write_text(f"Stellaris-Perf-Accelerator v{ver_str}\r\n", encoding="utf-8")
 
-    with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        zf.write(VERSION_DLL, arcname="version.dll")
-        zf.write(RELEASE_DLL, arcname="plugins/stellaris_perf_accel.dll")
-        zf.write(RELEASE_INI, arcname="plugins/stellaris_perf_accel.ini")
+    overrides_path = args.overrides.resolve() if args.overrides else (out_dir / "stellaris_overrides.json")
+    include_overrides = _has_active_overrides(overrides_path)
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.write(staged_ver, arcname="version.dll")
+        zf.write(staged_dll, arcname="plugins/stellaris_perf_accel.dll")
+        zf.write(staged_ini, arcname="plugins/stellaris_perf_accel.ini")
         if include_overrides:
-            zf.write(RELEASE_OVERRIDES, arcname="plugins/stellaris_overrides.json")
-        zf.write(INSTALL_TXT, arcname="安装方法.txt")
+            zf.write(overrides_path, arcname="plugins/stellaris_overrides.json")
+        zf.write(staged_txt, arcname="安装方法.txt")
 
-    # SHA-256 consistency assertions across build/, release/, and zip!
     h_build_dll = sha256_file(build_dll)
-    h_rel_dll = sha256_file(RELEASE_DLL)
+    h_rel_dll = sha256_file(staged_dll)
     h_cfg_ini = sha256_file(CONFIG_INI)
-    h_rel_ini = sha256_file(RELEASE_INI)
-    h_ver_dll = sha256_file(VERSION_DLL)
+    h_rel_ini = sha256_file(staged_ini)
+    h_ver_dll = sha256_file(staged_ver)
+    h_zip = sha256_file(zip_path)
 
-    with zipfile.ZipFile(ZIP_PATH, "r") as zf:
+    with zipfile.ZipFile(zip_path, "r") as zf:
         h_zip_ver = sha256_bytes(zf.read("version.dll"))
         h_zip_dll = sha256_bytes(zf.read("plugins/stellaris_perf_accel.dll"))
         h_zip_ini = sha256_bytes(zf.read("plugins/stellaris_perf_accel.ini"))
@@ -160,14 +161,23 @@ def main() -> int:
     assert h_cfg_ini == h_rel_ini == h_zip_ini, "SHA-256 mismatch on stellaris_perf_accel.ini!"
     assert h_ver_dll == h_zip_ver, "SHA-256 mismatch on version.dll!"
     if include_overrides:
-        h_rel_ov = sha256_file(RELEASE_OVERRIDES)
+        h_rel_ov = sha256_file(overrides_path)
         assert h_rel_ov == h_zip_ov, "SHA-256 mismatch on stellaris_overrides.json!"
-        print(f"[PASS] SHA-256 stellaris_overrides.json : {h_rel_ov} ({RELEASE_OVERRIDES.stat().st_size:,} B)")
 
-    print(f"[PASS] SHA-256 stellaris_perf_accel.dll : {h_rel_dll} ({RELEASE_DLL.stat().st_size:,} B)")
-    print(f"[PASS] SHA-256 version.dll              : {h_ver_dll} ({VERSION_DLL.stat().st_size:,} B)")
-    print(f"[PASS] SHA-256 stellaris_perf_accel.ini : {h_rel_ini} ({RELEASE_INI.stat().st_size:,} B)")
-    print(f"[PASS] Packaged archive                 : {ZIP_PATH} ({ZIP_PATH.stat().st_size:,} B)")
+    sums = out_dir / "SHA256SUMS.txt"
+    sums.write_text(
+        f"{h_zip.lower()}  Stellaris-Perf-Accelerator-win64.zip\n"
+        f"{h_ver_dll.lower()}  version.dll\n"
+        f"{h_rel_dll.lower()}  plugins/stellaris_perf_accel.dll\n"
+        f"{h_rel_ini.lower()}  plugins/stellaris_perf_accel.ini\n",
+        encoding="utf-8",
+    )
+
+    print(f"[PASS] Version                          : v{ver_str}")
+    print(f"[PASS] SHA-256 stellaris_perf_accel.dll : {h_rel_dll} ({staged_dll.stat().st_size:,} B)")
+    print(f"[PASS] SHA-256 version.dll              : {h_ver_dll} ({staged_ver.stat().st_size:,} B)")
+    print(f"[PASS] SHA-256 stellaris_perf_accel.ini : {h_rel_ini} ({staged_ini.stat().st_size:,} B)")
+    print(f"[PASS] Packaged archive                 : {zip_path} ({zip_path.stat().st_size:,} B)")
     return 0
 
 

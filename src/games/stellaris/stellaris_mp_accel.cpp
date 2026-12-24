@@ -55,10 +55,15 @@ FnPostCommand       g_fn_post_cmd     = nullptr;
 ckit::mp::TransferWindowManager g_mgr{};
 ckit::mp::MpTransferPolicy      g_policy{};
 std::atomic<uint8_t>            g_transport_kind{static_cast<uint8_t>(ckit::mp::TransportKind::Unknown)};
+std::atomic<uint64_t>           g_last_mp_activity_ms{0ULL};
 bool                            g_steam_present = false;
 bool                            g_active        = false;
 double                          g_qpc_to_sec    = 0.0;
 uint32_t                        g_log_ch        = eng::log::kInvalidChannel;
+
+inline void MarkMpActivity() noexcept {
+    g_last_mp_activity_ms.store(GetTickCount64(), std::memory_order_relaxed);
+}
 
 thread_local bool t_send_backpressure = false;
 
@@ -241,6 +246,7 @@ void* __fastcall DetourLargeFileDtor(void* self, uint32_t flags) {
 }
 
 void __fastcall DetourLargeFileStart(void* self, void* data_arr, uint8_t flush_session) {
+    MarkMpActivity();
     int32_t total_bytes = 0;
     if (self && SafeReadDataArrSize(data_arr, total_bytes) && total_bytes > 0) {
         auto tk = static_cast<ckit::mp::TransportKind>(g_transport_kind.load(std::memory_order_relaxed));
@@ -269,6 +275,7 @@ void __fastcall DetourLargeFileStart(void* self, void* data_arr, uint8_t flush_s
 }
 
 void __fastcall DetourLargeFileSendNext(void* self, int32_t acked_chunk) {
+    MarkMpActivity();
     const ckit::mp::PumpPlan plan = g_mgr.OnAckReceived(reinterpret_cast<uintptr_t>(self), acked_chunk, NowSec());
     if (!plan.handled) {
         g_orig_send_next(self, acked_chunk);
@@ -294,11 +301,13 @@ void __fastcall DetourLargeFileUpdate(void* self) {
 }
 
 void __fastcall DetourLargeFileReceive(void* self, void* chunk_arr, int32_t chunk_idx) {
+    MarkMpActivity();
     g_mgr.NotifyChunkReceived(NowSec());
     g_orig_receive(self, chunk_arr, chunk_idx);
 }
 
 uint8_t __fastcall DetourSteamSendPacket(void* self, void* peer, const void* data, int32_t len, uint8_t channel) {
+    MarkMpActivity();
     g_transport_kind.store(static_cast<uint8_t>(ckit::mp::TransportKind::SteamP2P), std::memory_order_relaxed);
     const uint8_t ok = g_orig_steam_send(self, peer, data, len, channel);
     if (!ok) t_send_backpressure = true;
@@ -306,6 +315,7 @@ uint8_t __fastcall DetourSteamSendPacket(void* self, void* peer, const void* dat
 }
 
 uint8_t __fastcall DetourNakamaSend(void* self, const void* data, int32_t len, uint8_t bReliable, uint8_t bImmediateFlush) {
+    MarkMpActivity();
     g_transport_kind.store(static_cast<uint8_t>(ckit::mp::TransportKind::Nakama), std::memory_order_relaxed);
     if (bImmediateFlush == 0u && g_mgr.IsFlushBoostActive(NowSec())) {
         bImmediateFlush = 1u;
@@ -394,9 +404,9 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
     ckit::mp::MpTransferPolicy pol{};
     pol.wire_is_base64                 = false;
     pol.min_chunk_bytes                = 32u * 1024u;
-    pol.max_chunk_bytes                = 256u * 1024u;
-    pol.steam_chunk_bytes              = std::clamp(cfg.steam_chunk_kb, 32u, 256u) * 1024u;
-    pol.nakama_chunk_bytes             = std::clamp(cfg.nakama_chunk_kb, 32u, 256u) * 1024u;
+    pol.max_chunk_bytes                = 64u * 1024u;
+    pol.steam_chunk_bytes              = std::clamp(cfg.steam_chunk_kb, 32u, 64u) * 1024u;
+    pol.nakama_chunk_bytes             = std::clamp(cfg.nakama_chunk_kb, 32u, 64u) * 1024u;
     pol.steam_max_window               = std::clamp(cfg.steam_window, 1u, 16u);
     pol.nakama_max_window              = std::clamp(cfg.nakama_window, 1u, 32u);
     pol.steam_max_in_flight_wire_bytes = 640u * 1024u;
@@ -451,6 +461,13 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
                 ok_rx ? 1 : 0, ok_steam ? 1 : 0, ok_nakama ? 1 : 0);
     LogLine(buf);
     return g_active;
+}
+
+bool IsMpTransferRecentlyActive() noexcept {
+    const uint64_t last = g_last_mp_activity_ms.load(std::memory_order_relaxed);
+    if (last == 0ULL) return false;
+    const uint64_t now = GetTickCount64();
+    return (now >= last) && ((now - last) < 30000ULL);
 }
 
 void ShutdownMpAccel(bool process_terminating) noexcept {

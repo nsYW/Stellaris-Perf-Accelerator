@@ -909,6 +909,53 @@ __forceinline int64_t LookupModClampedSSE2(const uint8_t* mod, int32_t key, cons
     return stellaris_common::ClampMod1e5(val, mod_defs, key);
 }
 
+int32_t g_wep_mod_id_bit14 = 0;
+int32_t g_wep_mod_id_bit16 = 0;
+int32_t g_wep_mod_id_out8  = 0;
+
+bool DecodeCombatWepModIds(uintptr_t fn_addr, int32_t& out_b14, int32_t& out_b16, int32_t& out_o8) noexcept {
+    out_b14 = out_b16 = out_o8 = 0;
+    if (!fn_addr) return false;
+    uint8_t buf[0x240]{};
+    if (!perf_hook::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
+    int32_t ids[4]{};
+    int cnt = 0;
+    size_t pos = 0x160u;
+    while (pos < 0x220u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + pos, 0x240u - pos);
+        if (ins.len == 0u || pos + ins.len > 0x240u) break;
+        const uint8_t* p = buf + pos;
+        const uint8_t op = p[ins.opcode_off];
+        if ((op == 0x81u || op == 0x83u) && ins.modrm_off > 0u && ins.modrm_off + 1u < ins.len) {
+            const uint8_t modrm = p[ins.modrm_off];
+            const uint8_t reg   = (modrm >> 3u) & 7u;
+            const uint8_t mod   = (modrm >> 6u) & 3u;
+            const uint8_t rm    = modrm & 7u;
+            if (reg == 7u && mod != 3u && rm == 4u) {
+                const uint8_t sib = p[ins.modrm_off + 1u];
+                if (((sib >> 6u) & 3u) == 2u) {
+                    int32_t imm = 0;
+                    if (op == 0x81u && ins.imm_size == 4u) {
+                        std::memcpy(&imm, p + ins.imm_off, 4u);
+                    } else if (op == 0x83u && ins.imm_size == 1u) {
+                        imm = static_cast<int32_t>(p[ins.imm_off]);
+                    }
+                    if (imm > 0 && imm < 0x4000) {
+                        if (cnt < 4) ids[cnt] = imm;
+                        ++cnt;
+                    }
+                }
+            }
+        }
+        pos += ins.len;
+    }
+    if (cnt != 3) return false;
+    out_b14 = ids[0];
+    out_b16 = ids[1];
+    out_o8  = ids[2];
+    return true;
+}
+
 int64_t* __fastcall DetourCalcCombatWepMods(int64_t* out, const uint8_t* ship_size, const uint8_t* mod) {
     out[0]  = 100000LL;
     out[1]  = 100000LL;
@@ -940,12 +987,12 @@ int64_t* __fastcall DetourCalcCombatWepMods(int64_t* out, const uint8_t* ship_si
 
         const uint64_t flags = *reinterpret_cast<const uint64_t*>(ship_size + 0x100u);
         if ((flags >> 14) & 1ULL) {
-            out[0] += LookupModClampedSSE2(mod, 0x214, mod_defs);
+            out[0] += LookupModClampedSSE2(mod, g_wep_mod_id_bit14, mod_defs);
         }
         if ((flags >> 16) & 1ULL) {
-            out[0] += LookupModClampedSSE2(mod, 0x218, mod_defs);
+            out[0] += LookupModClampedSSE2(mod, g_wep_mod_id_bit16, mod_defs);
         }
-        out[8] += LookupModClampedSSE2(mod, 0x21B, mod_defs);
+        out[8] += LookupModClampedSSE2(mod, g_wep_mod_id_out8, mod_defs);
     }
     return out;
 }
@@ -2032,7 +2079,9 @@ bool InitSimDeepAccel(uintptr_t host_base, const SimDeepAccelConfig& cfg) {
         g_mod_def_db_ptr_va = host_base + s.rva_mod_def_db_ptr;
         if (s.rva_shipsize_get_mod_val) {
             g_fn_shipsize_get_mod = reinterpret_cast<FnShipSizeGetModVal>(host_base + s.rva_shipsize_get_mod_val);
-            if (s.rva_calc_combat_wep_mods_fn && s.rva_wep_type_mod_tbl) {
+            if (s.rva_calc_combat_wep_mods_fn && s.rva_wep_type_mod_tbl &&
+                DecodeCombatWepModIds(host_base + s.rva_calc_combat_wep_mods_fn,
+                                      g_wep_mod_id_bit14, g_wep_mod_id_bit16, g_wep_mod_id_out8)) {
                 g_wep_type_mod_tbl_va = host_base + s.rva_wep_type_mod_tbl;
                 if (HookFn("STELLARIS_D7_CombatWepMods", host_base, s.rva_calc_combat_wep_mods_fn,
                            s.near_calc_combat_wep_mods_fn,

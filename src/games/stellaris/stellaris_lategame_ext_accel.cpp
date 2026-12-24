@@ -15,6 +15,7 @@
 #include "hook_util.h"
 #include "kswi_bitset.h"
 #include "seqlock_ring.h"
+#include "x64_len_dec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -366,7 +367,7 @@ struct L2SeqlockCache {
         }
     };
 
-    eng::algo::SeqlockRing<EpochKey, Val, static_cast<uint32_t>(kNumShards * 4u), 64u> ring;
+    eng::algo::SeqlockSet2Way<EpochKey, Val, static_cast<uint32_t>(kNumShards * 2u)> ring;
 
     bool TryLoad(uint64_t hash, uint64_t cur_epoch, const Key& k, Val& out) const noexcept {
         return ring.TryLookupIndexed(static_cast<uint32_t>(hash >> 8u), 1u, EpochKey{cur_epoch, k}, out);
@@ -3827,6 +3828,59 @@ void __fastcall DetourAddModScaled2(uint8_t* dst_mod, const uint8_t* src_mod, in
     stellaris_lategame::BumpCModMutGen(dst_mod);
 }
 
+int32_t g_calc_speed_id_a      = 0;
+int32_t g_calc_speed_id_b_if   = 0;
+int32_t g_calc_speed_id_b_else = 0;
+
+bool DecodeCalcSpeedModIds(uintptr_t fn_addr, int32_t& out_id_a, int32_t& out_id_b_if, int32_t& out_id_b_else) noexcept {
+    out_id_a = out_id_b_if = out_id_b_else = 0;
+    if (!fn_addr) return false;
+    uint8_t buf[0x160]{};
+    if (!eng::patch::SafeReadBytes(fn_addr, buf, sizeof(buf))) return false;
+    size_t pos = 0xC0u;
+    int32_t found_a = 0;
+    int32_t mov_imms[2]{};
+    int mov_cnt = 0;
+    while (pos < 0x140u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + pos, 0x160u - pos);
+        if (ins.len == 0u || pos + ins.len > 0x160u) break;
+        const uint8_t* p = buf + pos;
+        const uint8_t op = p[ins.opcode_off];
+        if (found_a == 0 && (op == 0x83u || op == 0x81u) && ins.modrm_off > 0u && ins.modrm_off + 1u < ins.len) {
+            const uint8_t modrm = p[ins.modrm_off];
+            const uint8_t reg   = (modrm >> 3u) & 7u;
+            const uint8_t mod   = (modrm >> 6u) & 3u;
+            const uint8_t rm    = modrm & 7u;
+            if (reg == 7u && mod != 3u && rm == 4u) {
+                const uint8_t sib = p[ins.modrm_off + 1u];
+                if (((sib >> 6u) & 3u) == 2u) {
+                    int32_t imm = 0;
+                    if (op == 0x83u && ins.imm_size == 1u) {
+                        imm = static_cast<int32_t>(p[ins.imm_off]);
+                    } else if (op == 0x81u && ins.imm_size == 4u) {
+                        std::memcpy(&imm, p + ins.imm_off, 4u);
+                    }
+                    if (imm > 0 && imm < 0x4000) found_a = imm;
+                }
+            }
+        } else if (found_a != 0) {
+            if (ins.is_direct_call_rel32) break;
+            if (op >= 0xB8u && op <= 0xBFu && ins.imm_size == 4u && mov_cnt < 2) {
+                int32_t imm = 0;
+                std::memcpy(&imm, p + ins.imm_off, 4u);
+                if (imm > 0 && imm < 0x4000) mov_imms[mov_cnt++] = imm;
+            }
+        }
+        pos += ins.len;
+    }
+    if (found_a <= 0 || mov_cnt != 2) return false;
+    if (found_a == mov_imms[0] || found_a == mov_imms[1] || mov_imms[0] == mov_imms[1]) return false;
+    out_id_a      = found_a;
+    out_id_b_else = mov_imms[0];
+    out_id_b_if   = mov_imms[1];
+    return true;
+}
+
 int64_t* __fastcall DetourCalcSpeed(const uint8_t* ship_size,
                                     int64_t* out_val,
                                     const uint8_t* modifier) noexcept {
@@ -3845,25 +3899,28 @@ int64_t* __fastcall DetourCalcSpeed(const uint8_t* ship_size,
             const int32_t* keys = *reinterpret_cast<const int32_t* const*>(modifier + 0x10u);
             const int64_t* vals = *reinterpret_cast<const int64_t* const*>(modifier + 0x38u);
             const uint8_t* db   = *reinterpret_cast<const uint8_t* const*>(g_mod_def_db_slot);
+            if (!keys || !vals) return g_orig_calc_speed(ship_size, out_val, modifier);
 
-            constexpr int32_t kIdA = 0x75;
-            const int32_t id_b = (*(ship_size + 0x33Au) != 0u || *(ship_size + 0x339u) != 0u) ? 0x7B : 0x7D;
+            const int32_t id_a = g_calc_speed_id_a;
+            const int32_t id_b = (*(ship_size + 0x33Au) != 0u || *(ship_size + 0x339u) != 0u)
+                                     ? g_calc_speed_id_b_if
+                                     : g_calc_speed_id_b_else;
 
-            const bool may_a = (count < 96) || stellaris_sim::JzmcMayContainKey(modifier, keys, count, kIdA);
+            const bool may_a = (count < 96) || stellaris_sim::JzmcMayContainKey(modifier, keys, count, id_a);
             const bool may_b = (count < 96) || stellaris_sim::JzmcMayContainKey(modifier, keys, count, id_b);
 
             int32_t idx_a = -1;
             int32_t idx_b = -1;
             if (may_a && may_b) {
-                stellaris_sim::FindDualInt32KeySimd(keys, count, kIdA, id_b, idx_a, idx_b);
+                stellaris_sim::FindDualInt32KeySimd(keys, count, id_a, id_b, idx_a, idx_b);
             } else if (may_a) {
-                idx_a = stellaris_sim::FindInt32KeySimd(keys, count, kIdA);
+                idx_a = stellaris_sim::FindInt32KeySimd(keys, count, id_a);
             } else if (may_b) {
                 idx_b = stellaris_sim::FindInt32KeySimd(keys, count, id_b);
             }
 
             if (idx_a >= 0) {
-                mult += ClampModBit5(db, kIdA, vals[static_cast<size_t>(idx_a) * 2u]);
+                mult += ClampModBit5(db, id_a, vals[static_cast<size_t>(idx_a) * 2u]);
             }
             if (idx_b >= 0) {
                 mult += ClampModBit5(db, id_b, vals[static_cast<size_t>(idx_b) * 2u]);
@@ -5567,7 +5624,9 @@ void InstallLateGameExtAccel(uintptr_t host_base, const LateGameExtConfig& cfg) 
                 ++installed;
             }
         }
-        if (g_calc_speed_scale_va && g_mod_def_db_slot) {
+        if (g_calc_speed_scale_va && g_mod_def_db_slot && s.rva_calc_speed_fn &&
+            DecodeCalcSpeedModIds(host_base + s.rva_calc_speed_fn,
+                                  g_calc_speed_id_a, g_calc_speed_id_b_if, g_calc_speed_id_b_else)) {
             if (InstallExtDetour("STELLARIS_R15_CalcSpeed", host_base,
                                  s.rva_calc_speed_fn, s.near_calc_speed_fn,
                                  &DetourCalcSpeed,
