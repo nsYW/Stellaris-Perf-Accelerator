@@ -149,36 +149,8 @@ bool HookFn(const char* name, uintptr_t host_base, uint32_t rva, uint8_t near_le
     return perf_hook::InstallNear5Detour(name, host_base + rva, near_len, detour, out_orig);
 }
 
-alignas(64) static constexpr char kDigitPairs[201] =
-    "0001020304050607080910111213141516171819"
-    "2021222324252627282930313233343536373839"
-    "4041424344454647484950515253545556575859"
-    "6061626364656667686970717273747576777879"
-    "8081828384858687888990919293949596979899";
-
-__forceinline size_t FormatU64Core(uint64_t v, char* dst) noexcept {
-    char tmp[24];
-    char* p = tmp + sizeof(tmp);
-    while (v >= 100ULL) {
-        const uint32_t rem = static_cast<uint32_t>(v % 100ULL);
-        v /= 100ULL;
-        p -= 2;
-        p[0] = kDigitPairs[rem * 2u];
-        p[1] = kDigitPairs[rem * 2u + 1u];
-    }
-    if (v >= 10ULL) {
-        const uint32_t rem = static_cast<uint32_t>(v);
-        p -= 2;
-        p[0] = kDigitPairs[rem * 2u];
-        p[1] = kDigitPairs[rem * 2u + 1u];
-    } else {
-        *--p = static_cast<char>('0' + v);
-    }
-    const size_t len = static_cast<size_t>((tmp + sizeof(tmp)) - p);
-    std::memcpy(dst, p, len);
-    dst[len] = '\0';
-    return len;
-}
+using eng::text::FormatU64Core;
+using eng::text::kDigitPairs;
 
 __forceinline void StreamWriteBytes(uint8_t* stream, const void* data, int32_t len) {
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(stream);
@@ -750,15 +722,9 @@ __forceinline bool GetKeywordTokenStr(int32_t tok_id, const char*& out_str, int3
 
 int32_t g_save_indent_cap = 8;
 
-__forceinline int32_t ClampSaveIndent(int32_t depth) noexcept {
-    if (depth <= 0) return 0;
-    const int32_t cap = g_save_indent_cap;
-    return (cap >= 0 && depth > cap) ? cap : depth;
-}
-
 void __fastcall DetourWriteIndent(uint8_t* writer) {
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) != 0u) return;
-    const int32_t depth = ClampSaveIndent(*reinterpret_cast<const int32_t*>(writer + 8u));
+    const int32_t depth = eng::text::ClampSaveIndent(*reinterpret_cast<const int32_t*>(writer + 8u), g_save_indent_cap);
     if (depth <= 0) return;
 
     const char* tab_s = nullptr;
@@ -768,15 +734,8 @@ void __fastcall DetourWriteIndent(uint8_t* writer) {
         return;
     }
     uint8_t* stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
-    if (tab_len == 1 && depth <= 64) {
-        char buf[64];
-        std::memset(buf, tab_s[0], static_cast<size_t>(depth));
-        StreamWriteBytes(stream, buf, depth);
-        return;
-    }
-    for (int32_t i = 0; i < depth; ++i) {
-        StreamWriteBytes(stream, tab_s, tab_len);
-    }
+    eng::text::WriteIndent(depth, tab_s, tab_len,
+        [stream](const char* data, int32_t n) { StreamWriteBytes(stream, data, n); });
 }
 
 void __fastcall DetourWriteKeywordTok(uint8_t* writer, int32_t tok_id) {
@@ -1027,79 +986,6 @@ void* __fastcall DetourReaderGetTokenCopy(const uint8_t* reader, void* out_tok, 
 
 }
 
-size_t FormatInt32Fast(int32_t v, char* dst) noexcept {
-    if (v < 0) {
-        *dst++ = '-';
-        const uint64_t uv = static_cast<uint64_t>(-static_cast<int64_t>(v));
-        return 1u + FormatU64Core(uv, dst);
-    }
-    return FormatU64Core(static_cast<uint64_t>(v), dst);
-}
-
-size_t FormatUInt32Fast(uint32_t v, char* dst) noexcept {
-    return FormatU64Core(static_cast<uint64_t>(v), dst);
-}
-
-size_t FormatInt64Fast(int64_t v, char* dst) noexcept {
-    if (v < 0) {
-        *dst++ = '-';
-        const uint64_t uv = 0ULL - static_cast<uint64_t>(v);
-        return 1u + FormatU64Core(uv, dst);
-    }
-    return FormatU64Core(static_cast<uint64_t>(v), dst);
-}
-
-size_t FormatUInt64Fast(uint64_t v, char* dst) noexcept {
-    return FormatU64Core(v, dst);
-}
-
-size_t FormatFixed1e5Fast(int64_t raw, char* dst) noexcept {
-    char* p = dst;
-    const bool neg = (raw < 0);
-    const uint64_t abs_raw = neg ? (0ULL - static_cast<uint64_t>(raw)) : static_cast<uint64_t>(raw);
-    const uint64_t ip = abs_raw / 100000ULL;
-    const uint32_t fr = static_cast<uint32_t>(abs_raw - ip * 100000ULL);
-    if (neg) *p++ = '-';
-    p += FormatU64Core(ip, p);
-    if (fr != 0u) {
-        *p++ = '.';
-        uint32_t f = fr;
-        char fbuf[5];
-        fbuf[4] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-        fbuf[3] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-        fbuf[2] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-        fbuf[1] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-        fbuf[0] = static_cast<char>('0' + f);
-        int flen = 5;
-        while (flen > 1 && fbuf[flen - 1] == '0') --flen;
-        std::memcpy(p, fbuf, static_cast<size_t>(flen));
-        p += flen;
-    }
-    *p = '\0';
-    return static_cast<size_t>(p - dst);
-}
-
-size_t FormatFixedQ15Fast(int64_t raw, char* dst) noexcept {
-    char* p = dst;
-    const bool neg = (raw < 0);
-    const int64_t a = neg ? -raw : raw;
-    const int64_t ip = a >> 15;
-    const int64_t fr = a - (ip << 15);
-    const uint32_t frac5 = static_cast<uint32_t>((static_cast<int64_t>(fr) * static_cast<int64_t>(0xC3500000ULL)) >> 30);
-    if (neg) *p++ = '-';
-    p += FormatInt64Fast(ip, p);
-    *p++ = '.';
-    uint32_t f = frac5;
-    p[4] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-    p[3] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-    p[2] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-    p[1] = static_cast<char>('0' + (f % 10u)); f /= 10u;
-    p[0] = static_cast<char>('0' + (f % 10u));
-    p += 5;
-    *p = '\0';
-    return static_cast<size_t>(p - dst);
-}
-
 int ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept {
     if (!s || !s[0]) return 0;
     const char* p = s;
@@ -1339,7 +1225,7 @@ void __fastcall DetourWriteKeyAndEquals(uint8_t* writer, int32_t tok_id) {
     uint8_t* const tt     = g_fn_get_toktable();
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) == 0u) {
         const int32_t raw_indent = *reinterpret_cast<const int32_t*>(writer + 8u);
-        const int32_t indent     = ClampSaveIndent(raw_indent);
+        const int32_t indent     = eng::text::ClampSaveIndent(raw_indent, g_save_indent_cap);
         const int32_t id_cnt     = *reinterpret_cast<const int32_t*>(tt + 0x7Cu);
         if (tok_id >= 0 && tok_id < id_cnt && raw_indent >= 0 && indent <= 64) {
             const uint8_t* const cstr = *reinterpret_cast<const uint8_t* const*>(tt + 0x70u) +
@@ -1350,10 +1236,8 @@ void __fastcall DetourWriteKeyAndEquals(uint8_t* writer, int32_t tok_id) {
                     ? *reinterpret_cast<const char* const*>(cstr + 0x10u)
                     : reinterpret_cast<const char*>(cstr + 0x10u);
                 char buf[512];
-                if (indent > 0) std::memset(buf, '\t', static_cast<size_t>(indent));
-                if (slen > 0u) std::memcpy(buf + indent, sptr, slen);
-                buf[indent + static_cast<int32_t>(slen)] = '=';
-                StreamWriteBytes(stream, buf, indent + static_cast<int32_t>(slen) + 1);
+                const int32_t len = eng::text::FormatIndentedKey(buf, indent, sptr, slen);
+                StreamWriteBytes(stream, buf, len);
                 return;
             }
         }
@@ -1410,14 +1294,8 @@ void __fastcall DetourWriteOpenBlock(uint8_t* writer) {
     }
     uint8_t* const stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) == 0u) {
-        const int32_t emit = ClampSaveIndent(depth);
-        if (emit <= 120) {
-            char buf[128];
-            buf[0] = '\n';
-            if (emit > 0) std::memset(buf + 1, '\t', static_cast<size_t>(emit));
-            buf[emit + 1] = '{';
-            buf[emit + 2] = '\n';
-            StreamWriteBytes(stream, buf, emit + 3);
+        if (eng::text::WriteBlock<true>(depth, g_save_indent_cap,
+                [stream](const char* data, int32_t n) { StreamWriteBytes(stream, data, n); })) {
             *depth_ptr = depth + 1;
             return;
         }
@@ -1438,15 +1316,8 @@ void __fastcall DetourWriteCloseBlock(uint8_t* writer) {
 
     uint8_t* const stream = *reinterpret_cast<uint8_t**>(writer + 0x10u);
     if (*reinterpret_cast<const uint8_t*>(writer + 0x18u) == 0u) {
-        const int32_t emit = ClampSaveIndent(depth);
-        if (emit <= 120) {
-            char buf[128];
-            if (emit > 0) std::memset(buf, '\t', static_cast<size_t>(emit));
-            buf[emit]     = '}';
-            buf[emit + 1] = '\n';
-            StreamWriteBytes(stream, buf, emit + 2);
-            return;
-        }
+        if (eng::text::WriteBlock<false>(depth, g_save_indent_cap,
+                [stream](const char* data, int32_t n) { StreamWriteBytes(stream, data, n); })) return;
     } else {
         const uint16_t tok = 4u;
         StreamWriteBytes(stream, &tok, 2);

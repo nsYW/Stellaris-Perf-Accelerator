@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "text_codec.h"
 
 namespace stellaris_io {
 
@@ -29,12 +30,12 @@ bool InitIoAccel(uintptr_t host_base, const IoAccelConfig& cfg);
 void NotifySessionReset() noexcept;
 IoAccelStats GetIoAccelStats() noexcept;
 
-size_t FormatInt32Fast(int32_t v, char* dst) noexcept;
-size_t FormatUInt32Fast(uint32_t v, char* dst) noexcept;
-size_t FormatInt64Fast(int64_t v, char* dst) noexcept;
-size_t FormatUInt64Fast(uint64_t v, char* dst) noexcept;
-size_t FormatFixed1e5Fast(int64_t raw, char* dst) noexcept;
-size_t FormatFixedQ15Fast(int64_t raw, char* dst) noexcept;
+using eng::text::FormatInt32Fast;
+using eng::text::FormatUInt32Fast;
+using eng::text::FormatInt64Fast;
+using eng::text::FormatUInt64Fast;
+using eng::text::FormatFixed1e5Fast;
+using eng::text::FormatFixedQ15Fast;
 int    ParseFixed1e5Fast(const char* s, int64_t* out_val) noexcept;
 int    ParseInt32Fast(const char* s, int32_t* out_val) noexcept;
 int    ParseUInt32Fast(const char* s, uint32_t* out_val) noexcept;

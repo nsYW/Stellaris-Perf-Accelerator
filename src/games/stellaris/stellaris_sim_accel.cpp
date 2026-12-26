@@ -18,6 +18,7 @@
 #include "hook_util.h"
 #include "jit_x64.h"
 #include "kswi_bitset.h"
+#include "simd_key_scan.h"
 #include "sorted_table_search.h"
 #include "virtual_arena.h"
 #include "waitpkg_wait.h"
@@ -6539,91 +6540,10 @@ uint8_t __fastcall DetourNorTrigEval(void* self, void* scope) {
     }
     return FastEvalNorDirectSlow(sb, scope, count, true);
 }
-
-__declspec(noinline) int32_t FindInt32KeySimdAvx2(const int32_t* keys, int32_t count, int32_t target) noexcept {
-    const __m256i vtarget = _mm256_set1_epi32(target);
-    int32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        const __m256i v0   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i));
-        const __m256i v1   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i + 8));
-        const __m256i c0   = _mm256_cmpeq_epi32(v0, vtarget);
-        const __m256i c1   = _mm256_cmpeq_epi32(v1, vtarget);
-        const __m256i both = _mm256_or_si256(c0, c1);
-        if (_mm256_movemask_ps(_mm256_castsi256_ps(both)) != 0) {
-            const int m0 = _mm256_movemask_ps(_mm256_castsi256_ps(c0));
-            if (m0 != 0) {
-                unsigned long bit = 0;
-                _BitScanForward(&bit, static_cast<unsigned long>(m0));
-                _mm256_zeroupper();
-                return i + static_cast<int32_t>(bit);
-            }
-            const int m1 = _mm256_movemask_ps(_mm256_castsi256_ps(c1));
-            unsigned long bit = 0;
-            _BitScanForward(&bit, static_cast<unsigned long>(m1));
-            _mm256_zeroupper();
-            return i + 8 + static_cast<int32_t>(bit);
-        }
-    }
-    for (; i + 8 <= count; i += 8) {
-        const __m256i v   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + i));
-        const __m256i cmp = _mm256_cmpeq_epi32(v, vtarget);
-        const int mask    = _mm256_movemask_ps(_mm256_castsi256_ps(cmp));
-        if (mask != 0) {
-            unsigned long bit = 0;
-            _BitScanForward(&bit, static_cast<unsigned long>(mask));
-            _mm256_zeroupper();
-            return i + static_cast<int32_t>(bit);
-        }
-    }
-    _mm256_zeroupper();
-    for (; i < count; ++i) {
-        if (keys[i] == target) return i;
-    }
-    return -1;
-}
-
 }
 
 int32_t FindInt32KeySimd(const int32_t* keys, int32_t count, int32_t target) noexcept {
-    if (!keys || count <= 0) return -1;
-    if (count >= 32 && g_sim_has_avx2) {
-        return FindInt32KeySimdAvx2(keys, count, target);
-    }
-    const __m128i vtarget = _mm_set1_epi32(target);
-    int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        const __m128i v0   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i));
-        const __m128i v1   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i + 4));
-        const __m128i c0   = _mm_cmpeq_epi32(v0, vtarget);
-        const __m128i c1   = _mm_cmpeq_epi32(v1, vtarget);
-        const __m128i both = _mm_or_si128(c0, c1);
-        if (_mm_movemask_ps(_mm_castsi128_ps(both)) != 0) {
-            const int m0 = _mm_movemask_ps(_mm_castsi128_ps(c0));
-            if (m0 != 0) {
-                unsigned long bit = 0;
-                _BitScanForward(&bit, static_cast<unsigned long>(m0));
-                return i + static_cast<int32_t>(bit);
-            }
-            const int m1 = _mm_movemask_ps(_mm_castsi128_ps(c1));
-            unsigned long bit = 0;
-            _BitScanForward(&bit, static_cast<unsigned long>(m1));
-            return i + 4 + static_cast<int32_t>(bit);
-        }
-    }
-    for (; i + 4 <= count; i += 4) {
-        const __m128i v   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i));
-        const __m128i cmp = _mm_cmpeq_epi32(v, vtarget);
-        const int mask    = _mm_movemask_ps(_mm_castsi128_ps(cmp));
-        if (mask != 0) {
-            unsigned long bit = 0;
-            _BitScanForward(&bit, static_cast<unsigned long>(mask));
-            return i + static_cast<int32_t>(bit);
-        }
-    }
-    for (; i < count; ++i) {
-        if (keys[i] == target) return i;
-    }
-    return -1;
+    return eng::algo::FindInt32KeySimd(keys, count, target, g_sim_has_avx2);
 }
 
 void FindDualInt32KeySimd(const int32_t* keys,
@@ -6632,79 +6552,7 @@ void FindDualInt32KeySimd(const int32_t* keys,
                           int32_t key_b,
                           int32_t& out_idx_a,
                           int32_t& out_idx_b) noexcept {
-    out_idx_a = -1;
-    out_idx_b = -1;
-    if (!keys || count <= 0) return;
-
-    const __m128i va = _mm_set1_epi32(key_a);
-    const __m128i vb = _mm_set1_epi32(key_b);
-    int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        const __m128i v0  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i));
-        const __m128i v1  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i + 4));
-        const __m128i ca0 = _mm_cmpeq_epi32(v0, va);
-        const __m128i ca1 = _mm_cmpeq_epi32(v1, va);
-        const __m128i cb0 = _mm_cmpeq_epi32(v0, vb);
-        const __m128i cb1 = _mm_cmpeq_epi32(v1, vb);
-        const __m128i any = _mm_or_si128(_mm_or_si128(ca0, ca1), _mm_or_si128(cb0, cb1));
-        if (_mm_movemask_ps(_mm_castsi128_ps(any)) != 0) {
-            if (out_idx_a < 0) {
-                const int ma0 = _mm_movemask_ps(_mm_castsi128_ps(ca0));
-                if (ma0 != 0) {
-                    unsigned long bit = 0;
-                    _BitScanForward(&bit, static_cast<unsigned long>(ma0));
-                    out_idx_a = i + static_cast<int32_t>(bit);
-                } else {
-                    const int ma1 = _mm_movemask_ps(_mm_castsi128_ps(ca1));
-                    if (ma1 != 0) {
-                        unsigned long bit = 0;
-                        _BitScanForward(&bit, static_cast<unsigned long>(ma1));
-                        out_idx_a = i + 4 + static_cast<int32_t>(bit);
-                    }
-                }
-            }
-            if (out_idx_b < 0) {
-                const int mb0 = _mm_movemask_ps(_mm_castsi128_ps(cb0));
-                if (mb0 != 0) {
-                    unsigned long bit = 0;
-                    _BitScanForward(&bit, static_cast<unsigned long>(mb0));
-                    out_idx_b = i + static_cast<int32_t>(bit);
-                } else {
-                    const int mb1 = _mm_movemask_ps(_mm_castsi128_ps(cb1));
-                    if (mb1 != 0) {
-                        unsigned long bit = 0;
-                        _BitScanForward(&bit, static_cast<unsigned long>(mb1));
-                        out_idx_b = i + 4 + static_cast<int32_t>(bit);
-                    }
-                }
-            }
-            if (out_idx_a >= 0 && out_idx_b >= 0) return;
-        }
-    }
-    for (; i + 4 <= count; i += 4) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + i));
-        if (out_idx_a < 0) {
-            const int ma = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, va)));
-            if (ma != 0) {
-                unsigned long bit = 0;
-                _BitScanForward(&bit, static_cast<unsigned long>(ma));
-                out_idx_a = i + static_cast<int32_t>(bit);
-            }
-        }
-        if (out_idx_b < 0) {
-            const int mb = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, vb)));
-            if (mb != 0) {
-                unsigned long bit = 0;
-                _BitScanForward(&bit, static_cast<unsigned long>(mb));
-                out_idx_b = i + static_cast<int32_t>(bit);
-            }
-        }
-        if (out_idx_a >= 0 && out_idx_b >= 0) return;
-    }
-    for (; i < count; ++i) {
-        if (out_idx_a < 0 && keys[i] == key_a) out_idx_a = i;
-        if (out_idx_b < 0 && keys[i] == key_b) out_idx_b = i;
-    }
+    eng::algo::FindDualInt32KeySimd(keys, count, key_a, key_b, out_idx_a, out_idx_b, g_sim_has_avx2);
 }
 
 int64_t ModifierGetValueSimd(const int32_t* keys,
@@ -6753,20 +6601,7 @@ int32_t EconMod1e5CalcSimd(int32_t base_int,
     int64_t r11 = val_a + 100000LL;
     if (min_clamp_val > r11) r11 = min_clamp_val;
 
-    // Exact overflow-guarded fixed-point multiply `(r8_in * r11) / 100000`
-    constexpr uint64_t kHalfBias  = 0x00000000B504F333ULL;
-    constexpr uint64_t kRangeMax  = 0x000000016A09E666ULL;
-    int64_t prod = 0LL;
-    if ((static_cast<uint64_t>(r8_in) + kHalfBias) <= kRangeMax &&
-        (static_cast<uint64_t>(r11)   + kHalfBias) <= kRangeMax) {
-        prod = Div100000Trunc(r11 * r8_in);
-    } else {
-        int64_t hi = (r11 < r8_in) ? r8_in : r11;
-        int64_t lo = (r11 > r8_in) ? r8_in : r11;
-        const int64_t q = Div100000Trunc(hi);
-        const int64_t rem = hi - q * 100000LL;
-        prod = q * lo + Div100000Trunc(rem * lo);
-    }
+    const int64_t prod = eng::algo::Mul1e5Split(r8_in, r11);
 
     int64_t val_b = 0LL;
     if (idx_b >= 0) {
@@ -6777,12 +6612,7 @@ int32_t EconMod1e5CalcSimd(int32_t base_int,
         }
     }
 
-    const int64_t sum = prod + val_b;
-    int64_t q = Div100000Trunc(sum);
-    if (sum - q * 100000LL != 0LL && sum < 0LL) {
-        --q;
-    }
-    return static_cast<int32_t>(q);
+    return eng::algo::Floor1e5ToInt32(prod + val_b);
 }
 
 int32_t EconMod1e5CalcScalarRef(int32_t base_int,
