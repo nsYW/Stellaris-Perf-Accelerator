@@ -3,6 +3,8 @@
 **English** | [简体中文](README_CN.md)
 
 [![CI Build](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/Stellaris-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/Stellaris-Perf-Accelerator)
 [![Stellaris Version](https://img.shields.io/badge/Stellaris-Steam%204.6.1%2F4.6.2%2B%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -14,6 +16,15 @@ Built on the exact same four shared C++20 core runtime SDKs as [`EU4-Perf-Accele
 - Does not skip simulation days, simplify AI evaluation, or alter MP checksums / Ironman rules.
 - Preserves **100% deterministic, bit-exact simulation** (`1e5` fixed-point math, trigger short-circuit order, zero wall-clock TTLs, and `[meta] BYTE_EXACT = True` save integrity), certified across a 10.22-year A/B benchmark (`4.29×` faster), a **172.7-year (`62,166`-day) 52-mod (`14.8 GB`) endurance run with 0 crashes**, and live 1,013-system / 11,504-planet save conservation audits.
 - Includes lightweight **0-RVA vanilla crash guards**: `crash_guard_remove_districts = 1` (4.6.2 `remove_all_districts` empty-array CTD) and `varval_uaf_guard = 1` (neutralizes dangling `CVariableValue` deferred modifier links on heavy modlists, auto-sleeping via body contract if patched upstream).
+
+### Security & Capability Boundary (At a Glance)
+
+| Scope | Behavior |
+|---|---|
+| **What it touches** | In-process CPU/memory optimization inside `stellaris.exe` only; local logs/config in `<STELLARIS_DIR>\plugins\`. |
+| **Network / Telemetry** | **None (0 network/shell/credential DLL imports, enforced in CI).** Runs 100% offline. |
+| **System / Steam / DRM** | **None.** Zero autostart, zero system-directory writes, zero Steam/DLC/licensing modifications. |
+| **Trust & Verification** | Built exclusively on GitHub Actions with **SLSA provenance** + **CodeQL** + **OpenSSF Scorecard** + **ClamAV scan** + public `SECURITY_AUDIT.md`. You can also keep your existing `version.dll` or [build from source](#building-from-source) in 3 minutes. |
 
 ---
 

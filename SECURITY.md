@@ -7,7 +7,8 @@
 ## Verifiable Guarantees
 
 1. **Zero Network, Zero Telemetry, Zero DRM Modification**
-   - Every CI run executes `tools/audit_pe_imports.py --check-no-network` to enforce zero static imports of networking (`ws2_32`, `wininet`, `winhttp`, `urlmon`, `dnsapi`), shell-execution (`shell32`), or credential (`crypt32`, `secur32`) DLLs.
+   - Every CI run executes `tools/audit_pe_imports.py --check-no-network` (static binary IAT) AND `tools/audit_source_safety.py` (full C/C++ source scan across `src/games/` and all 4 `sdk/` submodules) to enforce zero networking, process/shell execution, registry-write/persistence, credential-access, or Steam-DRM/DLC tampering APIs, and publishes every single `LoadLibrary*` / `GetProcAddress` call site in `SECURITY_AUDIT.md`.
+   - Every build artifact is additionally scanned by the open-source **ClamAV** antivirus engine (`clamav-scan` CI job) with full scan logs published in GitHub Actions.
    - `version.dll` is an open-source transparent Win32 proxy loader (`--check-no-tls --check-no-network`) importing only `KERNEL32.dll` and activating strictly when loaded by `stellaris.exe`.
    - The full imported DLL/symbol table and SHA-256 of every built binary are published automatically in each GitHub Actions run summary.
 
@@ -35,7 +36,8 @@ If you discover a security issue, unexpected binary behavior, or supply-chain co
 ## 可验证的安全承诺
 
 1. **零联网、零遥测、不触碰 Steam/DRM 校验**
-   - 每次 CI 都会执行 `tools/audit_pe_imports.py --check-no-network`，强制保证构建产物 **0 个网络库（`ws2_32`/`wininet`/`winhttp`/`urlmon`/`dnsapi`）、0 个命令行执行库（`shell32`）、0 个凭证库（`crypt32`/`secur32`）静态导入**。
+   - 每次 CI 都会执行 `tools/audit_pe_imports.py --check-no-network`（二进制静态导入表门禁）与 `tools/audit_source_safety.py`（全量 C/C++ 源码与 4 大 SDK 扫描），强制保证 **0 个网络、外部进程/命令执行、注册表写入/持久化、凭证窃取或 Steam DRM/DLC 篡改 API**，并把全仓库每一处 `LoadLibrary*` / `GetProcAddress` 动态加载点全部公示在 `SECURITY_AUDIT.md` 中。
+   - 每次构建产物均会通过独立的开源 **ClamAV** 杀毒扫描任务（`clamav-scan`）全量查毒，并在 GitHub Actions 摘要页公开结果。
    - 引导器 `version.dll` 为开源透明 Win32 代理（`--check-no-tls --check-no-network`），仅导入 `KERNEL32.dll` 且仅在宿主进程名为 `stellaris.exe` 时激活。
    - 每次 GitHub Actions 构建摘要页都会自动公示双 DLL 的完整静态导入表、导出表与 SHA-256 哈希。
 

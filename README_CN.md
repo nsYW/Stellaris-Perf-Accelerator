@@ -3,6 +3,8 @@
 [English](README.md) | **简体中文**
 
 [![在线编译状态](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/Stellaris-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/Stellaris-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/Stellaris-Perf-Accelerator)
 [![Stellaris 版本](https://img.shields.io/badge/Stellaris-Steam%204.6.1%2F4.6.2%2B%20(0--RVA)-blue)](#安装与使用)
 [![计算语义](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -14,6 +16,15 @@
 - 不跳过模拟日、不削减 AI 评估逻辑、不改动联机校验码与铁人规则；
 - 保持 **100% 确定性比特精确计算**，严守原版 `1e5` 定点数算术、触发器短路顺序、联机零壁钟确定性与存档元信息逐字节守恒（`[meta] BYTE_EXACT = True`），通过 10.22 年 A/B 对照（`4.29×`）、**172.7 年（`62,166` 天）52-Mod 长跑 0 崩溃** 以及 1,013 星系 / 11,504 星球实机存档守恒验收；
 - 内置轻量级 **0-RVA 原版防崩守卫**：`crash_guard_remove_districts = 1`（4.6.2 `remove_all_districts` 空区划必崩拦截）与 `varval_uaf_guard = 1`（自动清除重型 Mod 生态下原版 `CVariableValue` 悬垂修正链接，受规范化体哈希契约管控，未来官方修复后自动休眠）。
+
+### 权限与安全边界一览
+
+| 维度 | 实际行为 |
+|---|---|
+| **作用范围** | 仅在 `stellaris.exe` 进程内优化模拟与内存热点；仅向游戏目录 `plugins\` 读写配置与日志。 |
+| **联网与遥测** | **完全没有（CI 强制检验 0 个网络/命令行/凭证 DLL 导入）**，100% 纯离线运行。 |
+| **系统与 Steam/DRM** | **完全不碰。** 零开机自启、零系统目录写入、绝不触碰 Steam DRM 或 DLC 校验。 |
+| **公开可验证** | 全部官方包由 GitHub Actions 云端直出，附 **SLSA 溯源证明**、**CodeQL**、**OpenSSF Scorecard**、**ClamAV 查毒**与公开 `SECURITY_AUDIT.md`；也支持保留你已信任的 `version.dll` 或[自行从源码编译](#从源码编译)。 |
 
 ---
 

@@ -53,6 +53,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/audit_pe_imports.py .\src\build\version.dll --check-no-tls --check-no-network --report-md dist\SECURITY_AUDIT.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/audit_source_safety.py --report-md dist\SECURITY_AUDIT.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:GITHUB_STEP_SUMMARY -and (Test-Path dist\SECURITY_AUDIT.md)) {
             Get-Content -Raw dist\SECURITY_AUDIT.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
@@ -115,8 +117,22 @@ jobs:
           if (Test-Path "dist/Stellaris-Perf-Accelerator-pdb-win64.zip") {
             $assets += "dist/Stellaris-Perf-Accelerator-pdb-win64.zip"
           }
+          if (Test-Path "dist/SECURITY_AUDIT.md") {
+            $assets += "dist/SECURITY_AUDIT.md"
+          }
           $notesFile = ".github/RELEASE_NOTES.md"
           $hasNotes = Test-Path $notesFile
+          $bodyFile = "dist/RELEASE_BODY.md"
+          if ($hasNotes) {
+            $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+            $footer = "`n---`n- **Verify provenance**: ``gh attestation verify Stellaris-Perf-Accelerator-win64.zip --owner nsYW`` | Static import audit attached as ``SECURITY_AUDIT.md``"
+            if ($prevTag) {
+              $footer += "`n- **Full source diff**: https://github.com/nsYW/Stellaris-Perf-Accelerator/compare/$prevTag...$tag"
+            }
+            $rawNotes = Get-Content -Raw -Encoding utf8 $notesFile
+            [System.IO.File]::WriteAllText($bodyFile, $rawNotes.TrimEnd() + "`n" + $footer + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            $notesFile = $bodyFile
+          }
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
@@ -139,3 +155,44 @@ jobs:
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  clamav-scan:
+    name: ClamAV Antivirus Scan
+    needs: build-win64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download Built Release Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Stellaris-Perf-Accelerator-win64
+          path: scan_target
+
+      - name: Install ClamAV & Update Definitions
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav unzip
+          sudo systemctl stop clamav-freshclam || true
+          for i in 1 2 3; do
+            if sudo freshclam; then break; fi
+            sleep 10
+          done
+
+      - name: Scan Archive & Extracted Binaries with ClamAV
+        run: |
+          mkdir -p scan_target/extracted
+          unzip -o scan_target/Stellaris-Perf-Accelerator-win64.zip -d scan_target/extracted
+          set +e
+          clamscan -r --stdout scan_target/Stellaris-Perf-Accelerator-win64.zip scan_target/extracted > clamav_report.txt
+          rc=$?
+          set -e
+          cat clamav_report.txt
+          {
+            echo "### ClamAV Open-Source Antivirus Scan"
+            echo ""
+            echo '```text'
+            cat clamav_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
