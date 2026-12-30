@@ -171,6 +171,17 @@ src\build\test_stellaris_offline.exe "C:\Path\To\Stellaris\stellaris.exe"
 
 ---
 
+## 公开安全审计与代码签名
+
+- **100% 开源云端构建 + 密码学验真**：所有官方 Release 均由 GitHub Actions 托管服务器直接从公开源码自动编译打包，附带 **Sigstore / SLSA 构建溯源证明** 与 **GitHub CodeQL** C++ 静态安全扫描。任何人都可用一行命令验证下载包未被篡改：
+  ```bash
+  gh attestation verify Stellaris-Perf-Accelerator-win64.zip --owner nsYW
+  ```
+- **零联网静态导入门禁**：每次 CI 都会在 Actions 摘要页公开输出双 DLL 的完整静态导入表与 SHA-256（`tools/audit_pe_imports.py --check-no-network`），强制保证 **0 个网络/命令行/凭证 DLL 导入**，且 `version.dll` 仅导入 `KERNEL32.dll`、零 TLS 目录。
+- **开源代码签名**：由 [SignPath.io](https://signpath.io) 与 [SignPath Foundation](https://signpath.org) 提供免费开源代码签名。完整验证指南、签名策略与零遥测隐私声明见 [SECURITY.md](SECURITY.md) 与 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
+
+---
+
 ## 说明与协议
 
 - 本项目面向单人游戏性能优化；联机场景请事先征得房主及其他玩家同意。

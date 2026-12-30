@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-PE Import Table Gate (Gate 3a — Win7 SP1 x64 Compatibility Auditor).
-Verifies that built accelerator DLLs contain ZERO static imports of Win8+/Win10+ APIs
-(all Win8+ APIs such as WaitOnAddress, VirtualAlloc2, SetProcessInformation,
-GetSystemCpuSetInformation must be dynamically loaded via GetProcAddress).
+PE Import Table & Public Security Gate (Gate 3a — Win7 SP1 x64 + Offline Safety Auditor).
+Verifies that built DLLs contain ZERO static imports of Win8+/Win10+ APIs,
+optional zero TLS directory/callbacks, zero networking/shell-exec DLLs,
+and minimal pure-Win32 kernel32-only imports on version.dll.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,33 @@ FORBIDDEN_DLL_PREFIXES = (
     "api-ms-win-core-memory-l1-1-5",
 )
 
+FORBIDDEN_NETWORK_OR_SHELL_DLLS = {
+    "ws2_32.dll",
+    "wsock32.dll",
+    "wininet.dll",
+    "winhttp.dll",
+    "urlmon.dll",
+    "dnsapi.dll",
+    "iphlpapi.dll",
+    "shell32.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "netapi32.dll",
+}
+
+FORBIDDEN_LOADER_APIS = {
+    "VirtualProtect",
+    "VirtualProtectEx",
+    "VirtualAlloc",
+    "VirtualAllocEx",
+    "WriteProcessMemory",
+    "ReadProcessMemory",
+    "CreateRemoteThread",
+    "NtProtectVirtualMemory",
+    "IsDebuggerPresent",
+    "CheckRemoteDebuggerPresent",
+}
+
 
 def _inspect_tls_directory(pe: Any) -> dict[str, int]:
     """Inspect PE IMAGE_DIRECTORY_ENTRY_TLS header and callback table pointer."""
@@ -80,8 +108,10 @@ def audit_binary_report(
     path: Path,
     *,
     check_no_tls: bool = False,
+    check_no_network: bool = False,
+    check_loader_minimal: bool = False,
 ) -> dict[str, Any]:
-    """Structured Gate 3a Win7-safe IAT (+ optional No-TLS) audit report for offline CI verification."""
+    """Structured Gate 3a Win7-safe IAT (+ optional TLS/offline/loader) audit report."""
     if not HAS_PEFILE or pefile is None:
         return {
             "ok": False,
@@ -89,6 +119,10 @@ def audit_binary_report(
             "error": "pefile not installed",
             "dll_count": 0,
             "import_count": 0,
+            "imported_dlls": {},
+            "exports": [],
+            "size_bytes": 0,
+            "sha256": "",
             "tls": {"rva": 0, "size": 0, "callbacks": 0, "raw_size": 0, "checked": check_no_tls},
             "violations": ["pefile not installed"],
         }
@@ -99,15 +133,25 @@ def audit_binary_report(
             "error": f"Binary not found: {path}",
             "dll_count": 0,
             "import_count": 0,
+            "imported_dlls": {},
+            "exports": [],
+            "size_bytes": 0,
+            "sha256": "",
             "tls": {"rva": 0, "size": 0, "callbacks": 0, "raw_size": 0, "checked": check_no_tls},
             "violations": [f"Binary not found: {path}"],
         }
 
-    pe = pefile.PE(str(path), fast_load=True)
+    raw_bytes = path.read_bytes()
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    pe = pefile.PE(data=raw_bytes, fast_load=True)
     pe.parse_data_directories(
-        directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]]
+        directories=[
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
+        ]
     )
     violations: list[str] = []
+    imported_dlls: dict[str, list[str]] = {}
     dll_count = 0
     sym_count = 0
     if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
@@ -115,15 +159,34 @@ def audit_binary_report(
             dll = entry.dll.decode("ascii", errors="replace")
             dll_l = dll.lower()
             dll_count += 1
+            syms: list[str] = []
             for pfx in FORBIDDEN_DLL_PREFIXES:
                 if dll_l.startswith(pfx):
                     violations.append(f"forbidden DLL import: {dll}")
+            if check_no_network and dll_l in FORBIDDEN_NETWORK_OR_SHELL_DLLS:
+                violations.append(f"forbidden network/shell DLL import: {dll}")
+            if check_loader_minimal and dll_l != "kernel32.dll":
+                violations.append(f"loader imports non-kernel32 DLL: {dll}")
             for imp in entry.imports:
                 sym_count += 1
                 if imp.name:
                     name = imp.name.decode("ascii", errors="replace")
+                    syms.append(name)
                     if name in FORBIDDEN_WIN8_PLUS_IMPORTS:
                         violations.append(f"{dll}!{name}")
+                    if check_loader_minimal and name in FORBIDDEN_LOADER_APIS:
+                        violations.append(f"forbidden loader API: {dll}!{name}")
+                else:
+                    syms.append(f"ord_{imp.ordinal}")
+            imported_dlls[dll] = syms
+
+    exports: list[str] = []
+    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT") and pe.DIRECTORY_ENTRY_EXPORT:
+        for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+            if exp.name:
+                exports.append(exp.name.decode("ascii", errors="replace"))
+            else:
+                exports.append(f"ord_{exp.ordinal}")
 
     tls_info = _inspect_tls_directory(pe)
     tls_info["checked"] = bool(check_no_tls)
@@ -137,11 +200,48 @@ def audit_binary_report(
     return {
         "ok": len(violations) == 0,
         "binary": str(path),
+        "name": path.name,
+        "size_bytes": len(raw_bytes),
+        "sha256": sha256_hex,
         "dll_count": dll_count,
         "import_count": sym_count,
+        "imported_dlls": imported_dlls,
+        "exports": exports,
         "tls": tls_info,
         "violations": violations,
     }
+
+
+def format_markdown_report(reports: list[dict[str, Any]]) -> str:
+    lines = [
+        "### Public Binary Security & Static Import Audit",
+        "",
+        "| Binary | Size | SHA-256 | Imported DLLs | Imports | Network / Shell DLLs | Status |",
+        "| --- | ---: | --- | --- | ---: | ---: | --- |",
+    ]
+    for r in reports:
+        dlls = list(r.get("imported_dlls", {}).keys())
+        net_hits = [d for d in dlls if d.lower() in FORBIDDEN_NETWORK_OR_SHELL_DLLS]
+        status = "PASS" if r.get("ok") else "FAIL"
+        lines.append(
+            f"| `{r.get('name', Path(r['binary']).name)}` | {r.get('size_bytes', 0):,} B "
+            f"| `{r.get('sha256', '')}` | {', '.join(f'`{d}`' for d in dlls) or 'none'} "
+            f"| {r.get('import_count', 0)} | {len(net_hits)} | **{status}** |"
+        )
+    lines.append("")
+    for r in reports:
+        name = r.get("name", Path(r["binary"]).name)
+        lines.append(f"<details><summary>Full static imports & exports for <code>{name}</code></summary>")
+        lines.append("")
+        for dll, syms in r.get("imported_dlls", {}).items():
+            lines.append(f"- **{dll}** ({len(syms)}): `{', '.join(sorted(syms))}`")
+        exps = r.get("exports", [])
+        if exps:
+            lines.append(f"- **Exports** ({len(exps)}): `{', '.join(exps)}`")
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def audit_binary(
@@ -149,6 +249,9 @@ def audit_binary(
     optional: bool = False,
     *,
     check_no_tls: bool = False,
+    check_no_network: bool = False,
+    check_loader_minimal: bool = False,
+    reports_out: list[dict[str, Any]] | None = None,
 ) -> int:
     if not HAS_PEFILE:
         print("[FAIL] pefile not installed. Install with: pip install pefile")
@@ -159,16 +262,30 @@ def audit_binary(
             return 0
         print(f"[FAIL] Binary not found: {path}")
         return 1
-    rep = audit_binary_report(path, check_no_tls=check_no_tls)
+    rep = audit_binary_report(
+        path,
+        check_no_tls=check_no_tls,
+        check_no_network=check_no_network,
+        check_loader_minimal=check_loader_minimal,
+    )
+    if reports_out is not None:
+        reports_out.append(rep)
     if not rep["ok"]:
         print(
             f"[FAIL] {path.name}: PE IAT/TLS audit violations detected: {rep['violations']}"
         )
         return 1
-    tls_note = ", 0 TLS directory/callbacks" if check_no_tls else ""
+    notes = []
+    if check_no_tls:
+        notes.append("0 TLS directory/callbacks")
+    if check_no_network:
+        notes.append("0 network/shell DLLs")
+    if check_loader_minimal:
+        notes.append("kernel32-only zero-CRT loader")
+    extra = (", " + ", ".join(notes)) if notes else ""
     print(
         f"[PASS] {path.name}: Win7-safe IAT verified "
-        f"({rep['dll_count']} DLLs, {rep['import_count']} imports, 0 Win8+ static imports{tls_note})"
+        f"({rep['dll_count']} DLLs, {rep['import_count']} imports, 0 Win8+ static imports{extra})"
     )
     return 0
 
@@ -177,8 +294,8 @@ def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         description=(
-            "Audit x64 PE DLLs for Win7 SP1 x64 static IAT safety "
-            "(verifies 0 Win8+/Win10+ static imports; optional --check-no-tls)."
+            "Audit x64 PE DLLs for Win7 SP1 x64 static IAT safety, offline safety, "
+            "and optional zero-TLS / zero-CRT loader checks."
         )
     )
     parser.add_argument(
@@ -190,17 +307,38 @@ def main() -> int:
     parser.add_argument(
         "--check-no-tls",
         action="store_true",
-        help=(
-            "Fail if PE IMAGE_DIRECTORY_ENTRY_TLS is non-empty "
-            "(Size != 0, VirtualAddress != 0, or AddressOfCallBacks != 0)."
-        ),
+        help="Fail if PE IMAGE_DIRECTORY_ENTRY_TLS is non-empty.",
+    )
+    parser.add_argument(
+        "--check-no-network",
+        action="store_true",
+        help="Fail if any networking, shell-execution, or credential DLL is statically imported.",
+    )
+    parser.add_argument(
+        "--check-loader-minimal",
+        action="store_true",
+        help="Fail if loader imports anything outside kernel32.dll or any patch/debug API.",
+    )
+    parser.add_argument(
+        "--report-md",
+        type=Path,
+        default=None,
+        help="Append a Markdown static security audit summary to this file.",
     )
     args = parser.parse_args()
 
     rc = 0
+    reports: list[dict[str, Any]] = []
     if args.targets:
         for t in args.targets:
-            rc |= audit_binary(t, optional=False, check_no_tls=args.check_no_tls)
+            rc |= audit_binary(
+                t,
+                optional=False,
+                check_no_tls=args.check_no_tls,
+                check_no_network=args.check_no_network,
+                check_loader_minimal=args.check_loader_minimal,
+                reports_out=reports,
+            )
     else:
         build_dir = repo / "src" / "build"
         accel_dlls = sorted(build_dir.glob("*_perf_accel.dll")) if build_dir.is_dir() else []
@@ -211,13 +349,28 @@ def main() -> int:
                 dll,
                 optional=False,
                 check_no_tls=args.check_no_tls,
+                check_no_network=args.check_no_network,
+                check_loader_minimal=args.check_loader_minimal,
+                reports_out=reports,
             )
         for vpath in (
             build_dir / "version.dll",
             repo / "release" / "version.dll",
         ):
             if vpath.exists():
-                rc |= audit_binary(vpath, optional=True, check_no_tls=args.check_no_tls)
+                rc |= audit_binary(
+                    vpath,
+                    optional=True,
+                    check_no_tls=args.check_no_tls,
+                    check_no_network=args.check_no_network,
+                    check_loader_minimal=args.check_loader_minimal,
+                    reports_out=reports,
+                )
+    if args.report_md is not None and reports:
+        args.report_md.parent.mkdir(parents=True, exist_ok=True)
+        existing = args.report_md.read_text(encoding="utf-8") if args.report_md.exists() else ""
+        sep = "\n" if existing and not existing.endswith("\n") else ""
+        args.report_md.write_text(existing + sep + format_markdown_report(reports), encoding="utf-8")
     return rc
 
 
