@@ -9,6 +9,10 @@
 [![计算语义](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
+<p align="center">
+  <img src="docs/thumbnail.png" alt="Stellaris 性能加速插件" width="420">
+</p>
+
 面向 **《群星》（Stellaris）`4.6.1 / 4.6.2+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
 
 本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 及 [`HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator) 共用同一套四大 C++20 核心运行时引擎（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)），针对超大银河中后期模拟与重型 Mod 生态（如 **Gigastructures 4.6、ACOT、Ancient Empire 2.3、Real Space 4.0、Planetary Diversity、ESC NEXT、UI Overhaul Dynamic** 等 52-Mod 整合包）中的核心算力、修正依赖图、舰队/人口/外交/AI 热点、脚本触发器、多核争用、启动加载、词法序列化、异步存档与联机传档瓶颈进行底层重写，并严守以下约束：
